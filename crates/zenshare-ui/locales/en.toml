@@ -1,0 +1,30 @@
+_version = 1
+
+[app]
+name = "ZenShare"
+show_panel = "Open ZenShare"
+scan_start = "Start Scanning"
+scan_stop = "Pause Scanning"
+quit = "Quit ZenShare"
+mock_badge = "MOCK"
+
+[tray]
+tooltip_idle = "ZenShare · Mutual Transfer Alliance"
+tooltip_scanning = "ZenShare · Scanning (%{count} online)"
+
+[nav]
+devices = "Devices"
+history = "History"
+settings = "Settings"
+
+[transfer]
+preparing = "Preparing files…"
+gatt = "Exchanging P2P credentials over BLE…"
+wfd_start = "Starting Wi-Fi Direct hotspot…"
+wfd_wait = "Waiting for phone to join Wi-Fi Direct…"
+accept_wait = "Waiting for acceptance on phone…"
+sending = "Sending at full speed…"
+completed = "Transfer completed"
+rejected = "Declined by recipient"
+cancelled = "Transfer cancelled"
+failed = "Transfer failed"

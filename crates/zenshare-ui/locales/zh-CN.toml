@@ -1,0 +1,30 @@
+_version = 1
+
+[app]
+name = "ZenShare"
+show_panel = "打开 ZenShare 面板"
+scan_start = "开始扫描附近设备"
+scan_stop = "暂停扫描"
+quit = "退出 ZenShare"
+mock_badge = "演示模式"
+
+[tray]
+tooltip_idle = "ZenShare · 互传联盟"
+tooltip_scanning = "ZenShare · 正在扫描设备 (%{count} 台在线)"
+
+[nav]
+devices = "设备"
+history = "记录"
+settings = "设置"
+
+[transfer]
+preparing = "正在准备文件…"
+gatt = "正在通过蓝牙协商直连凭据…"
+wfd_start = "正在创建 Wi-Fi Direct 直连热点…"
+wfd_wait = "等待手机加入直连网络…"
+accept_wait = "请在手机端确认接收…"
+sending = "正在高速发送…"
+completed = "发送完成"
+rejected = "对方已拒绝接收"
+cancelled = "已取消传输"
+failed = "传输失败"

@@ -1,0 +1,27 @@
+[package]
+name = "zenshare-mta"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-IO Mutual Transfer Alliance (MTA) protocol engine: BLE parsing, ECDH/AES-CTR, WSS state machines, and ZIP streaming."
+
+[dependencies]
+aes = { workspace = true }
+base64 = { workspace = true }
+crc32fast = { workspace = true }
+ctr = { workspace = true }
+p256 = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+zenshare-core = { path = "../zenshare-core" }
+
+[dev-dependencies]
+tempfile = "3"
+zip = { workspace = true }
+
+[lints]
+workspace = true

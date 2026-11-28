@@ -1,0 +1,20 @@
+//! Transport adapters: Windows WinRT MTA (BLE + Wi-Fi Direct + TLS/WSS/HTTPS),
+//! `--mock` scripted adapter, and extension stubs (LAN mDNS / Huawei Share).
+
+pub mod adapter;
+pub mod extensions;
+pub mod http_sender;
+pub mod mock;
+pub mod tls;
+
+#[cfg(target_os = "windows")]
+pub mod mta_windows;
+#[cfg(target_os = "windows")]
+pub mod windows_ble;
+#[cfg(target_os = "windows")]
+pub mod windows_wfd;
+
+pub use adapter::{
+    DiscoveryHandle, LivePeer, ProtocolAdapter, RadioCheck, TransferCancelToken, TransferError,
+    TransferEvent, TransferOutcomeInfo,
+};

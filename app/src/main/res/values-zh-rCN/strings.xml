@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="send">发送</string>
+    <string name="discoverable">可见</string>
+    <string name="discoverable_desc">其他用户可向您发送文件</string>
+    <string name="send_desc">选择文件或照片</string>
+    <string name="not_impl">此功能尚未完成开发</string>
+    <string name="noti_connecting">正在连接至对端设备</string>
+    <string name="noti_waiting">正在等待文件信息</string>
+    <plurals name="noti_request_desc">
+        <item quantity="other">请求发送 %1$d 个文件 - %2$s</item>
+    </plurals>
+    <string name="preparing_transmission">准备文件传输</string>
+    <string name="accept">接受</string>
+    <string name="reject">拒绝</string>
+    <string name="noti_recv_interrupted">文件接收已中断</string>
+    <string name="preparing">正在准备</string>
+    <plurals name="noti_complete">
+        <item quantity="other">接收到 %d 个文件，点击查看</item>
+    </plurals>
+    <plurals name="noti_complete_partial">
+        <item quantity="other">传输中断，接收到 %d 个文件，点击查看</item>
+    </plurals>
+    <string name="stop">停止</string>
+    <string name="noti_receiver_title">CatShare 接收服务</string>
+    <string name="bluetooth_disabled">蓝牙已关闭或不可用</string>
+    <string name="receiving">正在接收</string>
+    <string name="recv_ok">接收完成</string>
+    <string name="recv_fail">接收中断</string>
+    <string name="receiver_started">接收服务已启动</string>
+    <string name="receiver_stopped">接收服务已停止</string>
+    <string name="shizuku_available">Shizuku 可用</string>
+    <string name="shizuku_unavailable">Shizuku 不可用</string>
+    <string name="shizuku_desc">本应用可使用 Shizuku 获取您设备的 MAC 地址</string>
+    <string name="shizuku_not_granted">Shizuku 未授权</string>
+    <string name="title_activity_share">发送文件</string>
+    <string name="sending">正在发送</string>
+    <string name="send_fail">发送中断</string>
+    <string name="noti_send_interrupted">文件发送已中断</string>
+    <string name="send_ok">发送完成</string>
+    <string name="app_busy_toast">正在进行其他发送/接收任务</string>
+    <string name="scanning_desc">正在扫描接收者，请对方开启互传功能。</string>
+    <string name="choose_recipient">选择接收者</string>
+    <string name="no_file_shared">分享内容为空或无法读取</string>
+    <string name="unknown">未知</string>
+    <string name="choose_files">选择文件</string>
+    <string name="title_activity_settings">设置</string>
+    <string name="device_name">设备名称</string>
+    <string name="device_name_default_value">我的手机</string>
+    <string name="manual_mac_address">手动 MAC 地址</string>
+    <string name="manual_mac_address_desc">可选，支持 00:11:22:33:44:55、001122334455、00-11-22-33-44-55 等格式，大小写会自动处理。</string>
+    <string name="manual_mac_address_invalid">MAC 地址格式无效，请输入 6 字节十六进制地址。</string>
+    <string name="log_capture_failed">日志获取失败</string>
+    <string name="capture_logs">捕获日志</string>
+    <string name="capture_logs_desc">捕获调试日志以排查问题</string>
+    <string name="expand_for_details">展开此通知以查看详细信息</string>
+    <string name="verbose_name">显示详细错误信息</string>
+    <string name="verbose_desc">在发送或接受失败时显示详细错误信息，用于排查问题</string>
+    <string name="error_p2p_failed">点对点连接建立失败</string>
+    <string name="error_bt_failed">蓝牙通信失败</string>
+    <string name="err_recv_req_timeout">等待发送请求超时</string>
+    <string name="error_send_timeout_ws">WebSocket 连接超时</string>
+    <string name="error_send_timeout_handshake">发送握手超时</string>
+    <string name="noti_request_desc_text">请求发送文本</string>
+    <string name="msg_copied_to_clipboard">文本已复制至剪贴板</string>
+    <string name="cancelled_by_user_local">传输已被本设备取消</string>
+    <string name="cancelled_by_user_remote">传输已被对端设备取消</string>
+    <string name="wifi_disabled">WiFi 已关闭或不可用</string>
+    <string name="auto_accept_name">自动接收</string>
+</resources>

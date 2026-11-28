@@ -1,0 +1,4 @@
+pub mod devices_view;
+pub mod history_view;
+pub mod root;
+pub mod settings_view;

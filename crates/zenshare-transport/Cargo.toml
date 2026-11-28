@@ -1,0 +1,51 @@
+[package]
+name = "zenshare-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pluggable transport adapters, Windows WinRT BLE & Wi-Fi Direct drivers, TLS/WSS/HTTPS sender, and mock adapter."
+
+[dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zenshare-core = { path = "../zenshare-core" }
+zenshare-ipc = { path = "../zenshare-ipc" }
+zenshare-mta = { path = "../zenshare-mta" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_WiFiDirect",
+    "Security_Credentials",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Com",
+] }
+windows-core = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+zip = { workspace = true }
+
+[lints]
+workspace = true

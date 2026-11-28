@@ -1,0 +1,29 @@
+[package]
+name = "zenshare-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lightweight GPUI Kit desktop client for ZenShare (pure IPC client)."
+
+[dependencies]
+anyhow = { workspace = true }
+gpui-kit = { workspace = true }
+rust-i18n = { workspace = true }
+tarpc = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+zenshare-core = { path = "../zenshare-core" }
+zenshare-ipc = { path = "../zenshare-ipc" }
+zenshare-ui = { path = "../zenshare-ui" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+[lints]
+workspace = true
