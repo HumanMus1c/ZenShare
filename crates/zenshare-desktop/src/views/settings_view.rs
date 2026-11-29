@@ -162,20 +162,7 @@ fn context_menu_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> im
             "Win11 原生一级右键 (Sparse MSIX)",
             status_badge(cm.win11_sparse_registered, root.win11_menu_busy, cx),
             win11_desc,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(win11_action_btn)
-                .child(
-                    Button::new("btn-refresh-ctx-status")
-                        .outline()
-                        .small()
-                        .label("刷新")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_context_menu_status(cx);
-                        })),
-                ),
+            win11_action_btn,
             cx,
         ))
 }
@@ -243,6 +230,7 @@ fn status_badge(registered: bool, busy: bool, cx: &App) -> impl IntoElement {
         )
     };
     div()
+        .flex_shrink_0()
         .px(px(6.0))
         .py(px(1.0))
         .rounded_full()
@@ -278,6 +266,7 @@ fn status_control_row(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
                         .child(
@@ -296,7 +285,7 @@ fn status_control_row(
                         .child(desc.into()),
                 ),
         )
-        .child(control)
+        .child(div().flex_shrink_0().child(control))
 }
 
 fn control_row(

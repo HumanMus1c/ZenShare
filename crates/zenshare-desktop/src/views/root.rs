@@ -405,11 +405,6 @@ impl ZenShareRoot {
         cx.notify();
     }
 
-    pub fn refresh_context_menu_status(&mut self, cx: &mut Context<Self>) {
-        self.context_menu = context_menu::query_status();
-        cx.notify();
-    }
-
     pub fn toggle_win11_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.win11_menu_busy {
             return;
