@@ -6,7 +6,6 @@
 )]
 
 mod assets;
-mod file_dialog;
 mod ipc_client;
 mod theme;
 mod views;
@@ -14,17 +13,20 @@ mod views;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use gpui_kit::component::Root;
 use gpui_kit::{
     App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use zenshare_core::config::ConfigFile;
 use zenshare_core::device_source::DeviceSource;
 use zenshare_core::single_instance::{self, InstanceError, Role};
 
 fn main() -> Result<()> {
     zenshare_core::logging::init_stderr();
+    std::panic::set_hook(Box::new(|info| {
+        error!(%info, "ZenShare desktop panicked");
+        eprintln!("ZenShare desktop panic: {info}");
+    }));
 
     let mut mock_flag = false;
     let mut quick_send_flag = false;
@@ -86,8 +88,10 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
 
-            let _ = gpui_kit::open_window(options, cx, move |window, cx| {
-                let root_view = cx.new(|cx| {
+            let appearance = initial_config.appearance;
+            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+                theme::Theme::apply_appearance(appearance, Some(window), cx);
+                cx.new(|cx| {
                     views::root::ZenShareRoot::new(
                         initial_config,
                         config_file,
@@ -97,9 +101,10 @@ fn main() -> Result<()> {
                         window,
                         cx,
                     )
-                });
-                cx.new(|cx| Root::new(root_view, window, cx))
-            });
+                })
+            }) {
+                error!(error = %err, "failed to open ZenShare main window");
+            }
 
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

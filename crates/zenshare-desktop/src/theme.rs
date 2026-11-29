@@ -1,7 +1,7 @@
-//! GPUI Kit theme tokens + CJK font stack modeled on `oplus-connect-gui/src/theme.rs`.
+//! GPUI Kit theme tokens with real Windows OS appearance sync and CJK font stack.
 
 use gpui_kit::component::{ActiveTheme as _, Theme as KitTheme, ThemeMode};
-use gpui_kit::{App, Hsla, Window, rgb};
+use gpui_kit::{App, Hsla, Window, WindowAppearance, rgb};
 use zenshare_core::config::Appearance;
 
 pub struct Theme;
@@ -10,6 +10,16 @@ impl Theme {
     pub fn init(cx: &mut App, appearance: Appearance) {
         Self::install_ui_font(cx);
         Self::apply_appearance(appearance, None, cx);
+    }
+
+    /// Map user appearance preference + current OS window appearance to a concrete `ThemeMode`.
+    #[must_use]
+    pub fn resolve_mode(appearance: Appearance, os_appearance: WindowAppearance) -> ThemeMode {
+        match appearance {
+            Appearance::System => ThemeMode::from(os_appearance),
+            Appearance::Light => ThemeMode::Light,
+            Appearance::Dark => ThemeMode::Dark,
+        }
     }
 
     fn install_ui_font(cx: &mut App) {
@@ -31,18 +41,13 @@ impl Theme {
     }
 
     pub fn apply_appearance(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
-        let mode = match appearance {
-            Appearance::Light => ThemeMode::Light,
-            Appearance::Dark => ThemeMode::Dark,
-            Appearance::System => {
-                if system_prefers_dark() {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                }
-            }
-        };
+        let os_appearance = window
+            .as_ref()
+            .map_or_else(|| cx.window_appearance(), |w| w.appearance());
+        let mode = Self::resolve_mode(appearance, os_appearance);
         KitTheme::change(mode, window, cx);
+        Self::install_ui_font(cx);
+        cx.refresh_windows();
     }
 
     pub fn is_dark(cx: &App) -> bool {
@@ -94,14 +99,35 @@ impl Theme {
     }
 }
 
-fn system_prefers_dark() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        // Default light unless user overrides; agent tray reads SystemUsesLightTheme.
-        false
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_mode_follows_system_or_explicit_override() {
+        assert_eq!(
+            Theme::resolve_mode(Appearance::System, WindowAppearance::Dark),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            Theme::resolve_mode(Appearance::System, WindowAppearance::VibrantDark),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            Theme::resolve_mode(Appearance::System, WindowAppearance::Light),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            Theme::resolve_mode(Appearance::System, WindowAppearance::VibrantLight),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            Theme::resolve_mode(Appearance::Light, WindowAppearance::Dark),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            Theme::resolve_mode(Appearance::Dark, WindowAppearance::Light),
+            ThemeMode::Dark
+        );
     }
 }

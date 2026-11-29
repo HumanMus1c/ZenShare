@@ -9451,7 +9451,6 @@ dependencies = [
  "tarpc",
  "tokio",
  "tracing",
- "windows 0.62.2",
  "zenshare-core",
  "zenshare-ipc",
  "zenshare-ui",

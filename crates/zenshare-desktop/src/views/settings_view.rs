@@ -1,10 +1,11 @@
-//! Settings view: device name, theme, autostart, Windows Explorer context menu, and protocol info.
+//! Settings view: device name, follow-system appearance selector, autostart, Windows Explorer context menu, and protocol info.
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::{
     App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
@@ -35,7 +36,12 @@ pub fn render(
 }
 
 fn general_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
-    let is_dark = Theme::is_dark(cx);
+    let appearance_idx = match root.config.appearance {
+        Appearance::System => 0,
+        Appearance::Light => 1,
+        Appearance::Dark => 2,
+    };
+
     GroupBox::new()
         .id("group-general")
         .outline()
@@ -48,19 +54,23 @@ fn general_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl In
                 .child(Input::new(&root.device_name_input)),
             cx,
         ))
-        .child(switch_row(
-            "深色模式",
-            "切换浅色或深色界面主题",
-            Switch::new("sw-dark-mode")
-                .checked(is_dark)
-                .on_change(cx.listener(|this, next, window, cx| {
-                    let app = if *next {
-                        Appearance::Dark
-                    } else {
-                        Appearance::Light
+        .child(control_row(
+            "外观主题",
+            "自动跟随 Windows 浅色/深色系统主题，或手动锁定",
+            TabBar::new("sw-appearance")
+                .segmented()
+                .selected_index(appearance_idx)
+                .on_click(cx.listener(|this, idx, window, cx| {
+                    let next = match *idx {
+                        1 => Appearance::Light,
+                        2 => Appearance::Dark,
+                        _ => Appearance::System,
                     };
-                    this.set_appearance(app, window, cx);
-                })),
+                    this.set_appearance(next, window, cx);
+                }))
+                .child(Tab::new().label("跟随系统"))
+                .child(Tab::new().label("浅色"))
+                .child(Tab::new().label("深色")),
             cx,
         ))
         .child(switch_row(

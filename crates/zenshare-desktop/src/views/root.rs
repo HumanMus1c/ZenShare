@@ -11,7 +11,8 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div, img, px, rgb,
+    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window, div, img, px,
+    rgb,
 };
 use zenshare_core::config::{Appearance, Config, ConfigFile};
 use zenshare_core::context_menu::{self, ContextMenuStatus};
@@ -23,7 +24,6 @@ use zenshare_ipc::{
 };
 use zenshare_ui::{format_bytes, phase_label};
 
-use crate::file_dialog;
 use crate::ipc_client::{GuiUpdate, Handle as IpcHandle, UiCommand};
 use crate::theme::Theme;
 use crate::views::{devices_view, history_view, settings_view};
@@ -68,6 +68,8 @@ pub struct ZenShareRoot {
     pub device_name_input: Entity<InputState>,
     #[expect(dead_code, reason = "subscription must remain alive for view lifetime")]
     device_name_sub: Subscription,
+    #[expect(dead_code, reason = "subscription keeps OS appearance tracking alive")]
+    appearance_sub: Subscription,
     ipc_tx: tokio::sync::mpsc::UnboundedSender<UiCommand>,
 }
 
@@ -98,6 +100,16 @@ impl ZenShareRoot {
                     }
                 }
             });
+
+        let weak_appearance = cx.entity().downgrade();
+        let appearance_sub = window.observe_window_appearance(move |window, cx| {
+            let should_follow = weak_appearance
+                .read_with(cx, |view, _| view.config.appearance == Appearance::System)
+                .unwrap_or(false);
+            if should_follow {
+                Theme::apply_appearance(Appearance::System, Some(window), cx);
+            }
+        });
 
         let initial_version = if source.is_mock() {
             format!("{}-mock", env!("CARGO_PKG_VERSION"))
@@ -132,6 +144,7 @@ impl ZenShareRoot {
             },
             device_name_input,
             device_name_sub,
+            appearance_sub,
             ipc_tx: commands,
         };
 
@@ -156,6 +169,7 @@ impl ZenShareRoot {
     fn apply_update(&mut self, update: GuiUpdate, cx: &mut Context<Self>) {
         match update {
             GuiUpdate::Snapshot(snap) => {
+                let prev_appearance = self.config.appearance;
                 self.link_status = LinkStatus::Connected;
                 self.status = snap.status;
                 self.peers = snap.peers;
@@ -163,6 +177,9 @@ impl ZenShareRoot {
                 self.active_transfer = snap.active_transfer;
                 self.history = snap.history;
                 self.config = snap.config;
+                if self.config.appearance != prev_appearance {
+                    Theme::apply_appearance(self.config.appearance, None, cx);
+                }
                 if self.pending_intent.is_some() {
                     self.active_tab = NavTab::Devices;
                 }
@@ -218,21 +235,30 @@ impl ZenShareRoot {
         None
     }
 
-    pub fn pick_local_files(&mut self, cx: &mut Context<Self>) {
-        let picked = file_dialog::pick_files();
-        if picked.is_empty() {
-            return;
-        }
-        let mut total = 0u64;
-        for p in &picked {
-            if let Ok(meta) = std::fs::metadata(p) {
-                total = total.saturating_add(meta.len());
+    pub fn pick_local_files(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要发送的文件".into()),
+        });
+        cx.spawn(async move |this, app| {
+            if let Ok(Ok(Some(picked))) = receiver.await
+                && !picked.is_empty()
+            {
+                let total: u64 = picked
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                let _ = this.update(app, |view, cx| {
+                    view.local_selected_files = picked;
+                    view.local_selected_bytes = total;
+                    view.active_tab = NavTab::Devices;
+                    cx.notify();
+                });
             }
-        }
-        self.local_selected_files = picked;
-        self.local_selected_bytes = total;
-        self.active_tab = NavTab::Devices;
-        cx.notify();
+        })
+        .detach();
     }
 
     pub fn clear_pending_files(&mut self, cx: &mut Context<Self>) {
@@ -246,26 +272,49 @@ impl ZenShareRoot {
     }
 
     pub fn send_to_peer(&mut self, peer_key: String, cx: &mut Context<Self>) {
-        let files = if let Some(intent) = &self.pending_intent
+        let existing_files = if let Some(intent) = &self.pending_intent
             && !intent.files.is_empty()
         {
-            intent.files.clone()
+            Some(intent.files.clone())
         } else if !self.local_selected_files.is_empty() {
-            std::mem::take(&mut self.local_selected_files)
+            Some(std::mem::take(&mut self.local_selected_files))
         } else {
-            let picked = file_dialog::pick_files();
-            if picked.is_empty() {
-                return;
-            }
-            picked
+            None
         };
-        self.local_selected_bytes = 0;
-        self.toast = None;
-        let _ = self.ipc_tx.send(UiCommand::SendFiles {
-            peer_key,
-            paths: files,
+
+        if let Some(files) = existing_files {
+            self.local_selected_bytes = 0;
+            self.toast = None;
+            let _ = self.ipc_tx.send(UiCommand::SendFiles {
+                peer_key,
+                paths: files,
+            });
+            cx.notify();
+            return;
+        }
+
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要发送的文件".into()),
         });
-        cx.notify();
+        cx.spawn(async move |this, app| {
+            if let Ok(Ok(Some(picked))) = receiver.await
+                && !picked.is_empty()
+            {
+                let _ = this.update(app, |view, cx| {
+                    view.local_selected_bytes = 0;
+                    view.toast = None;
+                    let _ = view.ipc_tx.send(UiCommand::SendFiles {
+                        peer_key,
+                        paths: picked,
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn cancel_active_transfer(&mut self, transfer_id: u64, cx: &mut Context<Self>) {
@@ -522,8 +571,8 @@ impl ZenShareRoot {
                             .outline()
                             .small()
                             .label("选文件")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pick_local_files(cx);
+                            .on_click(cx.listener(|_this, _, _, cx| {
+                                Self::pick_local_files(cx);
                             })),
                     )
                     .child(
