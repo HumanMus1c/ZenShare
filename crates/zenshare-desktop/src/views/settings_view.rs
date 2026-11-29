@@ -1,14 +1,14 @@
 //! Settings view: device name, follow-system appearance selector, autostart, Windows Explorer context menu, and protocol info.
 
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
 use zenshare_core::config::Appearance;
 
@@ -99,16 +99,51 @@ fn general_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl In
 
 fn context_menu_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
     let cm = &root.context_menu;
+    let win11_desc = if cm.win11_sparse_registered {
+        "直接在 Windows 11 现代右键一级菜单展示「使用 ZenShare 发送」"
+    } else if !cm.win11_env.shell_ext_dll_present {
+        "未找到 zenshare_shell_ext.dll：请先完整编译工作区后再注册"
+    } else if !cm.win11_env.developer_mode {
+        "需先在 Windows「设置 → 开发者选项」开启开发人员模式，或使用签名脚本安装"
+    } else {
+        "点击右侧「一键注册」免管理员权限启用 Windows 11 现代右键一级菜单"
+    };
+
+    let win11_action_btn = if cm.win11_sparse_registered {
+        Button::new("btn-toggle-win11-ctx-menu")
+            .outline()
+            .small()
+            .label(if root.win11_menu_busy {
+                "卸载中…"
+            } else {
+                "卸载菜单"
+            })
+    } else {
+        Button::new("btn-toggle-win11-ctx-menu")
+            .primary()
+            .small()
+            .label(if root.win11_menu_busy {
+                "注册中…"
+            } else {
+                "一键注册"
+            })
+    }
+    .disabled(root.win11_menu_busy)
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.toggle_win11_context_menu(cx);
+    }));
+
     GroupBox::new()
         .id("group-context-menu")
         .outline()
         .title("Windows 右键菜单集成")
-        .child(control_row(
+        .child(status_control_row(
             "资源管理器右键 & 发送到",
+            status_badge(cm.classic_menu_installed, false, cx),
             if cm.classic_menu_installed {
-                "已注册：右键文件/文件夹选择「使用 ZenShare 发送」即可一键唤起发送"
+                "右键文件/文件夹选择「使用 ZenShare 发送」即可一键唤起发送"
             } else {
-                "未注册：点击右侧按钮免管理员权限写入 HKCU 右键菜单与 SendTo"
+                "点击右侧按钮免管理员权限写入 HKCU 右键菜单与 SendTo"
             },
             Button::new("btn-toggle-ctx-menu")
                 .primary()
@@ -123,20 +158,24 @@ fn context_menu_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> im
                 })),
             cx,
         ))
-        .child(control_row(
+        .child(status_control_row(
             "Win11 原生一级右键 (Sparse MSIX)",
-            if cm.win11_sparse_registered {
-                "已注册：直接在 Windows 11 现代右键一级菜单展示"
-            } else {
-                "未注册：可运行 packaging/windows/register-win11-menu.ps1 启用"
-            },
-            Button::new("btn-refresh-ctx-status")
-                .outline()
-                .small()
-                .label("刷新状态")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh_context_menu_status(cx);
-                })),
+            status_badge(cm.win11_sparse_registered, root.win11_menu_busy, cx),
+            win11_desc,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(win11_action_btn)
+                .child(
+                    Button::new("btn-refresh-ctx-status")
+                        .outline()
+                        .small()
+                        .label("刷新")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_context_menu_status(cx);
+                        })),
+                ),
             cx,
         ))
 }
@@ -178,6 +217,86 @@ fn switch_row(
     cx: &App,
 ) -> impl IntoElement {
     control_row(title, desc, control.color(Theme::primary(cx)), cx)
+}
+
+fn status_badge(registered: bool, busy: bool, cx: &App) -> impl IntoElement {
+    let (label, bg, fg, border) = if busy {
+        (
+            "处理中…",
+            Theme::warning(),
+            rgb(0x00ff_ffff).into(),
+            Theme::warning(),
+        )
+    } else if registered {
+        (
+            "已注册",
+            Theme::success(),
+            rgb(0x00ff_ffff).into(),
+            Theme::success(),
+        )
+    } else {
+        (
+            "未注册",
+            Theme::bg_subtle(cx),
+            Theme::text_muted(cx),
+            Theme::border_card(cx),
+        )
+    };
+    div()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(label)
+}
+
+fn status_control_row(
+    title: &'static str,
+    badge: impl IntoElement,
+    desc: impl Into<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Theme::text_primary(cx))
+                                .child(title),
+                        )
+                        .child(badge),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::text_muted(cx))
+                        .child(desc.into()),
+                ),
+        )
+        .child(control)
 }
 
 fn control_row(

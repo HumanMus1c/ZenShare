@@ -1,15 +1,56 @@
 param(
-    [string]$BinDir = (Join-Path $PSScriptRoot "..\..\target\release")
+    [string]$BinDir = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($BinDir)) {
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        $candidates += (Join-Path $env:CARGO_TARGET_DIR "release")
+        $candidates += (Join-Path $env:CARGO_TARGET_DIR "debug")
+    }
+    $candidates += (Join-Path $PSScriptRoot "..\..\target\release")
+    $candidates += (Join-Path $PSScriptRoot "..\..\target\debug")
+
+    $resolved = $candidates | Where-Object { Test-Path (Join-Path $_ "zenshare_shell_ext.dll") } | Select-Object -First 1
+    if ($resolved) {
+        $BinDir = $resolved
+    } else {
+        $BinDir = $candidates[0]
+    }
+}
+
 $BinDir = (Resolve-Path $BinDir).Path
 $DllPath = Join-Path $BinDir "zenshare_shell_ext.dll"
 $SendExe = Join-Path $BinDir "zenshare-send.exe"
 $DesktopExe = Join-Path $BinDir "zenshare-desktop.exe"
 
 if (-not (Test-Path $DllPath) -or -not (Test-Path $SendExe) -or -not (Test-Path $DesktopExe)) {
-    throw "Missing build artifacts in $BinDir. Run 'cargo build --release --workspace' first."
+    throw "Missing build artifacts in $BinDir. Run 'cargo build --workspace' or 'cargo build --release --workspace' first."
+}
+
+$devMode = $false
+try {
+    $unlock = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -ErrorAction SilentlyContinue
+    if ($unlock -and $unlock.AllowDevelopmentWithoutDevLicense -eq 1) {
+        $devMode = $true
+    }
+} catch {}
+
+$manifestSrc = Join-Path $PSScriptRoot "AppxManifest.xml"
+$iconSrc = Join-Path $PSScriptRoot "..\..\crates\zenshare-ui\assets\app-icon.png"
+
+if ($devMode) {
+    $stage = Join-Path $env:LOCALAPPDATA "zenshare\win11-sparse-pkg"
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    Copy-Item $manifestSrc (Join-Path $stage "AppxManifest.xml") -Force
+    Copy-Item $iconSrc (Join-Path $stage "app-icon.png") -Force
+
+    Get-AppxPackage -Name "ZenShare.WindowsContextMenu" -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+    Add-AppxPackage -Register (Join-Path $stage "AppxManifest.xml") -ExternalLocation $BinDir
+    Write-Host "Windows 11 top-level Explorer context menu registered (Developer Mode loose manifest) for $BinDir"
+    exit 0
 }
 
 $makeappx = Get-Command makeappx.exe -ErrorAction SilentlyContinue
@@ -27,14 +68,14 @@ if (-not $makeappx -or -not $signtool) {
 }
 
 if (-not $makeappx -or -not $signtool) {
-    throw "Windows SDK tools (makeappx.exe, signtool.exe) were not found. Classic HKCU menu remains usable via 'zenshare context-menu install'."
+    throw "Developer Mode is disabled and Windows SDK tools (makeappx.exe, signtool.exe) were not found. Enable Windows Developer Mode or use 'zenshare context-menu install'."
 }
 
 $stage = Join-Path $env:TEMP "zenshare-sparse-pkg"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item (Join-Path $PSScriptRoot "AppxManifest.xml") (Join-Path $stage "AppxManifest.xml")
-Copy-Item (Join-Path $PSScriptRoot "..\..\crates\zenshare-ui\assets\app-icon.png") (Join-Path $stage "app-icon.png")
+Copy-Item $manifestSrc (Join-Path $stage "AppxManifest.xml")
+Copy-Item $iconSrc (Join-Path $stage "app-icon.png")
 
 $msixPath = Join-Path $env:TEMP "ZenShareContextMenu.msix"
 Remove-Item -Force $msixPath -ErrorAction SilentlyContinue
@@ -50,5 +91,6 @@ $pwd = ConvertTo-SecureString -String "zenshare-dev" -Force -AsPlainText
 Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pwd | Out-Null
 & $signtool sign /fd SHA256 /f $pfx /p "zenshare-dev" $msixPath | Out-Host
 
+Get-AppxPackage -Name "ZenShare.WindowsContextMenu" -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
 Add-AppxPackage -Path $msixPath -ExternalLocation $BinDir
-Write-Host "Windows 11 top-level Explorer context menu registered for $BinDir"
+Write-Host "Windows 11 top-level Explorer context menu registered (signed MSIX) for $BinDir"

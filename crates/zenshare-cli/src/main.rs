@@ -8,7 +8,8 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use tarpc::context;
 use zenshare_core::context_menu::{
-    install_classic_and_sendto, query_status, uninstall_classic_and_sendto,
+    install_classic_and_sendto, install_win11_sparse, query_status, uninstall_classic_and_sendto,
+    uninstall_win11_sparse,
 };
 use zenshare_core::device_source::DeviceSource;
 use zenshare_ipc::client::{self, ConnectError, Observer};
@@ -60,6 +61,8 @@ enum Commands {
 enum ContextMenuAction {
     Install,
     Uninstall,
+    InstallWin11,
+    UninstallWin11,
     Status,
 }
 
@@ -109,13 +112,38 @@ async fn run(command: Commands, source: DeviceSource) -> Result<()> {
                 );
                 println!("SendTo shortcut installed:    {}", st.sendto_installed);
             }
+            ContextMenuAction::InstallWin11 => {
+                let st = install_win11_sparse(zenshare_ui::APP_ICON_PNG)?;
+                println!(
+                    "Win11 top-level menu active: {}",
+                    st.win11_sparse_registered
+                );
+                if let Some(pkg) = st.win11_package_full_name {
+                    println!("Win11 package:               {pkg}");
+                }
+            }
+            ContextMenuAction::UninstallWin11 => {
+                let st = uninstall_win11_sparse()?;
+                println!(
+                    "Win11 top-level menu active: {}",
+                    st.win11_sparse_registered
+                );
+            }
             ContextMenuAction::Status => {
                 let st = query_status();
-                println!("Classic context menu: {}", st.classic_menu_installed);
-                println!("SendTo shortcut:      {}", st.sendto_installed);
-                println!("Win11 top-level menu: {}", st.win11_sparse_registered);
+                println!("Classic context menu:  {}", st.classic_menu_installed);
+                println!("SendTo shortcut:       {}", st.sendto_installed);
+                println!("Win11 top-level menu:  {}", st.win11_sparse_registered);
+                if let Some(pkg) = st.win11_package_full_name {
+                    println!("Win11 package:         {pkg}");
+                }
+                println!("Win11 developer mode:  {}", st.win11_env.developer_mode);
+                println!(
+                    "Shell ext DLL present: {}",
+                    st.win11_env.shell_ext_dll_present
+                );
                 if let Some(p) = st.send_bridge_path {
-                    println!("Bridge binary:        {}", p.display());
+                    println!("Bridge binary:         {}", p.display());
                 }
             }
         },

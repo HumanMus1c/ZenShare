@@ -64,6 +64,7 @@ pub struct ZenShareRoot {
     pub config: Config,
     pub config_file: Option<ConfigFile>,
     pub context_menu: ContextMenuStatus,
+    pub win11_menu_busy: bool,
     pub toast: Option<String>,
     pub device_name_input: Entity<InputState>,
     #[expect(dead_code, reason = "subscription must remain alive for view lifetime")]
@@ -137,6 +138,7 @@ impl ZenShareRoot {
             config: initial_config,
             config_file,
             context_menu: context_menu::query_status(),
+            win11_menu_busy: false,
             toast: if quick_send {
                 Some("请选择目标设备一键发送".to_owned())
             } else {
@@ -408,6 +410,53 @@ impl ZenShareRoot {
         cx.notify();
     }
 
+    pub fn toggle_win11_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.win11_menu_busy {
+            return;
+        }
+        let currently_registered = self.context_menu.win11_sparse_registered;
+        self.win11_menu_busy = true;
+        self.toast = None;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let res = if currently_registered {
+                context_menu::uninstall_win11_sparse()
+            } else {
+                context_menu::install_win11_sparse(zenshare_ui::APP_ICON_PNG)
+            };
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, app| {
+            let res = rx.await;
+            let _ = this.update(app, |view, cx| {
+                view.win11_menu_busy = false;
+                match res {
+                    Ok(Ok(st)) => {
+                        view.context_menu = st;
+                        view.toast = Some(if view.context_menu.win11_sparse_registered {
+                            "已注册 Windows 11 原生一级右键菜单".to_owned()
+                        } else {
+                            "已卸载 Windows 11 原生一级右键菜单".to_owned()
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        view.context_menu = context_menu::query_status();
+                        view.toast = Some(format!("Win11 右键菜单操作失败: {err}"));
+                    }
+                    Err(_) => {
+                        view.context_menu = context_menu::query_status();
+                        view.toast = Some("Win11 右键菜单后台任务意外中止".to_owned());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn retry_agent_connect(&mut self, cx: &mut Context<Self>) {
         let _ = self.ipc_tx.send(UiCommand::RetryConnect);
         cx.notify();
@@ -436,7 +485,10 @@ impl Render for ZenShareRoot {
                         .on_click(cx.listener(|this, idx, _, cx| {
                             this.active_tab = match *idx {
                                 1 => NavTab::History,
-                                2 => NavTab::Settings,
+                                2 => {
+                                    this.context_menu = context_menu::query_status();
+                                    NavTab::Settings
+                                }
                                 _ => NavTab::Devices,
                             };
                             cx.notify();
