@@ -1,10 +1,11 @@
 //! Windows WinRT BLE Active Scanner and GATT Client (`00003331` / `00009955`).
 
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementWatcherStoppedEventArgs,
@@ -122,12 +123,21 @@ fn start_watcher(
 
     let accumulator = Arc::new(Mutex::new(BleSightingAccumulator::new()));
     let acc_clone = Arc::clone(&accumulator);
+    let seen_peers: Arc<Mutex<HashMap<String, (String, bool)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let seen_clone = Arc::clone(&seen_peers);
 
     let recv_token = watcher
         .Received(&TypedEventHandler::new(
             move |_sender: windows_core::Ref<'_, BluetoothLEAdvertisementWatcher>,
                   args: windows_core::Ref<'_, windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementReceivedEventArgs>| {
-                handle_ble_received(args.as_ref(), &acc_clone, peer_tx.as_ref(), raw_tx.as_ref());
+                handle_ble_received(
+                    args.as_ref(),
+                    &acc_clone,
+                    &seen_clone,
+                    peer_tx.as_ref(),
+                    raw_tx.as_ref(),
+                );
                 Ok(())
             },
         ))
@@ -177,6 +187,7 @@ fn handle_ble_received(
         &windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementReceivedEventArgs,
     >,
     accumulator: &Arc<Mutex<BleSightingAccumulator>>,
+    seen_peers: &Arc<Mutex<HashMap<String, (String, bool)>>>,
     peer_tx: Option<&mpsc::UnboundedSender<LivePeer>>,
     raw_tx: Option<&mpsc::UnboundedSender<RawBlePacket>>,
 ) {
@@ -231,6 +242,15 @@ fn handle_ble_received(
         service_data_16: &parsed_pairs,
     };
 
+    trace!(
+        ble_mac = %format_ble_mac(ble_address),
+        rssi,
+        ?local_name,
+        ?service_uuids,
+        raw_sections = raw_sections.len(),
+        "[SCAN] Raw BLE frame"
+    );
+
     let now = Instant::now();
     let parsed_peer = accumulator
         .lock()
@@ -251,6 +271,8 @@ fn handle_ble_received(
             }
         });
 
+    record_seen_peer(seen_peers, parsed_peer.as_ref());
+
     if let (Some(tx), Some(peer)) = (peer_tx, &parsed_peer) {
         let _ = tx.send(peer.clone());
     }
@@ -263,6 +285,30 @@ fn handle_ble_received(
             raw_sections,
             parsed_peer,
         });
+    }
+}
+
+fn record_seen_peer(
+    seen_peers: &Arc<Mutex<HashMap<String, (String, bool)>>>,
+    parsed_peer: Option<&LivePeer>,
+) {
+    let Some(peer) = parsed_peer else {
+        return;
+    };
+    let Ok(mut seen) = seen_peers.lock() else {
+        return;
+    };
+    let signature = (peer.name.clone(), peer.supports_5ghz);
+    if seen.get(&peer.key) != Some(&signature) {
+        seen.insert(peer.key.clone(), signature);
+        debug!(
+            key = %peer.key,
+            name = %peer.name,
+            brand = ?peer.brand,
+            rssi = ?peer.rssi,
+            supports_5ghz = peer.supports_5ghz,
+            "[SCAN] Discovered MTA peer"
+        );
     }
 }
 
@@ -289,6 +335,87 @@ pub async fn gatt_exchange_p2p_credentials(
     .map_err(|e| TransferError::Ble(format!("GATT worker panicked: {e}")))?
 }
 
+struct GattSessionGuard {
+    session: Option<GattSession>,
+    pdu_token: Option<i64>,
+    pdu_state: Arc<(Mutex<u16>, Condvar)>,
+}
+
+impl GattSessionGuard {
+    fn open(device: &BluetoothLEDevice) -> Self {
+        let session = device
+            .BluetoothDeviceId()
+            .and_then(|dev_id| GattSession::FromDeviceIdAsync(&dev_id))
+            .and_then(|op| op.join())
+            .ok();
+
+        let initial_pdu = session
+            .as_ref()
+            .and_then(|s| s.MaxPduSize().ok())
+            .unwrap_or(23);
+        let pdu_state = Arc::new((Mutex::new(initial_pdu), Condvar::new()));
+
+        let pdu_token = session.as_ref().and_then(|sess| {
+            let maintain_res = sess.SetMaintainConnection(true);
+            debug!(?maintain_res, initial_pdu, "[BLE] GattSession opened");
+            let state_ref = Arc::clone(&pdu_state);
+            sess.MaxPduSizeChanged(&TypedEventHandler::new(
+                move |sender: windows_core::Ref<'_, GattSession>,
+                      _args: windows_core::Ref<'_, windows_core::IInspectable>| {
+                    if let Some(s) = sender.as_ref()
+                        && let Ok(new_pdu) = s.MaxPduSize()
+                        && let Ok(mut guard) = state_ref.0.lock()
+                    {
+                        let old_pdu = *guard;
+                        *guard = new_pdu;
+                        state_ref.1.notify_all();
+                        info!(old_pdu, new_pdu, "[BLE] GATT MaxPduSize updated");
+                    }
+                    Ok(())
+                },
+            ))
+            .ok()
+        });
+
+        Self {
+            session,
+            pdu_token,
+            pdu_state,
+        }
+    }
+
+    fn current_pdu(&self) -> Option<u16> {
+        self.session.as_ref().and_then(|s| s.MaxPduSize().ok())
+    }
+
+    fn wait_for_mtu_upgrade(&self, timeout: Duration) {
+        if self.current_pdu().is_some_and(|pdu| pdu > 23) {
+            return;
+        }
+        let Ok(guard) = self.pdu_state.0.lock() else {
+            return;
+        };
+        if *guard > 23 {
+            return;
+        }
+        let _ = self
+            .pdu_state
+            .1
+            .wait_timeout_while(guard, timeout, |pdu| *pdu <= 23);
+    }
+}
+
+impl Drop for GattSessionGuard {
+    fn drop(&mut self) {
+        if let Some(sess) = &self.session {
+            if let Some(tok) = self.pdu_token {
+                let _ = sess.RemoveMaxPduSizeChanged(tok);
+            }
+            let _ = sess.Close();
+        }
+    }
+}
+
 fn gatt_exchange_blocking(
     ble_address: u64,
     sender_id: &str,
@@ -297,23 +424,31 @@ fn gatt_exchange_blocking(
     local_p2p_mac: &str,
     server_port: u16,
 ) -> Result<DeviceInfo, TransferError> {
+    let t0 = Instant::now();
     let device = BluetoothLEDevice::FromBluetoothAddressAsync(ble_address)
         .map_err(|e| TransferError::Ble(format!("FromBluetoothAddressAsync: {e}")))?
         .join()
         .map_err(|e| TransferError::Ble(format!("连接 BLE 设备失败: {e}")))?;
+    let connect_ms = t0.elapsed().as_millis();
+    debug!(
+        ble_mac = %format_ble_mac(ble_address),
+        conn_status = ?device.ConnectionStatus().ok(),
+        addr_type = ?device.BluetoothAddressType().ok(),
+        connect_ms,
+        "[BLE] Connected BluetoothLEDevice"
+    );
 
-    let max_pdu_size = device
-        .BluetoothDeviceId()
-        .and_then(|dev_id| GattSession::FromDeviceIdAsync(&dev_id))
-        .and_then(|op| op.join())
-        .and_then(|session| session.MaxPduSize())
-        .ok();
+    let session_guard = GattSessionGuard::open(&device);
+    let max_pdu_initial = session_guard.current_pdu();
 
+    let t_discover = Instant::now();
     let services_res = device
         .GetGattServicesForUuidAsync(uuid_to_guid(GATT_SERVICE_UUID))
         .map_err(|e| TransferError::Ble(format!("GetGattServicesForUuidAsync: {e}")))?
         .join()
         .map_err(|e| TransferError::Ble(format!("发现 GATT 服务失败: {e}")))?;
+    let discover_ms = t_discover.elapsed().as_millis();
+    let max_pdu_after_discover = session_guard.current_pdu();
 
     let status = services_res
         .Status()
@@ -336,19 +471,35 @@ fn gatt_exchange_blocking(
         .GetAt(0)
         .map_err(|e| TransferError::Ble(format!("GetAt(0): {e}")))?;
 
+    let t_read = Instant::now();
     let peer_info = read_peer_device_info(&service)?;
+    let read_ms = t_read.elapsed().as_millis();
+    let max_pdu_after_read = session_guard.current_pdu();
+
+    if max_pdu_after_read == Some(23) {
+        session_guard.wait_for_mtu_upgrade(Duration::from_millis(400));
+    }
+    let max_pdu_at_write = session_guard.current_pdu();
+
     let p2p_json =
         build_encrypted_p2p_payload(&peer_info, sender_id, ssid, psk, local_p2p_mac, server_port)?;
     info!(
         payload_bytes = p2p_json.len(),
-        ?max_pdu_size,
+        ?max_pdu_initial,
+        ?max_pdu_after_discover,
+        ?max_pdu_after_read,
+        ?max_pdu_at_write,
+        connect_ms,
+        discover_ms,
+        read_ms,
         %sender_id,
         %local_p2p_mac,
         server_port,
-        "Prepared encrypted GATT P2pInfo payload"
+        "[BLE] Prepared encrypted GATT P2pInfo payload"
     );
-    write_p2p_credentials(&service, &p2p_json)?;
+    write_p2p_credentials(&service, &p2p_json, max_pdu_at_write)?;
 
+    drop(session_guard);
     let _ = service.Close();
     let _ = device.Close();
     Ok(peer_info)
@@ -388,6 +539,11 @@ fn read_peer_device_info(
         .Value()
         .map_err(|e| TransferError::Ble(format!("ReadResult::Value: {e}")))?;
     let raw_bytes = read_ibuffer(&raw_buf).map_err(TransferError::Ble)?;
+    debug!(
+        raw_bytes = raw_bytes.len(),
+        raw_json = %String::from_utf8_lossy(&raw_bytes),
+        "[BLE] Raw DeviceInfo payload"
+    );
     let peer_info: DeviceInfo = serde_json::from_slice(&raw_bytes)
         .map_err(|e| TransferError::Ble(format!("解析对端 DeviceInfo JSON 失败: {e}")))?;
 
@@ -397,7 +553,7 @@ fn read_peer_device_info(
         cat_share = ?peer_info.cat_share,
         has_key = peer_info.key.is_some(),
         key_len = peer_info.key.as_ref().map(String::len),
-        "Read peer MTA DeviceInfo"
+        "[BLE] Read peer MTA DeviceInfo"
     );
     Ok(peer_info)
 }
@@ -441,13 +597,27 @@ fn build_encrypted_p2p_payload(
         },
     };
 
-    serde_json::to_vec(&p2p_info)
-        .map_err(|e| TransferError::Ble(format!("序列化 P2pInfo 失败: {e}")))
+    let json_bytes = serde_json::to_vec(&p2p_info)
+        .map_err(|e| TransferError::Ble(format!("序列化 P2pInfo 失败: {e}")))?;
+    debug!(
+        ssid,
+        mac = local_p2p_mac,
+        psk_len = psk.len(),
+        port = server_port,
+        sender_id,
+        cat_share = CATSHARE_COMPAT_VERSION,
+        encrypted = cipher.is_some(),
+        local_pub_key_len = p2p_info.key.as_ref().map_or(0, String::len),
+        payload_bytes = json_bytes.len(),
+        "[BLE] P2pInfo payload fields"
+    );
+    Ok(json_bytes)
 }
 
 fn write_p2p_credentials(
     service: &windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceService,
     p2p_json: &[u8],
+    max_pdu_at_write: Option<u16>,
 ) -> Result<(), TransferError> {
     let p2p_chars = service
         .GetCharacteristicsForUuidAsync(uuid_to_guid(CHAR_P2P_UUID))
@@ -465,17 +635,39 @@ fn write_p2p_credentials(
     let p2p_char = p2p_vec
         .GetAt(0)
         .map_err(|e| TransferError::Ble(format!("P2P GetAt(0): {e}")))?;
+    debug!(
+        props = ?p2p_char.CharacteristicProperties().ok(),
+        "[BLE] CHAR_P2P properties"
+    );
 
+    let t_write = Instant::now();
     let write_buf = write_ibuffer(p2p_json).map_err(TransferError::Ble)?;
-    let write_status = p2p_char
-        .WriteValueWithOptionAsync(&write_buf, GattWriteOption::WriteWithResponse)
-        .map_err(|e| TransferError::Ble(format!("WriteValueWithOptionAsync: {e}")))?
+    let write_res = p2p_char
+        .WriteValueWithResultAndOptionAsync(&write_buf, GattWriteOption::WriteWithResponse)
+        .map_err(|e| TransferError::Ble(format!("WriteValueWithResultAndOptionAsync: {e}")))?
         .join()
         .map_err(|e| TransferError::Ble(format!("写入 P2P 凭据失败: {e}")))?;
+    let write_ms = t_write.elapsed().as_millis();
+    let write_status = write_res
+        .Status()
+        .map_err(|e| TransferError::Ble(format!("GattWriteResult::Status: {e}")))?;
+    let protocol_error = write_res.ProtocolError().ok().and_then(|r| r.Value().ok());
+    info!(
+        ?write_status,
+        ?protocol_error,
+        ?max_pdu_at_write,
+        payload_bytes = p2p_json.len(),
+        write_ms,
+        "[BLE] CHAR_P2P write result"
+    );
     if write_status != GattCommunicationStatus::Success {
-        warn!(?write_status, "CHAR_P2P write did not report Success");
+        warn!(
+            ?write_status,
+            ?protocol_error,
+            "[BLE] CHAR_P2P write did not report Success"
+        );
         return Err(TransferError::Ble(format!(
-            "写入 P2P 凭据状态异常: {write_status:?}"
+            "写入 P2P 凭据状态异常: {write_status:?} (protocol_error={protocol_error:?})"
         )));
     }
     Ok(())

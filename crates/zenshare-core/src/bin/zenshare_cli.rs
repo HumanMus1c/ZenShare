@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use tokio::sync::mpsc;
-use zenshare_core::config::ConfigFile;
+use zenshare_core::config::{ConfigFile, LogLevel};
 use zenshare_core::context_menu::{
     check_firewall_public_allowed, install_classic_and_sendto, install_win11_sparse, query_status,
     uninstall_classic_and_sendto, uninstall_win11_sparse,
@@ -36,6 +36,14 @@ use zenshare_transport::mock::MockMtaAdapter;
 struct Cli {
     #[arg(long, global = true, help = "Use scripted --mock demo devices")]
     mock: bool,
+    #[arg(
+        short,
+        long,
+        global = true,
+        action = clap::ArgAction::Count,
+        help = "Increase log verbosity (-v = debug, -vv = trace)"
+    )]
+    verbose: u8,
     #[command(subcommand)]
     command: Commands,
 }
@@ -108,6 +116,8 @@ struct DiagReport {
     win11_developer_mode: bool,
     shell_ext_dll_present: bool,
     firewall_public_allowed: bool,
+    log_level: String,
+    wifi_adapters: Vec<String>,
     app_exe_path: Option<String>,
     config_dir: Option<String>,
     state_dir: Option<String>,
@@ -116,8 +126,13 @@ struct DiagReport {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    zenshare_core::logging::init_stderr();
     let cli = Cli::parse();
+    let default_level = match cli.verbose {
+        0 => LogLevel::Info,
+        1 => LogLevel::Debug,
+        _ => LogLevel::Trace,
+    };
+    zenshare_core::logging::init_stderr_with_level(default_level);
     let source = DeviceSource::requested(cli.mock);
 
     match run(cli.command, source).await {
@@ -168,20 +183,40 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     let log_path = st_dir.as_ref().map(|d| d.join("zenshare.log"));
 
     #[cfg(target_os = "windows")]
-    let (p2p_mac, p2p_ipv4s) = {
+    let (p2p_mac, p2p_ipv4s, wifi_adapters) = {
         let info = zenshare_transport::windows_wfd::query_wifi_direct_adapter();
+        let adapters = zenshare_transport::windows_wfd::list_wifi_adapters()
+            .into_iter()
+            .map(|a| {
+                format!(
+                    "{} [if={}, wfd={}, up={}, mac={}, ips={:?}]",
+                    a.desc,
+                    a.if_index,
+                    a.is_wfd_virtual,
+                    a.is_up,
+                    a.mac.as_deref().unwrap_or("-"),
+                    a.ipv4s
+                )
+            })
+            .collect::<Vec<_>>();
         (
             info.p2p_mac,
             info.ipv4_addrs
                 .into_iter()
                 .map(|ip| ip.to_string())
                 .collect::<Vec<_>>(),
+            adapters,
         )
     };
     #[cfg(not(target_os = "windows"))]
-    let (p2p_mac, p2p_ipv4s): (Option<String>, Vec<String>) = (None, Vec::new());
+    let (p2p_mac, p2p_ipv4s, wifi_adapters): (Option<String>, Vec<String>, Vec<String>) =
+        (None, Vec::new(), Vec::new());
 
     let firewall_public_allowed = check_firewall_public_allowed(cm.app_exe_path.as_deref());
+    let config_log_level = ConfigFile::load_or_default()
+        .map_or(LogLevel::Debug, |(cfg, _)| cfg.log_level)
+        .as_str()
+        .to_owned();
 
     let report = DiagReport {
         app_running: running,
@@ -198,6 +233,8 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
         win11_developer_mode: cm.win11_env.developer_mode,
         shell_ext_dll_present: cm.win11_env.shell_ext_dll_present,
         firewall_public_allowed,
+        log_level: config_log_level,
+        wifi_adapters,
         app_exe_path: cm.app_exe_path.map(|p| p.display().to_string()),
         config_dir: cfg_dir.map(|p| p.display().to_string()),
         state_dir: st_dir.map(|p| p.display().to_string()),
@@ -209,6 +246,11 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
         return Ok(());
     }
 
+    print_diag_report(&report);
+    Ok(())
+}
+
+fn print_diag_report(report: &DiagReport) {
     println!("ZenShare.exe running:  {}", report.app_running);
     println!(
         "Bluetooth BLE:         {} {}",
@@ -232,6 +274,12 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     if !report.p2p_ipv4s.is_empty() {
         println!("P2P adapter IPv4s:     {}", report.p2p_ipv4s.join(", "));
     }
+    if !report.wifi_adapters.is_empty() {
+        println!("Wi-Fi adapters:");
+        for adapter in &report.wifi_adapters {
+            println!("  - {adapter}");
+        }
+    }
     println!("Classic context menu:  {}", report.classic_menu_installed);
     println!("SendTo shortcut:       {}", report.sendto_installed);
     println!("Win11 top-level menu:  {}", report.win11_sparse_registered);
@@ -245,6 +293,7 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     } else {
         println!("Firewall allow (Public): false (hint: run tools\\配置防火墙.bat as Admin)");
     }
+    println!("Log level (config):    {}", report.log_level);
     if let Some(exe) = &report.app_exe_path {
         println!("App binary:            {exe}");
     }
@@ -254,7 +303,6 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     if let Some(log) = &report.log_path {
         println!("Log file:              {log}");
     }
-    Ok(())
 }
 
 async fn handle_scan(source: DeviceSource, raw: bool, secs: u64) -> Result<()> {

@@ -119,7 +119,7 @@ struct ServerShared {
     total_size: u64,
     cancel: TransferCancelToken,
     events_tx: mpsc::UnboundedSender<TransferEvent>,
-    tcp_accepted: AtomicUsize,
+    tcp_accepted: Arc<AtomicUsize>,
     ws_connected: Notify,
     download_started: Notify,
     download_finished: Notify,
@@ -159,6 +159,14 @@ impl MtaSenderServer {
             SenderProtocol::with_sender_id(device_name.clone(), sender_id.clone(), specs.clone());
         let task_id = proto_preview.task_id.clone();
 
+        info!(
+            port = local_addr.port(),
+            ?extra_ips,
+            %task_id,
+            %sender_id,
+            "[WS] MTA HTTPS/WSS sender server bound"
+        );
+
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let shared = Arc::new(ServerShared {
             device_name,
@@ -169,7 +177,7 @@ impl MtaSenderServer {
             total_size,
             cancel,
             events_tx,
-            tcp_accepted: AtomicUsize::new(0),
+            tcp_accepted: Arc::new(AtomicUsize::new(0)),
             ws_connected: Notify::new(),
             download_started: Notify::new(),
             download_finished: Notify::new(),
@@ -187,14 +195,17 @@ impl MtaSenderServer {
                             break;
                         };
                         shared_loop.tcp_accepted.fetch_add(1, Ordering::Relaxed);
-                        info!(%remote, "MTA TCP connection accepted");
+                        info!(%remote, "[WS] MTA TCP connection accepted");
                         let acceptor = acceptor.clone();
                         let shared_conn = Arc::clone(&shared_loop);
                         tokio::spawn(async move {
                             let tls_stream = match acceptor.accept(stream).await {
-                                Ok(s) => s,
+                                Ok(s) => {
+                                    info!(%remote, "[WS] MTA TLS handshake succeeded");
+                                    s
+                                }
                                 Err(err) => {
-                                    warn!(%remote, error = %err, "MTA TLS handshake failed");
+                                    warn!(%remote, error = %err, "[WS] MTA TLS handshake failed");
                                     return;
                                 }
                             };
@@ -236,6 +247,11 @@ impl MtaSenderServer {
     #[must_use]
     pub fn tcp_accepted_count(&self) -> usize {
         self.shared.tcp_accepted.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn tcp_accepted_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.shared.tcp_accepted)
     }
 
     #[must_use]
@@ -405,7 +421,7 @@ fn handle_zip_download(
             .unwrap_or_else(|_| Response::new(full_body("")));
     }
 
-    info!(%remote, task_id = %shared.task_id, "Peer started ZIP download");
+    info!(%remote, task_id = %shared.task_id, "[HTTP] Peer started ZIP download");
     shared.download_started.notify_waiters();
 
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
@@ -441,9 +457,11 @@ fn handle_zip_download(
                     bytes_sent: total_bytes,
                     total_bytes,
                 });
+                info!(%remote, total_bytes, "[HTTP] ZIP stream finished");
                 shared_done.download_finished.notify_waiters();
             }
             Err(err) => {
+                warn!(%remote, error = %err, "[HTTP] ZIP stream failed");
                 let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
             }
         }
@@ -464,7 +482,7 @@ async fn run_ws_session<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    info!(%remote, "MTA WebSocket session connected");
+    info!(%remote, "[WS] MTA WebSocket session connected");
     shared.ws_connected.notify_waiters();
 
     let mut protocol = SenderProtocol::with_sender_id(
@@ -475,7 +493,9 @@ async fn run_ws_session<S>(
     protocol.task_id = shared.task_id.clone();
 
     for msg in protocol.start_handshake() {
-        if let Err(err) = ws.send(Message::Text(msg.serialize().into())).await {
+        let wire = msg.serialize();
+        debug!(%remote, frame = %wire, "[WS -> peer]");
+        if let Err(err) = ws.send(Message::Text(wire.into())).await {
             finish_outcome(&shared, WsOutcome::Failed(format!("WS send failed: {err}"))).await;
             return;
         }
@@ -484,20 +504,23 @@ async fn run_ws_session<S>(
     while let Some(frame) = ws.next().await {
         match frame {
             Ok(Message::Text(text)) => {
+                debug!(%remote, frame = %text, "[WS <- peer]");
                 let Some(parsed) = WsMessage::parse(text.as_str()) else {
-                    warn!(%remote, raw = %text, "Ignoring malformed WS frame");
+                    warn!(%remote, raw = %text, "[WS] Ignoring malformed WS frame");
                     continue;
                 };
                 let (event, reply) = protocol.on_ws_message(&parsed);
-                if let Some(reply_msg) = reply
-                    && let Err(err) = ws.send(Message::Text(reply_msg.serialize().into())).await
-                {
-                    finish_outcome(
-                        &shared,
-                        WsOutcome::Failed(format!("WS reply failed: {err}")),
-                    )
-                    .await;
-                    return;
+                if let Some(reply_msg) = reply {
+                    let reply_wire = reply_msg.serialize();
+                    debug!(%remote, frame = %reply_wire, "[WS -> peer]");
+                    if let Err(err) = ws.send(Message::Text(reply_wire.into())).await {
+                        finish_outcome(
+                            &shared,
+                            WsOutcome::Failed(format!("WS reply failed: {err}")),
+                        )
+                        .await;
+                        return;
+                    }
                 }
                 if let Some(ev) = event {
                     match ev {

@@ -29,7 +29,7 @@ use gpui_kit::{
 };
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
-use zenshare_core::config::{Config, ConfigFile};
+use zenshare_core::config::{Config, ConfigFile, LogLevel};
 use zenshare_core::device_memory::RememberedDeviceStore;
 use zenshare_core::device_source::{DeviceSource, MOCK_VERSION_SUFFIX};
 use zenshare_core::history::TransferHistoryStore;
@@ -386,6 +386,53 @@ fn spawn_app_event_loop(
     .detach();
 }
 
+fn log_startup_banner(
+    demo: bool,
+    background: bool,
+    log_info: &zenshare_core::logging::LoggingInfo,
+    config_log_level: LogLevel,
+) {
+    let exe_path = std::env::current_exe().ok();
+    let cfg_dir = zenshare_core::paths::config_dir().ok();
+    let fw_public_allowed =
+        zenshare_core::context_menu::check_firewall_public_allowed(exe_path.as_deref());
+    #[cfg(target_os = "windows")]
+    let wifi_summary: Vec<String> = zenshare_transport::windows_wfd::list_wifi_adapters()
+        .into_iter()
+        .map(|a| {
+            format!(
+                "{} [if={}, wfd={}, up={}, mac={}, ips={:?}]",
+                a.desc,
+                a.if_index,
+                a.is_wfd_virtual,
+                a.is_up,
+                a.mac.as_deref().unwrap_or("-"),
+                a.ipv4s
+            )
+        })
+        .collect();
+    #[cfg(not(target_os = "windows"))]
+    let wifi_summary: Vec<String> = Vec::new();
+
+    info!(
+        version = %app_version(demo),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        pid = std::process::id(),
+        demo,
+        background,
+        ?exe_path,
+        ?cfg_dir,
+        log_path = ?log_info.log_path,
+        effective_filter = %log_info.effective_filter,
+        env_overridden = log_info.env_overridden,
+        config_log_level = config_log_level.as_str(),
+        firewall_public_allowed = fw_public_allowed,
+        ?wifi_summary,
+        "ZenShare starting"
+    );
+}
+
 fn main() -> Result<()> {
     let parsed = parse_args();
 
@@ -400,20 +447,17 @@ fn main() -> Result<()> {
         Err(e) => return Err(anyhow::Error::from(e)),
     };
 
-    zenshare_core::logging::init_agent_file("zenshare.log");
-    std::panic::set_hook(Box::new(|info| {
-        error!(%info, "ZenShare panicked");
-        eprintln!("ZenShare panic: {info}");
-    }));
+    let log_info = zenshare_core::logging::init_app_file("zenshare.log", LogLevel::Debug);
 
     let demo = DeviceSource::requested(parsed.mock_flag).is_mock();
-    info!(
-        demo,
-        background = parsed.background_flag,
-        "ZenShare starting"
-    );
-
     let stores = load_stores()?;
+    zenshare_core::logging::apply_level(stores.config.log_level);
+    log_startup_banner(
+        demo,
+        parsed.background_flag,
+        &log_info,
+        stores.config.log_level,
+    );
     i18n::set_locale(stores.config.language.as_deref());
     #[cfg(target_os = "windows")]
     if !demo {

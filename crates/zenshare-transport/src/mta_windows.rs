@@ -1,10 +1,12 @@
 //! Windows native MTA adapter wiring WinRT BLE + Wi-Fi Direct + TLS/WSS/HTTPS.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zenshare_mta::archive::collect_zip_inputs;
 use zenshare_mta::models::{generate_random_psk, generate_random_ssid, generate_sender_id};
 use zenshare_mta::{ProtocolKind, TransferPhase};
@@ -18,9 +20,244 @@ use crate::windows_ble::{
     gatt_exchange_p2p_credentials, probe_bluetooth_radio, start_ble_discovery,
 };
 use crate::windows_wfd::{
-    WinRtWifiDirectAp, probe_wifi_direct_radio, query_arp_neighbors_on_subnet,
-    wait_for_active_adapter,
+    HostWifiDirectInfo, WifiAdapterSnapshot, WinRtWifiDirectAp, list_wifi_adapters,
+    probe_wifi_direct_radio, query_arp_entries_for_adapter, wait_for_active_adapter_diff,
 };
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn summarize_adapters(adapters: &[WifiAdapterSnapshot]) -> Vec<String> {
+    adapters
+        .iter()
+        .map(|a| {
+            format!(
+                "[if={} wfd={} up={} status={} mac={} ips={:?} desc=\"{}\"]",
+                a.if_index,
+                a.is_wfd_virtual,
+                a.is_up,
+                a.oper_status,
+                a.mac.as_deref().unwrap_or("-"),
+                a.ipv4s,
+                a.desc
+            )
+        })
+        .collect()
+}
+
+fn spawn_wait_heartbeat(
+    adapter_info: &HostWifiDirectInfo,
+    tcp_accepted: Arc<AtomicUsize>,
+) -> AbortOnDrop {
+    let hb_if_index = adapter_info.if_index;
+    let hb_ips = adapter_info.ipv4_addrs.clone();
+    let hb_started = Instant::now();
+    AbortOnDrop(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let ips_copy = hb_ips.clone();
+            let (arp_subnet, arp_if_entries, wfd_up_adapters) =
+                tokio::task::spawn_blocking(move || {
+                    let (sub, if_ent) = query_arp_entries_for_adapter(hb_if_index, &ips_copy);
+                    let up: Vec<String> = list_wifi_adapters()
+                        .into_iter()
+                        .filter(|a| a.is_wfd_virtual && a.is_up)
+                        .map(|a| format!("{}[if={}, {:?}]", a.desc, a.if_index, a.ipv4s))
+                        .collect();
+                    (sub, if_ent, up)
+                })
+                .await
+                .unwrap_or_default();
+            debug!(
+                elapsed_secs = hb_started.elapsed().as_secs(),
+                tcp_accepted = tcp_accepted.load(Ordering::Relaxed),
+                ?arp_subnet,
+                ?arp_if_entries,
+                ?wfd_up_adapters,
+                "[WIFI] Waiting for peer heartbeat"
+            );
+        }
+    }))
+}
+
+async fn diagnose_ws_timeout(
+    msg: &str,
+    adapter_info: &HostWifiDirectInfo,
+    wfd_ap: &WinRtWifiDirectAp,
+    port: u16,
+    local_mac: &str,
+    ssid: &str,
+) -> TransferError {
+    let go_ips = adapter_info.ipv4_addrs.clone();
+    let if_index = adapter_info.if_index;
+    let (arp_subnet, arp_if_entries) =
+        tokio::task::spawn_blocking(move || query_arp_entries_for_adapter(if_index, &go_ips))
+            .await
+            .unwrap_or_default();
+    let pub_status = wfd_ap.status_snapshot();
+    warn!(
+        ?arp_subnet,
+        ?arp_if_entries,
+        ?pub_status,
+        port,
+        %local_mac,
+        %ssid,
+        "[WIFI] WebSocket connect timed out with 0 TCP connections"
+    );
+    if !arp_subnet.is_empty() {
+        return TransferError::Timeout(format!(
+            "对方已连入热点 ({}) 但未连通本机端口 {}：可能被 Windows 防火墙（公用网络）拦截，请运行 tools\\配置防火墙.bat 或在防火墙放行 ZenShare.exe",
+            arp_subnet.join(", "),
+            port
+        ));
+    }
+    if !arp_if_entries.is_empty() {
+        return TransferError::Timeout(format!(
+            "检测到对端可能连入接口但未拿到有效 DHCP IP ({})，无法连通端口 {}：请检查 Windows 移动热点/ICS DHCP 服务",
+            arp_if_entries.join(", "),
+            port
+        ));
+    }
+    TransferError::Timeout(format!(
+        "{msg}（35s 内未检测到对端接入热点 {ssid} / MAC {local_mac}，请确认对端未处于锁屏且本机未开启 Windows 移动热点）"
+    ))
+}
+
+async fn start_wfd_and_wait_adapter(
+    ssid: &str,
+    psk: &str,
+) -> Result<(WinRtWifiDirectAp, HostWifiDirectInfo), TransferError> {
+    let before_adapters = tokio::task::spawn_blocking(list_wifi_adapters)
+        .await
+        .unwrap_or_default();
+    let already_up_wfd: Vec<String> = before_adapters
+        .iter()
+        .filter(|a| a.is_wfd_virtual && a.is_up)
+        .map(|a| format!("{} (if={}, ips={:?})", a.desc, a.if_index, a.ipv4s))
+        .collect();
+    debug!(adapters = ?summarize_adapters(&before_adapters), "[WIFI] Adapter snapshot before Start()");
+    if !already_up_wfd.is_empty() {
+        warn!(
+            ?already_up_wfd,
+            "[WIFI] Wi-Fi Direct virtual adapter was already Up before Start() (Mobile Hotspot or existing P2P group may conflict)"
+        );
+    }
+
+    let wfd_ap = WinRtWifiDirectAp::start(ssid, psk).await?;
+    let adapter_info = wait_for_active_adapter_diff(&before_adapters, Duration::from_secs(3)).await;
+    let after_adapters = tokio::task::spawn_blocking(list_wifi_adapters)
+        .await
+        .unwrap_or_default();
+    debug!(adapters = ?summarize_adapters(&after_adapters), "[WIFI] Adapter snapshot after Start()");
+    Ok((wfd_ap, adapter_info))
+}
+
+async fn run_send_files(
+    local_device_name: String,
+    peer: LivePeer,
+    paths: Vec<PathBuf>,
+    cancel: TransferCancelToken,
+    events_tx: mpsc::UnboundedSender<TransferEvent>,
+) -> Result<TransferOutcomeInfo, TransferError> {
+    let Some(ble_addr) = peer.ble_address else {
+        return Err(TransferError::Ble(
+            "该设备当前缺少在线蓝牙地址，请等待扫描刷新后再试".to_owned(),
+        ));
+    };
+
+    let _ = events_tx.send(TransferEvent::Phase(TransferPhase::Preparing));
+    let (zip_files, specs) =
+        collect_zip_inputs(&paths).map_err(|e| TransferError::InvalidFiles(e.to_string()))?;
+
+    if cancel.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+
+    let _ = events_tx.send(TransferEvent::Phase(TransferPhase::StartingWifiDirect));
+    let ssid = generate_random_ssid();
+    let psk = generate_random_psk();
+    let sender_id = generate_sender_id();
+    let (wfd_ap, adapter_info) = start_wfd_and_wait_adapter(&ssid, &psk).await?;
+
+    let local_mac = adapter_info
+        .p2p_mac
+        .clone()
+        .unwrap_or_else(|| "02:00:00:00:00:00".to_owned());
+    info!(
+        %ssid,
+        adapter = ?adapter_info.adapter_desc,
+        if_index = ?adapter_info.if_index,
+        %local_mac,
+        ipv4s = ?adapter_info.ipv4_addrs,
+        is_up = adapter_info.is_up,
+        "[WIFI] Wi-Fi Direct Autonomous GO network interface ready"
+    );
+
+    let (server, outcome_rx) = MtaSenderServer::bind(
+        local_device_name,
+        sender_id.clone(),
+        zip_files,
+        specs,
+        &adapter_info.ipv4_addrs,
+        cancel.clone(),
+        events_tx.clone(),
+    )
+    .await?;
+
+    if cancel.is_cancelled() {
+        server.shutdown();
+        return Err(TransferError::Cancelled);
+    }
+
+    let _ = events_tx.send(TransferEvent::Phase(TransferPhase::GattHandshake));
+    let peer_info = gatt_exchange_p2p_credentials(
+        ble_addr,
+        sender_id,
+        ssid.clone(),
+        psk,
+        local_mac.clone(),
+        server.port(),
+    )
+    .await?;
+
+    info!(
+        peer = %peer.name,
+        port = server.port(),
+        peer_mac = %peer_info.mac,
+        "[BLE] GATT credentials written, waiting for peer Wi-Fi Direct & WSS"
+    );
+
+    let _ = events_tx.send(TransferEvent::Phase(TransferPhase::WaitingPeerConnect));
+    let heartbeat_guard = spawn_wait_heartbeat(&adapter_info, server.tcp_accepted_handle());
+    let wait_res = server.wait_for_completion(outcome_rx).await;
+    drop(heartbeat_guard);
+
+    let bytes_sent = match wait_res {
+        Ok(bytes) => bytes,
+        Err(TransferError::Timeout(msg)) if server.tcp_accepted_count() == 0 => {
+            return Err(diagnose_ws_timeout(
+                &msg,
+                &adapter_info,
+                &wfd_ap,
+                server.port(),
+                &local_mac,
+                &ssid,
+            )
+            .await);
+        }
+        Err(err) => return Err(err),
+    };
+
+    Ok(TransferOutcomeInfo {
+        peer_p2p_mac: Some(peer_info.mac),
+        bytes_sent,
+    })
+}
 
 #[derive(Debug, Default)]
 pub struct MtaWindowsAdapter;
@@ -66,109 +303,12 @@ impl ProtocolAdapter for MtaWindowsAdapter {
         cancel: TransferCancelToken,
         events_tx: mpsc::UnboundedSender<TransferEvent>,
     ) -> BoxFuture<'_, Result<TransferOutcomeInfo, TransferError>> {
-        Box::pin(async move {
-            let Some(ble_addr) = peer.ble_address else {
-                return Err(TransferError::Ble(
-                    "该设备当前缺少在线蓝牙地址，请等待扫描刷新后再试".to_owned(),
-                ));
-            };
-
-            let _ = events_tx.send(TransferEvent::Phase(TransferPhase::Preparing));
-            let (zip_files, specs) = collect_zip_inputs(&paths)
-                .map_err(|e| TransferError::InvalidFiles(e.to_string()))?;
-
-            if cancel.is_cancelled() {
-                return Err(TransferError::Cancelled);
-            }
-
-            let _ = events_tx.send(TransferEvent::Phase(TransferPhase::StartingWifiDirect));
-            let ssid = generate_random_ssid();
-            let psk = generate_random_psk();
-            let sender_id = generate_sender_id();
-            let _wfd_ap = WinRtWifiDirectAp::start(&ssid, &psk).await?;
-
-            let adapter_info = wait_for_active_adapter(Duration::from_secs(3)).await;
-            let local_mac = adapter_info
-                .p2p_mac
-                .clone()
-                .unwrap_or_else(|| "02:00:00:00:00:00".to_owned());
-            info!(
-                %ssid,
-                adapter = ?adapter_info.adapter_desc,
-                %local_mac,
-                ipv4s = ?adapter_info.ipv4_addrs,
-                is_up = adapter_info.is_up,
-                "Wi-Fi Direct Autonomous GO network interface ready"
-            );
-
-            let (server, outcome_rx) = MtaSenderServer::bind(
-                local_device_name,
-                sender_id.clone(),
-                zip_files,
-                specs,
-                &adapter_info.ipv4_addrs,
-                cancel.clone(),
-                events_tx.clone(),
-            )
-            .await?;
-
-            if cancel.is_cancelled() {
-                server.shutdown();
-                return Err(TransferError::Cancelled);
-            }
-
-            let _ = events_tx.send(TransferEvent::Phase(TransferPhase::GattHandshake));
-            let peer_info = gatt_exchange_p2p_credentials(
-                ble_addr,
-                sender_id,
-                ssid.clone(),
-                psk,
-                local_mac.clone(),
-                server.port(),
-            )
-            .await?;
-
-            info!(
-                peer = %peer.name,
-                port = server.port(),
-                peer_mac = %peer_info.mac,
-                "GATT credentials written, waiting for peer Wi-Fi Direct & WSS"
-            );
-
-            let _ = events_tx.send(TransferEvent::Phase(TransferPhase::WaitingPeerConnect));
-            let bytes_sent = match server.wait_for_completion(outcome_rx).await {
-                Ok(bytes) => bytes,
-                Err(TransferError::Timeout(msg)) if server.tcp_accepted_count() == 0 => {
-                    let go_ips = adapter_info.ipv4_addrs.clone();
-                    let arp_peers =
-                        tokio::task::spawn_blocking(move || query_arp_neighbors_on_subnet(&go_ips))
-                            .await
-                            .unwrap_or_default();
-                    warn!(
-                        ?arp_peers,
-                        port = server.port(),
-                        %local_mac,
-                        %ssid,
-                        "WebSocket connect timed out with 0 TCP connections"
-                    );
-                    if !arp_peers.is_empty() {
-                        return Err(TransferError::Timeout(format!(
-                            "对方已连入热点 ({}) 但未连通本机端口 {}：可能被 Windows 防火墙（公用网络）拦截，请运行 tools\\配置防火墙.bat 或在防火墙放行 ZenShare.exe",
-                            arp_peers.join(", "),
-                            server.port()
-                        )));
-                    }
-                    return Err(TransferError::Timeout(format!(
-                        "{msg}（35s 内未检测到对端接入热点 {ssid} / MAC {local_mac}，请确认对端未处于锁屏且本机未开启 Windows 移动热点）"
-                    )));
-                }
-                Err(err) => return Err(err),
-            };
-
-            Ok(TransferOutcomeInfo {
-                peer_p2p_mac: Some(peer_info.mac),
-                bytes_sent,
-            })
-        })
+        Box::pin(run_send_files(
+            local_device_name,
+            peer,
+            paths,
+            cancel,
+            events_tx,
+        ))
     }
 }

@@ -8,6 +8,71 @@ use thiserror::Error;
 
 use crate::paths::{self, PathsError};
 
+/// Runtime tracing verbosity preset persisted in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    #[default]
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Error,
+        Self::Warn,
+        Self::Info,
+        Self::Debug,
+        Self::Trace,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "error" => Some(Self::Error),
+            "warn" | "warning" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            "trace" => Some(Self::Trace),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn filter_directive(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => {
+                "info,ZenShare=debug,zenshare_cli=debug,zenshare_core=debug,zenshare_desktop=debug,zenshare_mta=debug,zenshare_transport=debug"
+            }
+            Self::Trace => {
+                "info,ZenShare=trace,zenshare_cli=trace,zenshare_core=trace,zenshare_desktop=trace,zenshare_mta=trace,zenshare_transport=trace,tokio_tungstenite=debug,rustls=debug"
+            }
+        }
+    }
+}
+
 /// UI appearance preference. Variants are append-only (crosses IPC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -29,6 +94,7 @@ pub struct Config {
     pub device_name: String,
     pub appearance: Appearance,
     pub language: Option<String>,
+    pub log_level: LogLevel,
     pub launch_at_login: bool,
     pub show_in_tray: bool,
     pub prefer_5ghz: bool,
@@ -42,6 +108,7 @@ impl Default for Config {
             device_name: default_host_device_name(),
             appearance: Appearance::System,
             language: None,
+            log_level: LogLevel::Debug,
             launch_at_login: true,
             show_in_tray: true,
             prefer_5ghz: true,

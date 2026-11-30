@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Mutex, mpsc};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zenshare_mta::archive::collect_zip_inputs;
 use zenshare_mta::{RadioStatus, ScanHealth, TransferPhase};
 use zenshare_transport::{
@@ -67,6 +67,11 @@ fn spawn_progress_tracker(
         while let Some(ev) = ev_rx.recv().await {
             match ev {
                 TransferEvent::Phase(phase) => {
+                    debug!(
+                        transfer_id = live_transfer.id,
+                        ?phase,
+                        "[TRANSFER] phase changed"
+                    );
                     live_transfer.phase = phase;
                 }
                 TransferEvent::Progress {
@@ -342,6 +347,15 @@ impl Orchestrator {
 
         let this = self.clone();
         let started_unix = now_unix();
+        info!(
+            transfer_id,
+            peer_key = %peer_key,
+            peer_name = %peer_display_name,
+            file_count,
+            total_bytes,
+            ?file_names,
+            "[TRANSFER] Starting outbound transfer"
+        );
         let meta = TransferRecordMeta {
             peer_key,
             peer_display_name,

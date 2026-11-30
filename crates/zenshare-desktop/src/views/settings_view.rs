@@ -10,7 +10,7 @@ use gpui_kit::{
     App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
-use zenshare_core::config::Appearance;
+use zenshare_core::config::{Appearance, LogLevel};
 
 use crate::theme::Theme;
 use crate::views::root::ZenShareRoot;
@@ -32,6 +32,7 @@ pub fn render(
         .gap(px(12.0))
         .child(general_group(root, cx))
         .child(context_menu_group(root, cx))
+        .child(diagnostics_group(root, cx))
         .child(protocol_group(root, cx))
 }
 
@@ -163,6 +164,50 @@ fn context_menu_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> im
             status_badge(cm.win11_sparse_registered, root.win11_menu_busy, cx),
             win11_desc,
             win11_action_btn,
+            cx,
+        ))
+}
+
+fn diagnostics_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
+    let level_idx = match root.config.log_level {
+        LogLevel::Trace => 2,
+        LogLevel::Debug => 1,
+        _ => 0,
+    };
+
+    GroupBox::new()
+        .id("group-diagnostics")
+        .outline()
+        .title("诊断与日志")
+        .child(control_row(
+            "日志采集级别",
+            "Debug 记录 BLE/Wi-Fi/WSS 握手全过程，Trace 含原始广播帧；若设置 ZENSHARE_LOG 则以环境变量为准",
+            TabBar::new("sw-log-level")
+                .segmented()
+                .selected_index(level_idx)
+                .on_click(cx.listener(|this, idx, _, cx| {
+                    let next = match *idx {
+                        0 => LogLevel::Info,
+                        2 => LogLevel::Trace,
+                        _ => LogLevel::Debug,
+                    };
+                    this.update_config(|cfg| cfg.log_level = next, true, cx);
+                }))
+                .child(Tab::new().label("Info"))
+                .child(Tab::new().label("Debug"))
+                .child(Tab::new().label("Trace")),
+            cx,
+        ))
+        .child(control_row(
+            "运行日志文件",
+            "定位 zenshare.log 所在目录以便反馈与排障（单文件上限 5 MB，自动轮转保留 5 份）",
+            Button::new("btn-open-log-dir")
+                .outline()
+                .small()
+                .label("打开目录")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_log_dir(cx);
+                })),
             cx,
         ))
 }

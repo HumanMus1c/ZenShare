@@ -380,6 +380,30 @@ impl ZenShareRoot {
         self.update_config(|cfg| cfg.appearance = next, false, cx);
     }
 
+    pub fn open_log_dir(&mut self, cx: &mut Context<Self>) {
+        let Ok(dir) = zenshare_core::paths::state_dir() else {
+            self.toast = Some("无法定位日志目录".to_owned());
+            cx.notify();
+            return;
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.toast = Some(format!("创建日志目录失败: {err}"));
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        #[cfg(not(target_os = "windows"))]
+        let res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "open_log_dir only implemented on Windows",
+        ));
+        if let Err(err) = res {
+            self.toast = Some(format!("打开日志目录失败: {err}"));
+        }
+        cx.notify();
+    }
+
     pub fn update_config(
         &mut self,
         mutate: impl FnOnce(&mut Config),
@@ -387,8 +411,13 @@ impl ZenShareRoot {
         cx: &mut Context<Self>,
     ) {
         let prev_autostart = self.config.launch_at_login;
+        let prev_log_level = self.config.log_level;
         mutate(&mut self.config);
         let updated = self.config.clone();
+
+        if updated.log_level != prev_log_level {
+            zenshare_core::logging::apply_level(updated.log_level);
+        }
 
         #[cfg(target_os = "windows")]
         if !self.demo && updated.launch_at_login != prev_autostart {
