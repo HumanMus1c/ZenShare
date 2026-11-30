@@ -1,9 +1,48 @@
 //! Windows 11 top-level Explorer context menu COM server (`IExplorerCommand`).
+//!
+//! Zero Tokio / zero heavy runtime dependencies inside `explorer.exe`:
+//! attempts a direct Win32 Named Pipe write to `\\.\pipe\zenshare-wake`, falling
+//! back to launching `ZenShare.exe --quick-send` when the app is not yet running.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+/// Serialize `{"op":"send","paths":[...]}\n` without pulling `serde_json` into the COM DLL.
+#[must_use]
+pub fn encode_send_command_json(paths: &[PathBuf]) -> String {
+    let mut out = String::from("{\"op\":\"send\",\"paths\":[");
+    for (idx, path) in paths.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, &path.to_string_lossy());
+    }
+    out.push_str("]}\n");
+    out
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
 
 #[cfg(target_os = "windows")]
 #[expect(
     unsafe_code,
-    reason = "Windows Explorer COM in-process server exports DllGetClassObject and implements IExplorerCommand"
+    reason = "Windows Explorer COM in-process server exports DllGetClassObject and writes directly to Named Pipe"
 )]
 #[expect(
     clippy::ref_as_ptr,
@@ -12,33 +51,45 @@
 )]
 mod win {
     use std::ffi::c_void;
+    use std::fs::File;
+    use std::io::Write as _;
+    use std::os::windows::io::FromRawHandle as _;
     use std::os::windows::process::CommandExt as _;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     use windows::Win32::Foundation::{
-        CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HINSTANCE, HMODULE,
-        S_FALSE, S_OK,
+        CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, ERROR_PIPE_BUSY,
+        GetLastError, HINSTANCE, HMODULE, S_FALSE, S_OK,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING,
     };
     use windows::Win32::System::Com::{
         CoTaskMemAlloc, CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl,
     };
     use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
-
-    const DLL_PROCESS_ATTACH: u32 = 1;
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
     use windows::Win32::System::Threading::CREATE_NO_WINDOW;
     use windows::Win32::UI::Shell::{
         ECF_DEFAULT, ECS_ENABLED, ECS_HIDDEN, IEnumExplorerCommand, IExplorerCommand,
         IExplorerCommand_Impl, IShellItemArray, SIGDN_FILESYSPATH,
     };
-    use windows_core::{BOOL, GUID, HRESULT, Interface, PWSTR, Ref, implement};
+    use windows_core::{BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR, PWSTR, Ref, implement};
+
+    use super::encode_send_command_json;
+
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    const WAKE_PIPE_NAME: &str = r"\\.\pipe\zenshare-wake";
+    const MAX_CMDLINE_CHARS: usize = 20_000;
 
     /// Stable CLSID matching `packaging/windows/AppxManifest.xml`.
     pub const CLSID_ZENSHARE_COMMAND: GUID =
         GUID::from_u128(0x7E5B4C2A_9D31_4F86_A6E2_8B1C4E9F20A1);
 
-    static MODULE_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
     static ACTIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
+    static PATH_FILE_SEQ: AtomicU32 = AtomicU32::new(1);
 
     fn alloc_co_pwstr(text: &str) -> windows_core::Result<PWSTR> {
         let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -70,6 +121,68 @@ mod win {
         path.parent().map(PathBuf::from)
     }
 
+    fn push_to_wake_pipe(payload: &[u8]) -> bool {
+        let wide = HSTRING::from(WAKE_PIPE_NAME);
+        for _ in 0..4 {
+            // SAFETY: `wide` is NUL-terminated; handle is immediately wrapped in `File` on success.
+            let res = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    0x4000_0000, // GENERIC_WRITE
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            };
+            if let Ok(handle) = res {
+                // SAFETY: `handle` is a valid opened pipe handle owned here.
+                let mut file = unsafe { File::from_raw_handle(handle.0) };
+                return file.write_all(payload).is_ok() && file.flush().is_ok();
+            }
+            // SAFETY: reading last error immediately after `CreateFileW`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_BUSY {
+                // SAFETY: `wide` is NUL-terminated for `WaitNamedPipeW`.
+                unsafe {
+                    let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 150);
+                }
+            } else {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn launch_app_fallback(app_exe: &Path, paths: &[PathBuf]) {
+        let total_chars: usize = paths.iter().map(|p| p.as_os_str().len() + 3).sum();
+        if total_chars <= MAX_CMDLINE_CHARS {
+            let _ = std::process::Command::new(app_exe)
+                .arg("--quick-send")
+                .args(paths)
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .spawn();
+            return;
+        }
+
+        let seq = PATH_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp =
+            std::env::temp_dir().join(format!("zenshare-intent-{}-{seq}.txt", std::process::id()));
+        let mut content = String::new();
+        for p in paths {
+            content.push_str(&p.to_string_lossy());
+            content.push('\n');
+        }
+        if std::fs::write(&tmp, content).is_ok() {
+            let _ = std::process::Command::new(app_exe)
+                .args(["--quick-send", "--paths-file"])
+                .arg(&tmp)
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .spawn();
+        }
+    }
+
     #[implement(IExplorerCommand)]
     struct ZenShareCommand;
 
@@ -86,12 +199,8 @@ mod win {
 
         fn GetIcon(&self, _items: Ref<'_, IShellItemArray>) -> windows_core::Result<PWSTR> {
             let dir = dll_directory().unwrap_or_else(|| PathBuf::from("."));
-            let desktop = if dir.join("zenshare-desktop.exe").exists() {
-                dir.join("zenshare-desktop.exe")
-            } else {
-                dir.join("zenshare-send.exe")
-            };
-            alloc_co_pwstr(&format!("{},0", desktop.display()))
+            let app = dir.join("ZenShare.exe");
+            alloc_co_pwstr(&format!("{},0", app.display()))
         }
 
         fn GetToolTip(&self, _items: Ref<'_, IShellItemArray>) -> windows_core::Result<PWSTR> {
@@ -145,13 +254,16 @@ mod win {
             if paths.is_empty() {
                 return Ok(());
             }
+
+            let payload = encode_send_command_json(&paths);
+            if push_to_wake_pipe(payload.as_bytes()) {
+                return Ok(());
+            }
+
             if let Some(dir) = dll_directory() {
-                let bridge = dir.join("zenshare-send.exe");
-                if bridge.exists() {
-                    let _ = std::process::Command::new(bridge)
-                        .args(&paths)
-                        .creation_flags(CREATE_NO_WINDOW.0)
-                        .spawn();
+                let app_exe = dir.join("ZenShare.exe");
+                if app_exe.exists() {
+                    launch_app_fallback(&app_exe, &paths);
                 }
             }
             Ok(())
@@ -241,5 +353,22 @@ mod win {
         } else {
             S_FALSE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_escaped_windows_paths_as_json_line() {
+        let json = encode_send_command_json(&[
+            PathBuf::from(r#"C:\Users\Test\a "quoted" file.txt"#),
+            PathBuf::from("D:\\照片\\hello\nworld.jpg"),
+        ]);
+        assert_eq!(
+            json,
+            "{\"op\":\"send\",\"paths\":[\"C:\\\\Users\\\\Test\\\\a \\\"quoted\\\" file.txt\",\"D:\\\\照片\\\\hello\\nworld.jpg\"]}\n"
+        );
     }
 }

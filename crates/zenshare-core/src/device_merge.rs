@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use zenshare_core::device_memory::RememberedDeviceStore;
-use zenshare_ipc::{PeerPresence, PeerRecord};
+use zenshare_mta::{PeerPresence, ProtocolKind};
 use zenshare_transport::LivePeer;
+
+use crate::device_memory::RememberedDeviceStore;
+use crate::model::PeerRecord;
 
 /// Merge currently live sightings with remembered devices into a deterministic sorted list.
 ///
@@ -61,7 +63,7 @@ pub fn merge_peers<S: std::hash::BuildHasher>(
             alias: mem.alias.clone(),
             brand: mem.brand,
             brand_id: None,
-            protocol: zenshare_ipc::ProtocolKind::Mta,
+            protocol: ProtocolKind::Mta,
             presence: PeerPresence::Offline,
             supports_5ghz: mem.supports_5ghz,
             rssi: None,
@@ -97,8 +99,7 @@ const fn sort_rank(peer: &PeerRecord) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenshare_core::brand::OemBrand;
-    use zenshare_ipc::ProtocolKind;
+    use zenshare_mta::OemBrand;
 
     #[test]
     fn sorts_pinned_online_first_and_keeps_offline_remembered() {

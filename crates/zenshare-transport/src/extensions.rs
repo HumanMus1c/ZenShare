@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use tokio::sync::mpsc;
-use zenshare_ipc::ProtocolKind;
+use zenshare_mta::ProtocolKind;
 
 use crate::adapter::{
     BoxFuture, DiscoveryHandle, LivePeer, ProtocolAdapter, RadioCheck, TransferCancelToken,

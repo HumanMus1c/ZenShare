@@ -4,24 +4,38 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Core configuration, remembered device store, brand catalog, paths, and single-instance guards for ZenShare."
+description = "Core configuration, device memory, transfer orchestrator, wake pipe, Explorer integration, and thin CLI for ZenShare."
+
+[[bin]]
+name = "zenshare-cli"
+path = "src/bin/zenshare_cli.rs"
 
 [dependencies]
+anyhow = { workspace = true }
 atomic-write-file = { workspace = true }
+clap = { workspace = true }
 etcetera = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+zenshare-mta = { path = "../zenshare-mta" }
+zenshare-transport = { path = "../zenshare-transport" }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Pipes",
     "Win32_UI_Shell",
 ] }
 windows-core = { workspace = true }

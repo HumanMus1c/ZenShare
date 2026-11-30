@@ -1,4 +1,4 @@
-//! Windows notification-area tray icon (`Shell_NotifyIconW`) modeled on `openlogi-agent`.
+//! Windows notification-area tray icon (`Shell_NotifyIconW`).
 
 #![expect(
     unsafe_code,
@@ -24,12 +24,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED,
-    WNDCLASSW, WS_OVERLAPPED,
+    WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_THEMECHANGED, WNDCLASSW, WS_OVERLAPPED,
 };
-use zenshare_agent_core::observable::ObservableState;
-use zenshare_ipc::{PeerPresence, ScanHealth};
-use zenshare_ui::{TRAY_DARK_PNG, TRAY_LIGHT_PNG, translate, tray_tooltip_scanning};
+use zenshare_core::observable::ObservableState;
+use zenshare_mta::{PeerPresence, ScanHealth};
+
+use crate::i18n::{TRAY_DARK_PNG, TRAY_LIGHT_PNG, translate, tray_tooltip_scanning};
 
 #[derive(Debug, Clone, Copy)]
 pub enum TrayAction {
@@ -60,6 +61,7 @@ thread_local! {
 pub fn spawn(
     show_in_tray: bool,
     observable: Arc<ObservableState>,
+    tokio_handle: tokio::runtime::Handle,
     action_tx: mpsc::UnboundedSender<TrayAction>,
     mock: bool,
 ) {
@@ -70,10 +72,19 @@ pub fn spawn(
     }
     if let Err(e) = std::thread::Builder::new()
         .name("zenshare-tray".into())
-        .spawn(move || run_loop(observable, action_tx))
+        .spawn(move || run_loop(observable, &tokio_handle, action_tx))
     {
         warn!(error = %e, "could not spawn tray thread");
     }
+}
+
+pub fn shutdown() {
+    let hwnd = TRAY_HWND.load(Ordering::Acquire) as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: `PostMessageW` is thread-safe for our live tray window.
+    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
 }
 
 pub fn show_balloon(title: &str, body: &str) {
@@ -88,12 +99,16 @@ pub fn show_balloon(title: &str, body: &str) {
     unsafe { PostMessageW(hwnd, WM_TRAY_BALLOON, 0, 0) };
 }
 
-fn run_loop(observable: Arc<ObservableState>, action_tx: mpsc::UnboundedSender<TrayAction>) {
+fn run_loop(
+    observable: Arc<ObservableState>,
+    tokio_handle: &tokio::runtime::Handle,
+    action_tx: mpsc::UnboundedSender<TrayAction>,
+) {
     ACTION_TX.with_borrow_mut(|slot| *slot = Some(action_tx));
     OBSERVABLE.with_borrow_mut(|slot| *slot = Some(observable.clone()));
     set_per_monitor_dpi();
 
-    let class_name = wide("ZenShareAgentTray");
+    let class_name = wide("ZenShareTrayWindow");
     // SAFETY: Win32 window registration and message loop on the dedicated tray thread.
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -116,7 +131,7 @@ fn run_loop(observable: Arc<ObservableState>, action_tx: mpsc::UnboundedSender<T
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
-            wide("ZenShare Agent").as_ptr(),
+            wide("ZenShare").as_ptr(),
             WS_OVERLAPPED,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -138,7 +153,7 @@ fn run_loop(observable: Arc<ObservableState>, action_tx: mpsc::UnboundedSender<T
         );
 
         apply_tray(hwnd, true);
-        spawn_state_watcher(hwnd, observable);
+        let watcher = spawn_state_watcher(hwnd, observable, tokio_handle);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -146,6 +161,7 @@ fn run_loop(observable: Arc<ObservableState>, action_tx: mpsc::UnboundedSender<T
             DispatchMessageW(&raw const msg);
         }
 
+        watcher.abort();
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = notify_data_size();
         nid.hWnd = hwnd;
@@ -164,17 +180,19 @@ const fn notify_data_size() -> u32 {
     size_of::<NOTIFYICONDATAW>() as u32
 }
 
-fn spawn_state_watcher(hwnd: HWND, observable: Arc<ObservableState>) {
+fn spawn_state_watcher(
+    hwnd: HWND,
+    observable: Arc<ObservableState>,
+    tokio_handle: &tokio::runtime::Handle,
+) -> tokio::task::JoinHandle<()> {
     let hwnd_raw = hwnd as usize;
-    let _ = std::thread::Builder::new()
-        .name("zenshare-tray-watch".into())
-        .spawn(move || {
-            let mut rx = observable.subscribe();
-            while futures::executor::block_on(rx.changed()).is_ok() {
-                // SAFETY: `PostMessageW` is thread-safe for our live tray window.
-                unsafe { PostMessageW(hwnd_raw as HWND, WM_TRAY_UPDATE, 0, 0) };
-            }
-        });
+    tokio_handle.spawn(async move {
+        let mut rx = observable.subscribe();
+        while rx.changed().await.is_ok() {
+            // SAFETY: `PostMessageW` is thread-safe for our live tray window.
+            unsafe { PostMessageW(hwnd_raw as HWND, WM_TRAY_UPDATE, 0, 0) };
+        }
+    })
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -208,6 +226,11 @@ unsafe extern "system" fn wnd_proc(
             {
                 send_balloon(hwnd, &title, &body);
             }
+            0
+        }
+        WM_CLOSE => {
+            // SAFETY: exiting the tray thread message loop on shutdown.
+            unsafe { PostQuitMessage(0) };
             0
         }
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {

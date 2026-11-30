@@ -187,14 +187,7 @@ fn protocol_group(root: &ZenShareRoot, cx: &App) -> impl IntoElement {
             "同局域网 mDNS 直连 & 华为分享（协议适配器架构已预留）",
             cx,
         ))
-        .child(info_row(
-            "后台版本",
-            &format!(
-                "{} (IPC v{})",
-                root.status.agent_version, root.status.protocol_version
-            ),
-            cx,
-        ))
+        .child(info_row("软件版本", &root.status.app_version, cx))
 }
 
 fn switch_row(

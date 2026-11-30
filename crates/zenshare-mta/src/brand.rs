@@ -1,6 +1,4 @@
 //! Mutual Transfer Alliance (MTA) and Chinese OEM brand taxonomy.
-//!
-//! Variants are append-only because `OemBrand` crosses the bincode IPC boundary.
 
 use serde::{Deserialize, Serialize};
 

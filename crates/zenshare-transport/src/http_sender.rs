@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tracing::{debug, info, warn};
-use zenshare_ipc::TransferPhase;
+use zenshare_mta::TransferPhase;
 use zenshare_mta::archive::{ZipInputFile, write_mta_zip_stream};
 use zenshare_mta::models::FileSpec;
 use zenshare_mta::sender::{SenderEvent, SenderProtocol};

@@ -1,0 +1,549 @@
+//! Thin diagnostic, scan, quick-send, and context-menu CLI (`zenshare-cli`).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+use tokio::sync::mpsc;
+use zenshare_core::config::ConfigFile;
+use zenshare_core::context_menu::{
+    install_classic_and_sendto, install_win11_sparse, query_status, uninstall_classic_and_sendto,
+    uninstall_win11_sparse,
+};
+use zenshare_core::device_memory::RememberedDeviceStore;
+use zenshare_core::device_source::DeviceSource;
+use zenshare_core::history::TransferHistoryStore;
+use zenshare_core::model::format_bytes;
+use zenshare_core::observable::ObservableState;
+use zenshare_core::orchestrator::Orchestrator;
+use zenshare_core::paths;
+use zenshare_core::wake_pipe::{self, WakeCommand};
+use zenshare_mta::ble::format_ble_mac;
+use zenshare_mta::{PeerPresence, TransferPhase};
+use zenshare_transport::ProtocolAdapter;
+use zenshare_transport::mock::MockMtaAdapter;
+
+#[derive(Parser)]
+#[command(
+    name = "zenshare-cli",
+    version,
+    about = "ZenShare Windows MTA diagnostic & quick-send CLI"
+)]
+struct Cli {
+    #[arg(long, global = true, help = "Use scripted --mock demo devices")]
+    mock: bool,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect radio hardware, Wi-Fi Direct adapter, context menus, resident app status, and paths
+    Diag {
+        #[arg(long, help = "Output JSON")]
+        json: bool,
+    },
+    /// Scan nearby MTA devices (or raw BLE advertisements with --raw)
+    Scan {
+        #[arg(long, help = "Dump raw BLE service-data advertisements on Windows")]
+        raw: bool,
+        #[arg(long, default_value_t = 10, help = "Seconds to scan")]
+        secs: u64,
+    },
+    /// Send files via resident ZenShare.exe or directly in-process (--direct --to <peer>)
+    Send {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long, help = "Target device key, alias, or broadcast name")]
+        to: Option<String>,
+        #[arg(
+            long,
+            help = "Execute transfer directly in CLI without waking ZenShare.exe"
+        )]
+        direct: bool,
+        #[arg(
+            long,
+            default_value_t = 5,
+            help = "Seconds to wait for target discovery in --direct mode"
+        )]
+        wait_secs: u64,
+    },
+    /// Install, uninstall, or inspect Windows Explorer right-click & SendTo integration
+    ContextMenu {
+        #[command(subcommand)]
+        action: ContextMenuAction,
+    },
+}
+
+#[derive(Clone, Copy, Subcommand)]
+enum ContextMenuAction {
+    Install,
+    Uninstall,
+    InstallWin11,
+    UninstallWin11,
+    Status,
+}
+
+#[derive(Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "diagnostic JSON report summarizes flat host capability flags"
+)]
+struct DiagReport {
+    app_running: bool,
+    bluetooth_available: bool,
+    bluetooth_detail: Option<String>,
+    wifi_direct_available: bool,
+    wifi_direct_detail: Option<String>,
+    p2p_mac: Option<String>,
+    p2p_ipv4s: Vec<String>,
+    classic_menu_installed: bool,
+    sendto_installed: bool,
+    win11_sparse_registered: bool,
+    win11_package_full_name: Option<String>,
+    win11_developer_mode: bool,
+    shell_ext_dll_present: bool,
+    app_exe_path: Option<String>,
+    config_dir: Option<String>,
+    state_dir: Option<String>,
+    log_path: Option<String>,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    zenshare_core::logging::init_stderr();
+    let cli = Cli::parse();
+    let source = DeviceSource::requested(cli.mock);
+
+    match run(cli.command, source).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn build_adapter(source: DeviceSource) -> Arc<dyn ProtocolAdapter> {
+    if source.is_mock() {
+        return Arc::new(MockMtaAdapter::new());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(zenshare_transport::mta_windows::MtaWindowsAdapter::new())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(MockMtaAdapter::new())
+    }
+}
+
+async fn run(command: Commands, source: DeviceSource) -> Result<()> {
+    match command {
+        Commands::Diag { json } => handle_diag(source, json).await?,
+        Commands::Scan { raw, secs } => handle_scan(source, raw, secs).await?,
+        Commands::Send {
+            paths,
+            to,
+            direct,
+            wait_secs,
+        } => handle_send(source, paths, to, direct, wait_secs).await?,
+        Commands::ContextMenu { action } => handle_context_menu(action)?,
+    }
+    Ok(())
+}
+
+async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
+    let adapter = build_adapter(source);
+    let radio = adapter.probe_radios().await;
+    let cm = query_status();
+    let running = wake_pipe::probe_running();
+    let cfg_dir = paths::config_dir().ok();
+    let st_dir = paths::state_dir().ok();
+    let log_path = st_dir.as_ref().map(|d| d.join("zenshare.log"));
+
+    #[cfg(target_os = "windows")]
+    let (p2p_mac, p2p_ipv4s) = {
+        let info = zenshare_transport::windows_wfd::query_wifi_direct_adapter();
+        (
+            info.p2p_mac,
+            info.ipv4_addrs
+                .into_iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (p2p_mac, p2p_ipv4s): (Option<String>, Vec<String>) = (None, Vec::new());
+
+    let report = DiagReport {
+        app_running: running,
+        bluetooth_available: radio.bluetooth_available,
+        bluetooth_detail: radio.bluetooth_detail,
+        wifi_direct_available: radio.wifi_direct_available,
+        wifi_direct_detail: radio.wifi_direct_detail,
+        p2p_mac,
+        p2p_ipv4s,
+        classic_menu_installed: cm.classic_menu_installed,
+        sendto_installed: cm.sendto_installed,
+        win11_sparse_registered: cm.win11_sparse_registered,
+        win11_package_full_name: cm.win11_package_full_name,
+        win11_developer_mode: cm.win11_env.developer_mode,
+        shell_ext_dll_present: cm.win11_env.shell_ext_dll_present,
+        app_exe_path: cm.app_exe_path.map(|p| p.display().to_string()),
+        config_dir: cfg_dir.map(|p| p.display().to_string()),
+        state_dir: st_dir.map(|p| p.display().to_string()),
+        log_path: log_path.map(|p| p.display().to_string()),
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("ZenShare.exe running:  {}", report.app_running);
+    println!(
+        "Bluetooth BLE:         {} {}",
+        report.bluetooth_available,
+        report
+            .bluetooth_detail
+            .as_deref()
+            .map_or(String::new(), |d| format!("({d})"))
+    );
+    println!(
+        "Wi-Fi Direct:          {} {}",
+        report.wifi_direct_available,
+        report
+            .wifi_direct_detail
+            .as_deref()
+            .map_or(String::new(), |d| format!("({d})"))
+    );
+    if let Some(mac) = &report.p2p_mac {
+        println!("P2P adapter MAC:       {mac}");
+    }
+    if !report.p2p_ipv4s.is_empty() {
+        println!("P2P adapter IPv4s:     {}", report.p2p_ipv4s.join(", "));
+    }
+    println!("Classic context menu:  {}", report.classic_menu_installed);
+    println!("SendTo shortcut:       {}", report.sendto_installed);
+    println!("Win11 top-level menu:  {}", report.win11_sparse_registered);
+    if let Some(pkg) = &report.win11_package_full_name {
+        println!("Win11 package:         {pkg}");
+    }
+    println!("Win11 developer mode:  {}", report.win11_developer_mode);
+    println!("Shell ext DLL present: {}", report.shell_ext_dll_present);
+    if let Some(exe) = &report.app_exe_path {
+        println!("App binary:            {exe}");
+    }
+    if let Some(cfg) = &report.config_dir {
+        println!("Config dir:            {cfg}");
+    }
+    if let Some(log) = &report.log_path {
+        println!("Log file:              {log}");
+    }
+    Ok(())
+}
+
+async fn handle_scan(source: DeviceSource, raw: bool, secs: u64) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    if raw && !source.is_mock() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut handle = zenshare_transport::windows_ble::start_raw_ble_scan(tx)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        println!("Scanning raw BLE advertisements for {secs}s...");
+        loop {
+            tokio::select! {
+                pkt = rx.recv() => {
+                    let Some(pkt) = pkt else { break };
+                    let mac = format_ble_mac(pkt.ble_address);
+                    let sections_hex: Vec<String> = pkt
+                        .raw_sections
+                        .iter()
+                        .map(|s| format_hex(s))
+                        .collect();
+                    if pkt.parsed_peer.is_some() || !sections_hex.is_empty() {
+                        println!(
+                            "[BLE] addr={mac} rssi={} name={:?} sec=[{}]{}",
+                            pkt.rssi,
+                            pkt.local_name,
+                            sections_hex.join(" | "),
+                            pkt.parsed_peer.as_ref().map_or(String::new(), |p| format!(
+                                " => MTA {} ({})",
+                                p.name,
+                                p.brand.display_name()
+                            )),
+                        );
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+        handle.stop();
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = raw;
+
+    let adapter = build_adapter(source);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut handle = adapter
+        .start_discovery(tx)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    let mut seen = std::collections::BTreeMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    println!("Scanning MTA devices for {secs}s...");
+    loop {
+        tokio::select! {
+            peer = rx.recv() => {
+                let Some(peer) = peer else { break };
+                let is_new = !seen.contains_key(&peer.key);
+                seen.insert(peer.key.clone(), peer.clone());
+                if is_new {
+                    let band = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
+                    println!(
+                        "[ONLINE] {:<24} ({:<8}) key={} rssi={} {band}",
+                        peer.name,
+                        peer.brand.display_name(),
+                        peer.key,
+                        peer.rssi.unwrap_or(0),
+                    );
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => break,
+        }
+    }
+    handle.stop();
+    if seen.is_empty() {
+        println!("No MTA devices discovered.");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn format_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+async fn handle_send(
+    source: DeviceSource,
+    paths: Vec<PathBuf>,
+    to: Option<String>,
+    direct: bool,
+    wait_secs: u64,
+) -> Result<()> {
+    let canonical: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+    for p in &canonical {
+        if !p.exists() {
+            bail!("path does not exist: {}", p.display());
+        }
+    }
+
+    if !direct {
+        return handle_send_wake(source, canonical);
+    }
+
+    let Some(target_query) = to else {
+        bail!("--direct mode requires --to <peer>");
+    };
+    handle_send_direct(source, canonical, &target_query, wait_secs).await
+}
+
+fn handle_send_wake(source: DeviceSource, canonical: Vec<PathBuf>) -> Result<()> {
+    if wake_pipe::probe_running() {
+        wake_pipe::send_command(
+            &WakeCommand::Send { paths: canonical },
+            Duration::from_secs(3),
+        )
+        .context("sending wake command to ZenShare.exe")?;
+        println!("Delivered send request to running ZenShare.exe.");
+        return Ok(());
+    }
+
+    let app_exe = zenshare_core::context_menu::resolve_app_binary()
+        .context("could not locate sibling ZenShare.exe")?;
+    if !app_exe.exists() {
+        bail!("ZenShare.exe not found at {}", app_exe.display());
+    }
+    let mut cmd = std::process::Command::new(&app_exe);
+    if source.is_mock() {
+        cmd.arg("--mock");
+    }
+    cmd.arg("--quick-send");
+    cmd.args(&canonical);
+    cmd.spawn().context("spawning ZenShare.exe")?;
+    println!("Launched ZenShare.exe quick-send window.");
+    Ok(())
+}
+
+async fn handle_send_direct(
+    source: DeviceSource,
+    canonical: Vec<PathBuf>,
+    target_query: &str,
+    wait_secs: u64,
+) -> Result<()> {
+    let adapter = build_adapter(source);
+    let (cfg, cfg_file) = ConfigFile::load_or_default()?;
+    let mem = RememberedDeviceStore::load_or_default()?;
+    let hist = TransferHistoryStore::load_or_default()?;
+    let version = if source.is_mock() {
+        format!("{}-mock", env!("CARGO_PKG_VERSION"))
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
+    };
+    let obs = Arc::new(ObservableState::new(
+        version,
+        cfg.clone(),
+        hist.records().to_vec(),
+    ));
+    let orch = Orchestrator::new(adapter, Arc::clone(&obs), cfg, cfg_file, mem, hist, None);
+    orch.start_background_tasks().await;
+    orch.set_scanning(true).await;
+
+    let mut rx = obs.subscribe();
+    let find_deadline = Instant::now() + Duration::from_secs(wait_secs);
+    let mut peer_key = None;
+    while Instant::now() < find_deadline {
+        let found = {
+            let snap = rx.borrow();
+            snap.peers
+                .iter()
+                .find(|p| {
+                    p.presence == PeerPresence::Online
+                        && (p.key.eq_ignore_ascii_case(target_query)
+                            || p.display_name().eq_ignore_ascii_case(target_query)
+                            || p.name.eq_ignore_ascii_case(target_query))
+                })
+                .map(|p| p.key.clone())
+        };
+        if let Some(k) = found {
+            peer_key = Some(k);
+            break;
+        }
+        let remaining = find_deadline.saturating_duration_since(Instant::now());
+        if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+            break;
+        }
+    }
+
+    let Some(peer_key) = peer_key else {
+        orch.stop_discovery().await;
+        bail!("target peer '{target_query}' not found online");
+    };
+
+    let transfer_id = orch.send_files(peer_key, canonical).await?;
+    println!("Started direct transfer #{transfer_id}...");
+
+    let mut last_phase = String::new();
+    loop {
+        let active = rx.borrow().active_transfer.clone();
+        if let Some(active) = active
+            && active.id == transfer_id
+        {
+            let phase_name = format!("{:?}", active.phase);
+            if phase_name != last_phase || active.phase == TransferPhase::Transferring {
+                println!(
+                    "[{}] {} / {}",
+                    phase_name,
+                    format_bytes(active.bytes_sent),
+                    format_bytes(active.total_bytes)
+                );
+                last_phase = phase_name;
+            }
+            match active.phase {
+                TransferPhase::Completed => {
+                    orch.stop_discovery().await;
+                    return Ok(());
+                }
+                TransferPhase::Rejected => {
+                    orch.stop_discovery().await;
+                    bail!("recipient declined the transfer");
+                }
+                TransferPhase::Cancelled => {
+                    orch.stop_discovery().await;
+                    bail!("transfer cancelled");
+                }
+                TransferPhase::Failed { message } => {
+                    orch.stop_discovery().await;
+                    bail!("transfer failed: {message}");
+                }
+                _ => {}
+            }
+        }
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+    orch.stop_discovery().await;
+    Ok(())
+}
+
+fn handle_context_menu(action: ContextMenuAction) -> Result<()> {
+    match action {
+        ContextMenuAction::Install => {
+            let st = install_classic_and_sendto()?;
+            println!(
+                "Classic context menu installed: {}",
+                st.classic_menu_installed
+            );
+            println!("SendTo shortcut installed:    {}", st.sendto_installed);
+        }
+        ContextMenuAction::Uninstall => {
+            let st = uninstall_classic_and_sendto()?;
+            println!(
+                "Classic context menu installed: {}",
+                st.classic_menu_installed
+            );
+            println!("SendTo shortcut installed:    {}", st.sendto_installed);
+        }
+        ContextMenuAction::InstallWin11 => {
+            let st = install_win11_sparse()?;
+            println!(
+                "Win11 top-level menu active: {}",
+                st.win11_sparse_registered
+            );
+            if let Some(pkg) = st.win11_package_full_name {
+                println!("Win11 package:               {pkg}");
+            }
+        }
+        ContextMenuAction::UninstallWin11 => {
+            let st = uninstall_win11_sparse()?;
+            println!(
+                "Win11 top-level menu active: {}",
+                st.win11_sparse_registered
+            );
+        }
+        ContextMenuAction::Status => {
+            let st = query_status();
+            println!("Classic context menu:  {}", st.classic_menu_installed);
+            println!("SendTo shortcut:       {}", st.sendto_installed);
+            println!("Win11 top-level menu:  {}", st.win11_sparse_registered);
+            if let Some(pkg) = st.win11_package_full_name {
+                println!("Win11 package:         {pkg}");
+            }
+            println!("Win11 developer mode:  {}", st.win11_env.developer_mode);
+            println!(
+                "Shell ext DLL present: {}",
+                st.win11_env.shell_ext_dll_present
+            );
+            if let Some(p) = st.app_exe_path {
+                println!("App binary:            {}", p.display());
+            }
+        }
+    }
+    Ok(())
+}

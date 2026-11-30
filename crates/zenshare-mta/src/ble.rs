@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
-use zenshare_core::brand::OemBrand;
 
+use crate::brand::OemBrand;
 use crate::constants::{ADV_SERVICE_UUID, ADV_SERVICE_UUID_ALT, SCAN_RESPONSE_SERVICE_DATA_UUID16};
 
 /// Metadata extracted from the 6-byte `0x01XX` / `0x00XX` primary service data section.

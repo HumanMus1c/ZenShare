@@ -7,8 +7,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, px, rgb,
 };
 use zenshare_core::history::{TransferOutcome, TransferRecord};
-use zenshare_ui::{brand_accent_rgb, format_bytes};
+use zenshare_core::model::format_bytes;
 
+use crate::i18n::brand_accent_rgb;
 use crate::theme::Theme;
 use crate::views::root::ZenShareRoot;
 

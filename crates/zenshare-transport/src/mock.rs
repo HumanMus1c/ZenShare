@@ -4,9 +4,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use zenshare_core::brand::OemBrand;
-use zenshare_ipc::{ProtocolKind, TransferPhase};
 use zenshare_mta::archive::collect_zip_inputs;
+use zenshare_mta::{OemBrand, ProtocolKind, TransferPhase};
 
 use crate::adapter::{
     BoxFuture, DiscoveryHandle, LivePeer, ProtocolAdapter, RadioCheck, TransferCancelToken,

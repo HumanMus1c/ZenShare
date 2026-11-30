@@ -17,7 +17,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
-zenshare-core = { path = "../zenshare-core" }
 
 [dev-dependencies]
 tempfile = "3"

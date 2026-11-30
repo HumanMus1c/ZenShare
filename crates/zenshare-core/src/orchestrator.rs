@@ -1,4 +1,4 @@
-//! Agent orchestrator owning device discovery, device memory, transfer queue, and history.
+//! Application orchestrator owning device discovery, device memory, transfer queue, and history.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,22 +8,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Mutex, mpsc};
 use tracing::{info, warn};
-use zenshare_core::config::{Config, ConfigFile};
-use zenshare_core::device_memory::RememberedDeviceStore;
-use zenshare_core::history::{
-    TransferDirection, TransferHistoryStore, TransferOutcome, TransferRecord,
-};
-use zenshare_ipc::{
-    ActiveTransfer, ConfigCommandError, RadioStatus, ScanHealth, TransferCommandError,
-    TransferPhase,
-};
 use zenshare_mta::archive::collect_zip_inputs;
+use zenshare_mta::{RadioStatus, ScanHealth, TransferPhase};
 use zenshare_transport::{
     DiscoveryHandle, LivePeer, ProtocolAdapter, RadioCheck, TransferCancelToken, TransferError,
     TransferEvent,
 };
 
+use crate::config::{Config, ConfigFile};
+use crate::device_memory::RememberedDeviceStore;
 use crate::device_merge::merge_peers;
+use crate::history::{TransferDirection, TransferHistoryStore, TransferOutcome, TransferRecord};
+use crate::model::{ActiveTransfer, ConfigCommandError, TransferCommandError};
 use crate::observable::ObservableState;
 
 const PEER_STALE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -119,7 +115,7 @@ struct InnerState {
     next_transfer_id: AtomicU64,
 }
 
-/// Coordinates transport adapters, device memory, transfer history, and [`ObservableState`].
+/// Coordinates transport adapters, device memory, transfer queue, and [`ObservableState`].
 #[derive(Clone)]
 pub struct Orchestrator {
     adapter: Arc<dyn ProtocolAdapter>,
@@ -129,6 +125,7 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
+    #[must_use]
     pub fn new(
         adapter: Arc<dyn ProtocolAdapter>,
         observable: Arc<ObservableState>,
@@ -174,6 +171,11 @@ impl Orchestrator {
                 this.sweep_stale_and_publish().await;
             }
         });
+    }
+
+    pub async fn stop_discovery(&self) {
+        let mut guard = self.inner.lock().await;
+        guard.discovery_handle = None;
     }
 
     pub async fn set_scanning(&self, enabled: bool) {
@@ -320,7 +322,6 @@ impl Orchestrator {
             )
         };
 
-        // Clear any pending right-click quick-send intent once user commits a target.
         self.observable.set_pending_intent(None);
 
         let initial = ActiveTransfer {
@@ -537,18 +538,19 @@ impl Orchestrator {
         Ok(())
     }
 
-    pub async fn reload_config(&self) -> Result<Config, ConfigCommandError> {
-        let (cfg, file) =
-            ConfigFile::load_or_default().map_err(|e| ConfigCommandError::Invalid {
-                message: e.to_string(),
-            })?;
+    pub async fn apply_config(&self, config: Config) -> Result<(), ConfigCommandError> {
         {
             let mut guard = self.inner.lock().await;
-            guard.config = cfg.clone();
-            guard.config_file = file;
+            guard
+                .config_file
+                .save(&config)
+                .map_err(|e| ConfigCommandError::SaveFailed {
+                    message: e.to_string(),
+                })?;
+            guard.config = config.clone();
         }
-        self.observable.set_config(cfg.clone());
-        Ok(cfg)
+        self.observable.set_config(config);
+        Ok(())
     }
 }
 
@@ -584,7 +586,6 @@ mod tests {
         );
         orch.start_background_tasks().await;
 
-        // Wait briefly for mock discovery to populate peers
         for _ in 0..20 {
             if !obs.snapshot().peers.is_empty() {
                 break;

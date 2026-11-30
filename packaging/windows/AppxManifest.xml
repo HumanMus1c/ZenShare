@@ -34,7 +34,7 @@
   <Applications>
     <Application
       Id="ZenShare"
-      Executable="zenshare-desktop.exe"
+      Executable="ZenShare.exe"
       uap10:RuntimeBehavior="packagedClassicApp"
       uap10:TrustLevel="mediumIL">
       <uap:VisualElements

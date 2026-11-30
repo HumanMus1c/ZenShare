@@ -17,20 +17,14 @@ pub struct ContextMenuStatus {
     pub win11_sparse_registered: bool,
     pub win11_package_full_name: Option<String>,
     pub win11_env: Win11Environment,
-    pub send_bridge_path: Option<PathBuf>,
+    pub app_exe_path: Option<PathBuf>,
 }
 
-/// Resolve the sibling `zenshare-send.exe` and `zenshare-desktop.exe` paths next to `current_exe`.
+/// Resolve the sibling `ZenShare.exe` path next to `current_exe`.
 #[must_use]
-pub fn resolve_sibling_binaries() -> Option<(PathBuf, PathBuf)> {
+pub fn resolve_app_binary() -> Option<PathBuf> {
     let dir = resolve_bin_dir()?;
-    let send = dir.join("zenshare-send.exe");
-    let desktop = if dir.join("zenshare-desktop.exe").exists() {
-        dir.join("zenshare-desktop.exe")
-    } else {
-        dir.join("ZenShare.exe")
-    };
-    Some((send, desktop))
+    Some(dir.join("ZenShare.exe"))
 }
 
 fn resolve_bin_dir() -> Option<PathBuf> {
@@ -57,8 +51,7 @@ mod imp {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     use super::{
-        ContextMenuStatus, Path, PathBuf, Win11Environment, resolve_bin_dir,
-        resolve_sibling_binaries,
+        ContextMenuStatus, Path, PathBuf, Win11Environment, resolve_app_binary, resolve_bin_dir,
     };
     use crate::paths;
 
@@ -67,6 +60,7 @@ mod imp {
     const WIN11_PACKAGE_FAMILY_PREFIX: &str = "ZenShare.WindowsContextMenu";
     const WIN11_APPX_MANIFEST_XML: &str =
         include_str!("../../../packaging/windows/AppxManifest.xml");
+    const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/windows/app-icon.png");
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn sendto_lnk_path() -> Option<PathBuf> {
@@ -94,7 +88,7 @@ mod imp {
         let win11_developer_mode = check_developer_mode();
         let shell_ext_dll_present =
             resolve_bin_dir().is_some_and(|d| d.join("zenshare_shell_ext.dll").exists());
-        let send_bridge_path = resolve_sibling_binaries().map(|(s, _)| s);
+        let app_exe_path = resolve_app_binary();
 
         ContextMenuStatus {
             classic_menu_installed: classic_file && classic_dir,
@@ -105,7 +99,7 @@ mod imp {
                 developer_mode: win11_developer_mode,
                 shell_ext_dll_present,
             },
-            send_bridge_path,
+            app_exe_path,
         }
     }
 
@@ -168,26 +162,22 @@ mod imp {
     }
 
     pub fn install_classic_and_sendto() -> std::io::Result<ContextMenuStatus> {
-        let (send_exe, desktop_exe) = resolve_sibling_binaries().ok_or_else(|| {
+        let app_exe = resolve_app_binary().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "could not resolve current executable directory",
             )
         })?;
-        if !send_exe.exists() {
+        if !app_exe.exists() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("missing right-click bridge binary: {}", send_exe.display()),
+                format!("missing application binary: {}", app_exe.display()),
             ));
         }
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let icon_spec = if desktop_exe.exists() {
-            format!("{},0", desktop_exe.display())
-        } else {
-            format!("{},0", send_exe.display())
-        };
-        let command_line = format!("\"{}\" \"%1\"", send_exe.display());
+        let icon_spec = format!("{},0", app_exe.display());
+        let command_line = format!("\"{}\" --quick-send \"%1\"", app_exe.display());
 
         for root_key in [FILE_SHELL_KEY, DIR_SHELL_KEY] {
             let (shell_key, _) = hkcu.create_subkey(root_key)?;
@@ -203,7 +193,7 @@ mod imp {
             if let Some(parent) = lnk_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            create_shortcut(&lnk_path, &send_exe, &icon_spec)?;
+            create_shortcut(&lnk_path, &app_exe, &icon_spec)?;
         }
 
         Ok(query_status())
@@ -226,7 +216,7 @@ mod imp {
         Ok(query_status())
     }
 
-    pub fn install_win11_sparse(app_icon_png: &[u8]) -> std::io::Result<ContextMenuStatus> {
+    pub fn install_win11_sparse() -> std::io::Result<ContextMenuStatus> {
         let bin_dir = resolve_bin_dir().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -234,14 +224,10 @@ mod imp {
             )
         })?;
 
-        let missing: Vec<&str> = [
-            "zenshare_shell_ext.dll",
-            "zenshare-send.exe",
-            "zenshare-desktop.exe",
-        ]
-        .into_iter()
-        .filter(|name| !bin_dir.join(name).exists())
-        .collect();
+        let missing: Vec<&str> = ["zenshare_shell_ext.dll", "ZenShare.exe"]
+            .into_iter()
+            .filter(|name| !bin_dir.join(name).exists())
+            .collect();
         if !missing.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -264,7 +250,7 @@ mod imp {
         let manifest_path = stage.join("AppxManifest.xml");
         let icon_path = stage.join("app-icon.png");
         std::fs::write(&manifest_path, WIN11_APPX_MANIFEST_XML)?;
-        std::fs::write(&icon_path, app_icon_png)?;
+        std::fs::write(&icon_path, APP_ICON_PNG)?;
 
         let manifest_ps = escape_ps_single_quoted(&manifest_path.to_string_lossy());
         let bin_dir_ps = escape_ps_single_quoted(&bin_dir.to_string_lossy());
@@ -309,6 +295,7 @@ mod imp {
             let res: windows_core::Result<()> = (|| {
                 let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
                 link.SetPath(&HSTRING::from(target.as_os_str()))?;
+                link.SetArguments(&HSTRING::from("--quick-send"))?;
                 link.SetDescription(&HSTRING::from("使用 ZenShare 互传联盟发送文件"))?;
                 link.SetIconLocation(&HSTRING::from(icon_exe), 0)?;
                 let persist: IPersistFile = link.cast()?;
@@ -339,7 +326,7 @@ mod imp {
         Ok(ContextMenuStatus::default())
     }
 
-    pub fn install_win11_sparse(_app_icon_png: &[u8]) -> std::io::Result<ContextMenuStatus> {
+    pub fn install_win11_sparse() -> std::io::Result<ContextMenuStatus> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "Windows 11 Sparse MSIX is only supported on Windows",

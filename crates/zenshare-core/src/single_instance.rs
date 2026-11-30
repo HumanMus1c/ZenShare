@@ -9,6 +9,8 @@ use tracing::debug;
 
 use crate::paths::{self, PathsError};
 
+const LOCK_FILE: &str = "zenshare.lock";
+
 /// Held by `main` for the duration of the process; OS releases on exit/crash.
 pub struct InstanceGuard {
     _handle: File,
@@ -35,25 +37,9 @@ pub enum InstanceError {
     },
 }
 
-/// Process role guarded by its own lock file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Agent,
-    Gui,
-}
-
-impl Role {
-    const fn lock_file(self) -> &'static str {
-        match self {
-            Self::Agent => "agent.lock",
-            Self::Gui => "desktop.lock",
-        }
-    }
-}
-
-/// Acquire an exclusive non-blocking lock for `role`.
-pub fn acquire(role: Role) -> Result<InstanceGuard, InstanceError> {
-    let path = paths::config_dir()?.join(role.lock_file());
+/// Acquire the exclusive non-blocking lock for ZenShare.
+pub fn acquire() -> Result<InstanceGuard, InstanceError> {
+    let path = paths::config_dir()?.join(LOCK_FILE);
     acquire_at(&path)
 }
 
@@ -97,7 +83,7 @@ mod tests {
     #[test]
     fn second_lock_in_same_dir_is_rejected_until_dropped() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let lock = dir.path().join("agent.lock");
+        let lock = dir.path().join("zenshare.lock");
 
         let guard = acquire_at(&lock).expect("first lock succeeds");
         let err = acquire_at(&lock)

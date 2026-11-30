@@ -3,7 +3,8 @@
 use anyhow::Result;
 use gpui_kit::assets::{Assets as KitAssets, icon_assets};
 use gpui_kit::{AssetSource, SharedString};
-use zenshare_ui::APP_ICON_PNG;
+
+use crate::i18n::APP_ICON_PNG;
 
 icon_assets!(
     ExtraIcons,

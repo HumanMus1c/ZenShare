@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc};
-use zenshare_ipc::PendingSendIntent;
+
+use crate::model::PendingSendIntent;
 
 const COALESCE_WINDOW: Duration = Duration::from_millis(220);
 
-/// Coalesces rapid `enqueue_paths` calls (e.g. Explorer classic shell invoking one process per
+/// Coalesces rapid `enqueue` calls (e.g. Explorer classic shell invoking one process per
 /// selected file) into a single [`PendingSendIntent`].
 #[derive(Clone)]
 pub struct IntentBatcher {

@@ -4,26 +4,21 @@ ZenShare pairs its upstream Android MTA implementation (`app/`) with a lightweig
 
 ## Architecture
 
-For runtime radio, discovery, Wi-Fi Direct, and file transfer state, the **GUI (`zenshare-desktop`)** and **CLI / right-click bridge (`zenshare-cli`, `zenshare-send`)** are pure IPC clients; **`zenshare-agent`** owns BLE scanning, GATT handshakes, Wi-Fi Direct Group Owner lifecycle, and HTTPS/WSS file transfer.
+ZenShare uses a streamlined **5-crate, 3-artifact** architecture modeled on single-process tray utilities (`packet` / `rquickshare`): **`ZenShare.exe`** is the single resident process owning GPUI Kit UI (dynamically attaching/detaching DirectX GPU via `WindowingRequest::Windowed ↔ Headless`), Win32 tray icon, BLE scanning, Wi-Fi Direct, and HTTPS/WSS transfers in-process.
 
 | Crate | Role |
 |---|---|
-| `crates/zenshare-core` | Pure types & persistence: TOML config, remembered device store, transfer history, OEM brand taxonomy, paths, singleton locks, logging |
-| `crates/zenshare-mta` | Sans-IO MTA protocol engine: BLE adv/scan-response accumulation & parser, ECDH P-256 + AES-256-CTR, WSS framing & state machines, streaming ZIP |
-| `crates/zenshare-transport` | Pluggable `ProtocolAdapter` trait, TLS/WSS/HTTPS sender server, Windows WinRT BLE & Wi-Fi Direct drivers, `--mock` adapter, LAN/Huawei extension stubs |
-| `crates/zenshare-ipc` | Append-only `tarpc` + `bincode` contract over Named Pipe (`\\.\pipe\zenshare-agent.sock`), handshake policy, `Observer<Observation>` |
-| `crates/zenshare-agent-core` | `ObservableState` (generation-driven), live+remembered device fusion, Explorer multi-select `IntentBatcher`, transfer `Orchestrator` |
-| `crates/zenshare-agent` | Headless background agent: Windows tray icon (`Shell_NotifyIconW`), HKCU autostart, GUI launcher, IPC server |
-| `crates/zenshare-ui` | Shared icons, brand badges, and `zh-CN`/`en` locale catalogs (`rust-i18n`) |
-| `crates/zenshare-desktop` | Lightweight GPUI Kit (`0.11`) pure IPC client: compact scanner/memory panel + quick-send picker + history + settings |
-| `crates/zenshare-cli` | CLI (`zenshare.exe`) + windowless right-click/SendTo bridge (`zenshare-send.exe`) + HKCU context-menu installer |
-| `crates/zenshare-shell-ext` | Windows 11 modern top-level context menu COM DLL (`IExplorerCommand`) paired with `packaging/windows/AppxManifest.xml` |
+| `crates/zenshare-mta` | Zero-internal-dep Sans-IO MTA protocol engine & shared domain enums (`OemBrand`, `ProtocolKind`, `TransferPhase`, `PeerPresence`, `ScanHealth`, `RadioStatus`), BLE adv/scan-response accumulator, ECDH P-256 + AES-256-CTR, WSS framing & state machines, streaming ZIP |
+| `crates/zenshare-transport` | Pluggable `ProtocolAdapter` trait, TLS/WSS/HTTPS sender server, Windows WinRT BLE (incl. raw diagnostic scan) & Wi-Fi Direct Autonomous GO drivers, `--mock` adapter, LAN/Huawei extension stubs |
+| `crates/zenshare-core` | Persistence (`config.toml`, `devices.toml`, `history.toml`), `Orchestrator`, `ObservableState`, Explorer `IntentBatcher`, synchronous/async `wake_pipe` (`\\.\pipe\zenshare-wake`), single-instance lock, context-menu registration, and thin console diagnostic CLI (`zenshare-cli.exe`) |
+| `crates/zenshare-desktop` | Single resident app (`ZenShare.exe`): GPUI Kit (`0.11`) with dynamic `Headless ↔ Windowed` lifecycle, Win32 tray (`Shell_NotifyIconW`), HKCU autostart, `zh-CN`/`en` locales (`rust-i18n`), and compact scanner/memory/quick-send/history/settings views |
+| `crates/zenshare-shell-ext` | Zero-Tokio Windows 11 modern top-level context menu COM DLL (`IExplorerCommand`) paired with `packaging/windows/AppxManifest.xml`; writes paths directly to `\\.\pipe\zenshare-wake` or spawns `ZenShare.exe --quick-send` |
 
 ## Contracts
 
-1. **Pure IPC client boundary**: `zenshare-desktop`, `zenshare-cli`, and `zenshare-shell-ext` never touch WinRT Bluetooth or Wi-Fi Direct APIs directly; every runtime action goes through `zenshare_ipc::client`.
-2. **Append-only wire format**: `zenshare_ipc::Agent` methods and enums crossing `bincode` are append-only (`protocol_version` stays method 0 forever).
-3. **Single source of truth for IPC handshake**: Consumers call `zenshare_ipc::client::connect_as(kind)` and `Observer::state(client)` rather than re-implementing version checks or observe loops.
+1. **Zero-internal-dep protocol core**: `zenshare-mta` has no dependencies on WinRT, Tokio, GPUI, or other workspace crates; `zenshare-transport` depends only on `zenshare-mta`.
+2. **One-way wake pipe**: External triggers (`zenshare_shell_ext.dll`, secondary `ZenShare.exe` single-instance launches, `zenshare-cli send`) push JSON lines over `\\.\pipe\zenshare-wake`; there is no bidirectional RPC or schema versioning layer.
+3. **Dynamic GPU release on close**: `ZenShare.exe` uses `QuitMode::Explicit` and switches to `WindowingRequest::Headless` after all windows close (deferred past `on_window_closed` so `Box<Window>` drops before `detach_gpu()`).
 4. **Localized unsafe**: `unsafe_code = "deny"` workspace-wide; only Win32/COM boundary modules opt in locally with `#[expect(unsafe_code, reason = "...")]` and `// SAFETY:` comments.
 5. **Android tree untouched**: `app/` and `gradle/` remain clean upstream-compatible Android sources.
 
@@ -38,6 +33,6 @@ cargo build --workspace
 
 Run in mock mode without hardware radios:
 ```sh
-cargo run -p zenshare-agent -- --mock
-cargo run -p zenshare-desktop -- --mock
+cargo run -p zenshare-desktop --bin ZenShare -- --mock
+cargo run -p zenshare-core --bin zenshare-cli -- --mock diag
 ```

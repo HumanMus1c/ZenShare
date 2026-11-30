@@ -10,9 +10,10 @@ use gpui_kit::{
     App, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
-use zenshare_ipc::{PeerPresence, PeerRecord, ScanHealth};
-use zenshare_ui::brand_accent_rgb;
+use zenshare_core::model::PeerRecord;
+use zenshare_mta::{PeerPresence, ScanHealth};
 
+use crate::i18n::brand_accent_rgb;
 use crate::theme::Theme;
 use crate::views::root::{PendingBannerState, ZenShareRoot};
 

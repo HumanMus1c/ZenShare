@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zenshare_mta::OemBrand;
 
-use crate::brand::OemBrand;
 use crate::config::atomic_write_text;
 use crate::paths::{self, PathsError};
 

@@ -1,11 +1,8 @@
-//! Shared brand badges, embedded PNG icons, and locale catalogs (`zh-CN` / `en`).
+//! Embedded brand assets, accent colors, and locale helpers (`zh-CN` / `en`).
 
-use zenshare_core::brand::OemBrand;
-use zenshare_ipc::TransferPhase;
+use zenshare_mta::{OemBrand, TransferPhase};
 
-rust_i18n::i18n!("locales", fallback = "en");
-
-pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/windows/app-icon.png");
 pub const TRAY_DARK_PNG: &[u8] = include_bytes!("../assets/tray-dark.png");
 pub const TRAY_LIGHT_PNG: &[u8] = include_bytes!("../assets/tray-light.png");
 
@@ -28,28 +25,6 @@ pub const fn brand_accent_rgb(brand: OemBrand) -> u32 {
     }
 }
 
-/// Human-readable byte size formatter (`KB`, `MB`, `GB`).
-#[must_use]
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "human-readable size display does not need >53-bit precision"
-    )]
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 /// Localized label for a transfer phase.
 #[must_use]
 pub fn phase_label(phase: &TransferPhase) -> String {
@@ -69,7 +44,7 @@ pub fn phase_label(phase: &TransferPhase) -> String {
     }
 }
 
-/// Activate locale globally for `zenshare-ui`.
+/// Activate locale globally.
 pub fn set_locale(lang: Option<&str>) {
     let chosen = lang
         .map(str::trim)
@@ -78,7 +53,7 @@ pub fn set_locale(lang: Option<&str>) {
     rust_i18n::set_locale(chosen);
 }
 
-/// Look up a static localized string from the `zenshare-ui` catalog.
+/// Look up a static localized string from the catalog.
 #[must_use]
 pub fn translate(key: &str) -> String {
     rust_i18n::t!(key).into_owned()

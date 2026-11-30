@@ -1,10 +1,15 @@
-//! Pure Sans-IO Mutual Transfer Alliance (MTA) protocol implementation.
+//! Pure Sans-IO Mutual Transfer Alliance (MTA) protocol implementation and shared domain types.
 
 pub mod archive;
 pub mod ble;
+pub mod brand;
 pub mod constants;
 pub mod crypto;
 pub mod models;
 pub mod receiver;
 pub mod sender;
+pub mod types;
 pub mod ws;
+
+pub use brand::OemBrand;
+pub use types::{PeerPresence, ProtocolKind, RadioStatus, ScanHealth, TransferPhase};

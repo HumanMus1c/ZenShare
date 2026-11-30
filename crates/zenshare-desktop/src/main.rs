@@ -1,120 +1,589 @@
-//! Lightweight GPUI Kit desktop client for ZenShare (pure IPC client).
+//! Single-process GPUI Kit desktop application and background tray host for ZenShare (`ZenShare.exe`).
 
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
 )]
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 mod assets;
-mod ipc_client;
+#[cfg(target_os = "windows")]
+mod autostart_windows;
+mod i18n;
 mod theme;
+#[cfg(target_os = "windows")]
+mod tray_windows;
 mod views;
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use gpui_kit::{
-    App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, AsyncApp, Bounds, GraphicalEnvironment, QuitMode, TitlebarOptions,
+    WeakEntity, WindowBounds, WindowOptions, WindowingRequest, px, size,
 };
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
-use zenshare_core::config::ConfigFile;
-use zenshare_core::device_source::DeviceSource;
-use zenshare_core::single_instance::{self, InstanceError, Role};
+use zenshare_core::config::{Config, ConfigFile};
+use zenshare_core::device_memory::RememberedDeviceStore;
+use zenshare_core::device_source::{DeviceSource, MOCK_VERSION_SUFFIX};
+use zenshare_core::history::TransferHistoryStore;
+use zenshare_core::intent_batcher::IntentBatcher;
+use zenshare_core::model::format_bytes;
+use zenshare_core::observable::ObservableState;
+use zenshare_core::orchestrator::{Orchestrator, TransferCompletionHook};
+use zenshare_core::single_instance::{self, InstanceError};
+use zenshare_core::wake_pipe::{self, WakeCommand};
+use zenshare_mta::TransferPhase;
+use zenshare_transport::ProtocolAdapter;
+use zenshare_transport::mock::MockMtaAdapter;
 
-fn main() -> Result<()> {
-    zenshare_core::logging::init_stderr();
-    std::panic::set_hook(Box::new(|info| {
-        error!(%info, "ZenShare desktop panicked");
-        eprintln!("ZenShare desktop panic: {info}");
-    }));
+use crate::views::root::ZenShareRoot;
 
+#[derive(Debug, Clone, Copy)]
+enum AppEvent {
+    OpenWindow { quick_send: bool },
+    Quit,
+}
+
+struct LoadedStores {
+    config: Config,
+    config_file: ConfigFile,
+    remembered: RememberedDeviceStore,
+    history: TransferHistoryStore,
+}
+
+fn app_version(demo: bool) -> String {
+    if demo {
+        format!("{}{}", env!("CARGO_PKG_VERSION"), MOCK_VERSION_SUFFIX)
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
+}
+
+fn load_stores() -> Result<LoadedStores> {
+    let (config, config_file) = match ConfigFile::load_or_default() {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!(error = %e, "could not load config.toml; using temp fallback");
+            let (_, f) = ConfigFile::load_or_default_at(
+                std::env::temp_dir().join("zenshare-fallback-config.toml"),
+            )?;
+            (Config::default(), f)
+        }
+    };
+
+    let remembered = match RememberedDeviceStore::load_or_default() {
+        Ok(store) => store,
+        Err(e) => {
+            warn!(error = %e, "could not load devices.toml; starting empty");
+            RememberedDeviceStore::load_or_default_at(
+                std::env::temp_dir().join("zenshare-fallback-devices.toml"),
+            )?
+        }
+    };
+
+    let history = match TransferHistoryStore::load_or_default() {
+        Ok(store) => store,
+        Err(e) => {
+            warn!(error = %e, "could not load history.toml; starting empty");
+            TransferHistoryStore::load_or_default_at(
+                std::env::temp_dir().join("zenshare-fallback-history.toml"),
+            )?
+        }
+    };
+
+    Ok(LoadedStores {
+        config,
+        config_file,
+        remembered,
+        history,
+    })
+}
+
+fn build_completion_hook() -> TransferCompletionHook {
+    Arc::new(|transfer| {
+        #[cfg(target_os = "windows")]
+        {
+            let title = match &transfer.phase {
+                TransferPhase::Completed => format!("已发送至 {}", transfer.peer_name),
+                TransferPhase::Rejected => format!("{} 拒绝接收", transfer.peer_name),
+                TransferPhase::Cancelled => "传输已取消".to_owned(),
+                TransferPhase::Failed { .. } => format!("发送至 {} 失败", transfer.peer_name),
+                _ => return,
+            };
+            let body = match &transfer.phase {
+                TransferPhase::Completed => format!(
+                    "{} ({} 个文件 · {})",
+                    transfer.primary_file_name,
+                    transfer.file_count,
+                    format_bytes(transfer.total_bytes)
+                ),
+                TransferPhase::Failed { message } => message.clone(),
+                _ => transfer.primary_file_name.clone(),
+            };
+            tray_windows::show_balloon(&title, &body);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (transfer, format_bytes(0));
+        }
+    })
+}
+
+struct CliArgs {
+    mock_flag: bool,
+    background_flag: bool,
+    quick_send_flag: bool,
+    paths: Vec<PathBuf>,
+}
+
+fn parse_args() -> CliArgs {
     let mut mock_flag = false;
+    let mut background_flag = false;
     let mut quick_send_flag = false;
-    let mut cli_paths: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+
+    while let Some(arg) = args.next() {
         if arg == "--mock" {
             mock_flag = true;
+        } else if arg == "--background" {
+            background_flag = true;
         } else if arg == "--quick-send" {
             quick_send_flag = true;
+        } else if arg == "--paths-file" {
+            if let Some(list_path) = args.next() {
+                let list_path = PathBuf::from(list_path);
+                if let Ok(content) = std::fs::read_to_string(&list_path) {
+                    for line in content.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let p = PathBuf::from(trimmed);
+                        if p.exists() {
+                            paths.push(p);
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&list_path);
+            }
         } else {
-            let path = PathBuf::from(arg);
-            if path.exists() {
-                cli_paths.push(path);
+            let p = PathBuf::from(arg);
+            if p.exists() {
+                paths.push(p);
             }
         }
     }
 
-    let source = DeviceSource::requested(mock_flag);
-    info!(?source, quick_send_flag, "ZenShare desktop starting");
+    CliArgs {
+        mock_flag,
+        background_flag,
+        quick_send_flag,
+        paths,
+    }
+}
 
-    let _guard = match single_instance::acquire(Role::Gui) {
+fn forward_to_existing_instance(parsed: CliArgs) {
+    if !parsed.paths.is_empty() {
+        if let Err(err) = wake_pipe::send_command(
+            &WakeCommand::Send {
+                paths: parsed.paths,
+            },
+            Duration::from_secs(3),
+        ) {
+            eprintln!("Failed forwarding paths to running ZenShare: {err}");
+        }
+    } else if !parsed.background_flag {
+        let _ = wake_pipe::send_command(&WakeCommand::Show, Duration::from_secs(3));
+    }
+}
+
+fn build_adapter(demo: bool) -> Arc<dyn ProtocolAdapter> {
+    if demo {
+        return Arc::new(MockMtaAdapter::new());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(zenshare_transport::mta_windows::MtaWindowsAdapter::new())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(MockMtaAdapter::new())
+    }
+}
+
+fn spawn_background_services(
+    runtime: &tokio::runtime::Runtime,
+    orchestrator: &Orchestrator,
+    observable: &Arc<ObservableState>,
+    initial_paths: Vec<PathBuf>,
+    show_in_tray: bool,
+    demo: bool,
+) -> mpsc::UnboundedReceiver<AppEvent> {
+    let (app_tx, app_rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    let batcher = {
+        let _guard = runtime.enter();
+        let obs_intent = Arc::clone(observable);
+        let app_tx_intent = app_tx.clone();
+        IntentBatcher::spawn(move |intent| {
+            info!(
+                id = intent.id,
+                files = intent.file_count,
+                bytes = intent.total_bytes,
+                "Coalesced send intent ready"
+            );
+            obs_intent.set_pending_intent(Some(intent));
+            let _ = app_tx_intent.send(AppEvent::OpenWindow { quick_send: true });
+        })
+    };
+
+    if !initial_paths.is_empty() {
+        runtime.block_on(batcher.enqueue(initial_paths));
+    }
+
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeCommand>();
+    runtime.spawn(async move {
+        if let Err(err) = wake_pipe::serve(wake_tx).await {
+            warn!(error = %err, "wake_pipe server exited");
+        }
+    });
+
+    {
+        let batcher_wake = batcher;
+        let app_tx_wake = app_tx.clone();
+        runtime.spawn(async move {
+            while let Some(cmd) = wake_rx.recv().await {
+                match cmd {
+                    WakeCommand::Show => {
+                        let _ = app_tx_wake.send(AppEvent::OpenWindow { quick_send: false });
+                    }
+                    WakeCommand::Send { paths } => {
+                        batcher_wake.enqueue(paths).await;
+                    }
+                    WakeCommand::Quit => {
+                        let _ = app_tx_wake.send(AppEvent::Quit);
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<tray_windows::TrayAction>();
+        tray_windows::spawn(
+            show_in_tray,
+            Arc::clone(observable),
+            runtime.handle().clone(),
+            tray_tx,
+            demo,
+        );
+
+        let orch_tray = orchestrator.clone();
+        runtime.spawn(async move {
+            while let Some(action) = tray_rx.recv().await {
+                match action {
+                    tray_windows::TrayAction::ShowGui => {
+                        let _ = app_tx.send(AppEvent::OpenWindow { quick_send: false });
+                    }
+                    tray_windows::TrayAction::ToggleScan(enable) => {
+                        orch_tray.set_scanning(enable).await;
+                    }
+                    tray_windows::TrayAction::Quit => {
+                        let _ = app_tx.send(AppEvent::Quit);
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (show_in_tray, demo, orchestrator);
+
+    app_rx
+}
+
+fn install_window_close_handler(
+    active_root: &Rc<std::cell::RefCell<Option<WeakEntity<ZenShareRoot>>>>,
+    cx: &mut App,
+) {
+    let detach_scheduled = Rc::new(Cell::new(false));
+    let active_root_close = Rc::clone(active_root);
+    cx.on_window_closed(move |cx, _| {
+        if !cx.windows().is_empty() {
+            return;
+        }
+        *active_root_close.borrow_mut() = None;
+        if detach_scheduled.get() {
+            return;
+        }
+        detach_scheduled.set(true);
+        let flag = Rc::clone(&detach_scheduled);
+        cx.spawn(async move |cx| {
+            // Defer past the current `trail()` call so `Box<Window>` is fully dropped
+            // before `detach_gpu()` releases DirectX devices and stops VSync.
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            cx.update(|cx| {
+                flag.set(false);
+                if cx.windows().is_empty() && cx.graphical_environment().is_some() {
+                    cx.request_windowing(WindowingRequest::Headless).detach();
+                }
+            });
+        })
+        .detach();
+    })
+    .detach();
+}
+
+fn spawn_app_event_loop(
+    mut app_rx: mpsc::UnboundedReceiver<AppEvent>,
+    orchestrator: Orchestrator,
+    observable: Arc<ObservableState>,
+    rt: tokio::runtime::Handle,
+    demo: bool,
+    active_root: Rc<std::cell::RefCell<Option<WeakEntity<ZenShareRoot>>>>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        while let Some(ev) = app_rx.recv().await {
+            match ev {
+                AppEvent::OpenWindow { quick_send } => {
+                    if let Err(err) = ensure_window_open_or_focus(
+                        &orchestrator,
+                        &observable,
+                        &rt,
+                        demo,
+                        quick_send,
+                        &active_root,
+                        cx,
+                    )
+                    .await
+                    {
+                        warn!(error = %err, "Failed opening or focusing main window");
+                    }
+                }
+                AppEvent::Quit => {
+                    rt.block_on(orchestrator.stop_discovery());
+                    #[cfg(target_os = "windows")]
+                    tray_windows::shutdown();
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+fn main() -> Result<()> {
+    let parsed = parse_args();
+
+    // Fast path before GPUI / Tokio initialization: if another ZenShare.exe holds the lock,
+    // forward any files or show request over the synchronous Named Pipe and exit in <5ms.
+    let _instance_guard = match single_instance::acquire() {
         Ok(g) => g,
-        Err(InstanceError::AlreadyRunning { path }) => {
-            info!(path = %path.display(), "another ZenShare desktop window is already open");
+        Err(InstanceError::AlreadyRunning { .. }) => {
+            forward_to_existing_instance(parsed);
             return Ok(());
         }
         Err(e) => return Err(anyhow::Error::from(e)),
     };
 
-    let (initial_config, config_file) = match ConfigFile::load_or_default() {
-        Ok((cfg, file)) => (cfg, Some(file)),
-        Err(err) => {
-            warn!(error = %err, "could not load config.toml; using defaults");
-            (zenshare_core::config::Config::default(), None)
-        }
-    };
-    zenshare_ui::set_locale(initial_config.language.as_deref());
+    zenshare_core::logging::init_agent_file("zenshare.log");
+    std::panic::set_hook(Box::new(|info| {
+        error!(%info, "ZenShare panicked");
+        eprintln!("ZenShare panic: {info}");
+    }));
 
-    let ipc_handle = ipc_client::spawn(source, cli_paths);
+    let demo = DeviceSource::requested(parsed.mock_flag).is_mock();
+    info!(
+        demo,
+        background = parsed.background_flag,
+        "ZenShare starting"
+    );
+
+    let stores = load_stores()?;
+    i18n::set_locale(stores.config.language.as_deref());
+    #[cfg(target_os = "windows")]
+    if !demo {
+        autostart_windows::reconcile(stores.config.launch_at_login);
+    }
+
+    let observable = Arc::new(ObservableState::new(
+        app_version(demo),
+        stores.config.clone(),
+        stores.history.records().to_vec(),
+    ));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let rt_handle = runtime.handle().clone();
+
+    let orchestrator = Orchestrator::new(
+        build_adapter(demo),
+        Arc::clone(&observable),
+        stores.config.clone(),
+        stores.config_file,
+        stores.remembered,
+        stores.history,
+        Some(build_completion_hook()),
+    );
+    runtime.block_on(orchestrator.start_background_tasks());
+
+    let has_initial_paths = !parsed.paths.is_empty();
+    let start_headless = parsed.background_flag && !has_initial_paths;
+    let initial_windowing = if start_headless {
+        WindowingRequest::Headless
+    } else {
+        WindowingRequest::Windowed(GraphicalEnvironment::detect())
+    };
+    let initial_appearance = stores.config.appearance;
+    let initial_quick_send = parsed.quick_send_flag || has_initial_paths;
+    let app_rx = spawn_background_services(
+        &runtime,
+        &orchestrator,
+        &observable,
+        parsed.paths,
+        stores.config.show_in_tray,
+        demo,
+    );
 
     gpui_kit::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .with_windowing(initial_windowing)
         .with_assets(assets::LocalAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            theme::Theme::init(cx, initial_config.appearance);
+            theme::Theme::init(cx, initial_appearance);
+            let active_root: Rc<std::cell::RefCell<Option<WeakEntity<ZenShareRoot>>>> =
+                Rc::new(std::cell::RefCell::new(None));
 
-            let bounds = Bounds::centered(None, size(px(460.0), px(640.0)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(400.0), px(520.0))),
-                app_id: Some("zenshare-desktop".into()),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("ZenShare · 互传联盟".into()),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                focus: true,
-                show: true,
-                ..Default::default()
-            };
-
-            let appearance = initial_config.appearance;
-            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
-                theme::Theme::apply_appearance(appearance, Some(window), cx);
-                cx.new(|cx| {
-                    views::root::ZenShareRoot::new(
-                        initial_config,
-                        config_file,
-                        source,
-                        quick_send_flag,
-                        ipc_handle,
-                        window,
-                        cx,
-                    )
-                })
-            }) {
-                error!(error = %err, "failed to open ZenShare main window");
+            if !start_headless {
+                open_main_window(
+                    &orchestrator,
+                    &observable,
+                    &rt_handle,
+                    demo,
+                    initial_quick_send,
+                    &active_root,
+                    cx,
+                );
+                cx.activate(true);
             }
 
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-
-            cx.activate(true);
+            install_window_close_handler(&active_root, cx);
+            spawn_app_event_loop(
+                app_rx,
+                orchestrator,
+                observable,
+                rt_handle,
+                demo,
+                active_root,
+                cx,
+            );
         });
 
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    Ok(())
+}
+
+fn open_main_window(
+    orchestrator: &Orchestrator,
+    observable: &Arc<ObservableState>,
+    rt: &tokio::runtime::Handle,
+    demo: bool,
+    quick_send: bool,
+    active_root: &Rc<std::cell::RefCell<Option<WeakEntity<ZenShareRoot>>>>,
+    cx: &mut App,
+) {
+    let snap = observable.snapshot();
+    let appearance = snap.config.appearance;
+    let bounds = Bounds::centered(None, size(px(460.0), px(640.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(400.0), px(520.0))),
+        app_id: Some("zenshare-desktop".into()),
+        titlebar: Some(TitlebarOptions {
+            title: Some("ZenShare · 互传联盟".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+
+    let orch = orchestrator.clone();
+    let obs = Arc::clone(observable);
+    let rt_handle = rt.clone();
+    match gpui_kit::open_window(options, cx, move |window, cx| {
+        theme::Theme::apply_appearance(appearance, Some(window), cx);
+        cx.new(|cx| ZenShareRoot::new(orch, obs, rt_handle, demo, quick_send, window, cx))
+    }) {
+        Ok((_handle, root_entity)) => {
+            *active_root.borrow_mut() = Some(root_entity.downgrade());
+        }
+        Err(err) => {
+            error!(error = %err, "failed to open ZenShare main window");
+        }
+    }
+}
+
+async fn ensure_window_open_or_focus(
+    orchestrator: &Orchestrator,
+    observable: &Arc<ObservableState>,
+    rt: &tokio::runtime::Handle,
+    demo: bool,
+    quick_send: bool,
+    active_root: &Rc<std::cell::RefCell<Option<WeakEntity<ZenShareRoot>>>>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let existing = cx.update(|cx| cx.windows().into_iter().next());
+    if let Some(win) = existing {
+        cx.update(|cx| {
+            if let Some(root) = active_root.borrow().as_ref() {
+                let _ = root.update(cx, |view, cx| {
+                    view.on_external_wake(quick_send, cx);
+                });
+            }
+            let _ = win.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+            cx.activate(true);
+        });
+        return Ok(());
+    }
+
+    let need_attach = cx.update(|cx| cx.graphical_environment().is_none());
+    if need_attach {
+        let attach_task = cx.update(|cx| {
+            cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()))
+        });
+        attach_task.await?;
+    }
+
+    cx.update(|cx| {
+        open_main_window(
+            orchestrator,
+            observable,
+            rt,
+            demo,
+            quick_send,
+            active_root,
+            cx,
+        );
+        cx.activate(true);
+    });
     Ok(())
 }

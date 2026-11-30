@@ -1,6 +1,7 @@
 //! Root GPUI view: header, pending quick-send banner, active transfer progress, and tabs.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,17 +15,17 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window, div, img, px,
     rgb,
 };
-use zenshare_core::config::{Appearance, Config, ConfigFile};
+use zenshare_core::config::{Appearance, Config};
 use zenshare_core::context_menu::{self, ContextMenuStatus};
-use zenshare_core::device_source::DeviceSource;
 use zenshare_core::history::TransferRecord;
-use zenshare_ipc::{
-    ActiveTransfer, AgentStatus, PROTOCOL_VERSION, PeerRecord, PendingSendIntent, RadioStatus,
-    ScanHealth,
+use zenshare_core::model::{
+    ActiveTransfer, AppSnapshot, AppStatus, PeerRecord, PendingSendIntent, format_bytes,
 };
-use zenshare_ui::{format_bytes, phase_label};
+use zenshare_core::observable::ObservableState;
+use zenshare_core::orchestrator::Orchestrator;
+use zenshare_mta::{ScanHealth, TransferPhase};
 
-use crate::ipc_client::{GuiUpdate, Handle as IpcHandle, UiCommand};
+use crate::i18n::phase_label;
 use crate::theme::Theme;
 use crate::views::{devices_view, history_view, settings_view};
 
@@ -33,15 +34,6 @@ pub enum NavTab {
     Devices = 0,
     History = 1,
     Settings = 2,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkStatus {
-    Connecting,
-    Connected,
-    Reconnecting,
-    Unreachable,
-    OutdatedGui,
 }
 
 #[derive(Clone, Copy)]
@@ -53,8 +45,7 @@ pub struct PendingBannerState<'a> {
 
 pub struct ZenShareRoot {
     pub active_tab: NavTab,
-    pub link_status: LinkStatus,
-    pub status: AgentStatus,
+    pub status: AppStatus,
     pub peers: Vec<PeerRecord>,
     pub pending_intent: Option<PendingSendIntent>,
     pub local_selected_files: Vec<PathBuf>,
@@ -62,35 +53,35 @@ pub struct ZenShareRoot {
     pub active_transfer: Option<ActiveTransfer>,
     pub history: Vec<TransferRecord>,
     pub config: Config,
-    pub config_file: Option<ConfigFile>,
     pub context_menu: ContextMenuStatus,
     pub win11_menu_busy: bool,
     pub toast: Option<String>,
+    pub demo: bool,
     pub device_name_input: Entity<InputState>,
     #[expect(dead_code, reason = "subscription must remain alive for view lifetime")]
     device_name_sub: Subscription,
     #[expect(dead_code, reason = "subscription keeps OS appearance tracking alive")]
     appearance_sub: Subscription,
-    ipc_tx: tokio::sync::mpsc::UnboundedSender<UiCommand>,
+    orchestrator: Orchestrator,
+    observable: Arc<ObservableState>,
+    rt: tokio::runtime::Handle,
 }
 
 impl ZenShareRoot {
     pub fn new(
-        initial_config: Config,
-        config_file: Option<ConfigFile>,
-        source: DeviceSource,
+        orchestrator: Orchestrator,
+        observable: Arc<ObservableState>,
+        rt: tokio::runtime::Handle,
+        demo: bool,
         quick_send: bool,
-        ipc: IpcHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let IpcHandle {
-            mut updates,
-            commands,
-        } = ipc;
+        let initial = observable.snapshot();
+        let mut rx = observable.subscribe();
 
         let device_name_input = cx.new(|cx| {
-            InputState::new(window, cx).default_value(initial_config.device_name.clone())
+            InputState::new(window, cx).default_value(initial.config.device_name.clone())
         });
         let device_name_sub =
             cx.subscribe(&device_name_input, |this, state, event: &InputEvent, cx| {
@@ -112,31 +103,16 @@ impl ZenShareRoot {
             }
         });
 
-        let initial_version = if source.is_mock() {
-            format!("{}-mock", env!("CARGO_PKG_VERSION"))
-        } else {
-            env!("CARGO_PKG_VERSION").to_owned()
-        };
-
         let root = Self {
             active_tab: NavTab::Devices,
-            link_status: LinkStatus::Connecting,
-            status: AgentStatus {
-                protocol_version: PROTOCOL_VERSION,
-                agent_version: initial_version,
-                scan: ScanHealth::Idle,
-                radio: RadioStatus::default(),
-                launch_at_login: initial_config.launch_at_login,
-                show_in_tray: initial_config.show_in_tray,
-            },
-            peers: Vec::new(),
-            pending_intent: None,
+            status: initial.status,
+            peers: initial.peers,
+            pending_intent: initial.pending_intent,
             local_selected_files: Vec::new(),
             local_selected_bytes: 0,
-            active_transfer: None,
-            history: Vec::new(),
-            config: initial_config,
-            config_file,
+            active_transfer: initial.active_transfer,
+            history: initial.history,
+            config: initial.config,
             context_menu: context_menu::query_status(),
             win11_menu_busy: false,
             toast: if quick_send {
@@ -144,17 +120,21 @@ impl ZenShareRoot {
             } else {
                 None
             },
+            demo,
             device_name_input,
             device_name_sub,
             appearance_sub,
-            ipc_tx: commands,
+            orchestrator,
+            observable,
+            rt,
         };
 
         cx.spawn(async move |this, app| {
-            while let Some(update) = updates.recv().await {
+            while rx.changed().await.is_ok() {
+                let snap = rx.borrow().clone();
                 if this
                     .update(app, |view, cx| {
-                        view.apply_update(update, cx);
+                        view.apply_snapshot(snap, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -168,41 +148,28 @@ impl ZenShareRoot {
         root
     }
 
-    fn apply_update(&mut self, update: GuiUpdate, cx: &mut Context<Self>) {
-        match update {
-            GuiUpdate::Snapshot(snap) => {
-                let prev_appearance = self.config.appearance;
-                self.link_status = LinkStatus::Connected;
-                self.status = snap.status;
-                self.peers = snap.peers;
-                self.pending_intent = snap.pending_intent;
-                self.active_transfer = snap.active_transfer;
-                self.history = snap.history;
-                self.config = snap.config;
-                if self.config.appearance != prev_appearance {
-                    Theme::apply_appearance(self.config.appearance, None, cx);
-                }
-                if self.pending_intent.is_some() {
-                    self.active_tab = NavTab::Devices;
-                }
-            }
-            GuiUpdate::Connecting => {
-                self.link_status = LinkStatus::Connecting;
-            }
-            GuiUpdate::Reconnecting => {
-                self.link_status = LinkStatus::Reconnecting;
-            }
-            GuiUpdate::Unreachable => {
-                self.link_status = LinkStatus::Unreachable;
-            }
-            GuiUpdate::OutdatedGui => {
-                self.link_status = LinkStatus::OutdatedGui;
-            }
-            GuiUpdate::CommandError(msg) | GuiUpdate::InfoToast(msg) => {
-                self.toast = Some(msg);
-            }
+    pub fn on_external_wake(&mut self, quick_send: bool, cx: &mut Context<Self>) {
+        self.active_tab = NavTab::Devices;
+        if quick_send {
+            self.toast = Some("请选择目标设备一键发送".to_owned());
         }
-        let _ = cx;
+        cx.notify();
+    }
+
+    fn apply_snapshot(&mut self, snap: AppSnapshot, cx: &mut Context<Self>) {
+        let prev_appearance = self.config.appearance;
+        self.status = snap.status;
+        self.peers = snap.peers;
+        self.pending_intent = snap.pending_intent;
+        self.active_transfer = snap.active_transfer;
+        self.history = snap.history;
+        self.config = snap.config;
+        if self.config.appearance != prev_appearance {
+            Theme::apply_appearance(self.config.appearance, None, cx);
+        }
+        if self.pending_intent.is_some() {
+            self.active_tab = NavTab::Devices;
+        }
     }
 
     pub fn pending_banner(&self) -> Option<PendingBannerState<'_>> {
@@ -267,7 +234,7 @@ impl ZenShareRoot {
         self.local_selected_files.clear();
         self.local_selected_bytes = 0;
         if self.pending_intent.is_some() {
-            let _ = self.ipc_tx.send(UiCommand::ClearIntent);
+            self.observable.set_pending_intent(None);
             self.pending_intent = None;
         }
         cx.notify();
@@ -287,10 +254,7 @@ impl ZenShareRoot {
         if let Some(files) = existing_files {
             self.local_selected_bytes = 0;
             self.toast = None;
-            let _ = self.ipc_tx.send(UiCommand::SendFiles {
-                peer_key,
-                paths: files,
-            });
+            self.dispatch_send(peer_key, files, cx);
             cx.notify();
             return;
         }
@@ -308,10 +272,25 @@ impl ZenShareRoot {
                 let _ = this.update(app, |view, cx| {
                     view.local_selected_bytes = 0;
                     view.toast = None;
-                    let _ = view.ipc_tx.send(UiCommand::SendFiles {
-                        peer_key,
-                        paths: picked,
-                    });
+                    view.dispatch_send(peer_key, picked, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn dispatch_send(&self, peer_key: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let orch = self.orchestrator.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = orch.send_files(peer_key, paths).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, app| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(app, |view, cx| {
+                    view.toast = Some(err.to_string());
                     cx.notify();
                 });
             }
@@ -320,13 +299,30 @@ impl ZenShareRoot {
     }
 
     pub fn cancel_active_transfer(&mut self, transfer_id: u64, cx: &mut Context<Self>) {
-        let _ = self.ipc_tx.send(UiCommand::CancelTransfer(transfer_id));
+        let orch = self.orchestrator.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = orch.cancel_transfer(transfer_id).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, app| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(app, |view, cx| {
+                    view.toast = Some(err.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
     pub fn toggle_scanning(&mut self, cx: &mut Context<Self>) {
         let next = !matches!(self.status.scan, ScanHealth::Scanning);
-        let _ = self.ipc_tx.send(UiCommand::SetScanning(next));
+        let orch = self.orchestrator.clone();
+        self.rt.spawn(async move {
+            orch.set_scanning(next).await;
+        });
         cx.notify();
     }
 
@@ -337,16 +333,40 @@ impl ZenShareRoot {
         pinned: bool,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.ipc_tx.send(UiCommand::UpdateRememberedDevice {
-            peer_key,
-            alias,
-            pinned,
+        let orch = self.orchestrator.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = orch.update_remembered_device(peer_key, alias, pinned).await;
+            let _ = tx.send(res);
         });
+        cx.spawn(async move |this, app| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(app, |view, cx| {
+                    view.toast = Some(err.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
     pub fn forget_peer(&mut self, peer_key: String, cx: &mut Context<Self>) {
-        let _ = self.ipc_tx.send(UiCommand::ForgetDevice(peer_key));
+        let orch = self.orchestrator.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = orch.forget_device(peer_key).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, app| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(app, |view, cx| {
+                    view.toast = Some(err.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -366,20 +386,41 @@ impl ZenShareRoot {
         notify_toast: bool,
         cx: &mut Context<Self>,
     ) {
+        let prev_autostart = self.config.launch_at_login;
         mutate(&mut self.config);
-        if let Some(file) = &self.config_file {
-            match file.save(&self.config) {
-                Ok(()) => {
-                    let _ = self.ipc_tx.send(UiCommand::ReloadConfig);
-                    if notify_toast {
-                        self.toast = Some("设置已保存".to_owned());
-                    }
-                }
-                Err(err) => {
-                    self.toast = Some(format!("保存配置失败: {err}"));
-                }
-            }
+        let updated = self.config.clone();
+
+        #[cfg(target_os = "windows")]
+        if !self.demo && updated.launch_at_login != prev_autostart {
+            crate::autostart_windows::reconcile(updated.launch_at_login);
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = prev_autostart;
+
+        let orch = self.orchestrator.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = orch.apply_config(updated).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, app| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(app, |view, cx| {
+                    match res {
+                        Ok(()) => {
+                            if notify_toast {
+                                view.toast = Some("设置已保存".to_owned());
+                            }
+                        }
+                        Err(err) => {
+                            view.toast = Some(format!("保存配置失败: {err}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -419,7 +460,7 @@ impl ZenShareRoot {
             let res = if currently_registered {
                 context_menu::uninstall_win11_sparse()
             } else {
-                context_menu::install_win11_sparse(zenshare_ui::APP_ICON_PNG)
+                context_menu::install_win11_sparse()
             };
             let _ = tx.send(res);
         });
@@ -450,11 +491,6 @@ impl ZenShareRoot {
             });
         })
         .detach();
-    }
-
-    pub fn retry_agent_connect(&mut self, cx: &mut Context<Self>) {
-        let _ = self.ipc_tx.send(UiCommand::RetryConnect);
-        cx.notify();
     }
 }
 
@@ -493,10 +529,6 @@ impl Render for ZenShareRoot {
                         .child(Tab::new().label("设置")),
                 ),
             );
-
-        if self.link_status != LinkStatus::Connected {
-            root = root.child(self.render_link_banner(cx));
-        }
 
         if let Some(banner) = self.pending_banner() {
             root = root.child(Self::render_pending_banner(banner, cx));
@@ -634,45 +666,6 @@ impl ZenShareRoot {
             )
     }
 
-    fn render_link_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (msg, show_retry) = match self.link_status {
-            LinkStatus::Connecting => ("正在连接后台传输服务…", false),
-            LinkStatus::Reconnecting => ("后台服务重连中…", false),
-            LinkStatus::Unreachable => ("后台服务未响应，请检查或重试连接", true),
-            LinkStatus::OutdatedGui => ("后台服务协议版本不匹配，请重启 ZenShare", true),
-            LinkStatus::Connected => ("", false),
-        };
-        div()
-            .mx(px(16.0))
-            .mb(px(8.0))
-            .p(px(10.0))
-            .rounded_lg()
-            .bg(Theme::bg_subtle(cx))
-            .border_1()
-            .border_color(Theme::warning())
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(Theme::text_primary(cx))
-                    .child(msg),
-            )
-            .when(show_retry, |el| {
-                el.child(
-                    Button::new("btn-retry-ipc")
-                        .secondary()
-                        .small()
-                        .label("重试")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.retry_agent_connect(cx);
-                        })),
-                )
-            })
-    }
-
     fn render_pending_banner(
         banner: PendingBannerState<'_>,
         cx: &mut Context<Self>,
@@ -756,7 +749,7 @@ impl ZenShareRoot {
         )]
         let pct = if active.total_bytes > 0 {
             ((active.bytes_sent as f32 / active.total_bytes as f32) * 100.0).clamp(0.0, 100.0)
-        } else if active.phase == zenshare_ipc::TransferPhase::Completed {
+        } else if active.phase == TransferPhase::Completed {
             100.0
         } else {
             0.0

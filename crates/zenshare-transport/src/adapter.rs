@@ -9,8 +9,7 @@ use std::time::Instant;
 
 use thiserror::Error;
 use tokio::sync::mpsc;
-use zenshare_core::brand::OemBrand;
-use zenshare_ipc::{ProtocolKind, TransferPhase};
+use zenshare_mta::{OemBrand, ProtocolKind, TransferPhase};
 
 /// Live sighting of a nearby peer emitted by a [`ProtocolAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]

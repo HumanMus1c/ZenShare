@@ -17,7 +17,7 @@ use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothCacheMode, Bluetoot
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 use windows_core::GUID;
-use zenshare_ipc::ProtocolKind;
+use zenshare_mta::ProtocolKind;
 use zenshare_mta::ble::{
     BleSightingAccumulator, RawBleFrame, format_ble_mac, parse_service_data_16,
 };
@@ -85,9 +85,34 @@ pub async fn probe_bluetooth_radio() -> (bool, Option<String>) {
     .unwrap_or_else(|e| (false, Some(format!("蓝牙探测任务异常: {e}"))))
 }
 
+/// Raw BLE advertisement packet paired with any MTA peer decoded from it.
+#[derive(Debug, Clone)]
+pub struct RawBlePacket {
+    pub ble_address: u64,
+    pub rssi: i16,
+    pub local_name: Option<String>,
+    pub service_uuids: Vec<Uuid>,
+    pub raw_sections: Vec<Vec<u8>>,
+    pub parsed_peer: Option<LivePeer>,
+}
+
 /// Start a WinRT BLE active watcher forwarding MTA peers over `peer_tx`.
 pub fn start_ble_discovery(
     peer_tx: mpsc::UnboundedSender<LivePeer>,
+) -> Result<DiscoveryHandle, String> {
+    start_watcher(Some(peer_tx), None)
+}
+
+/// Start a diagnostic WinRT BLE active watcher emitting raw frames + parsed MTA sightings.
+pub fn start_raw_ble_scan(
+    raw_tx: mpsc::UnboundedSender<RawBlePacket>,
+) -> Result<DiscoveryHandle, String> {
+    start_watcher(None, Some(raw_tx))
+}
+
+fn start_watcher(
+    peer_tx: Option<mpsc::UnboundedSender<LivePeer>>,
+    raw_tx: Option<mpsc::UnboundedSender<RawBlePacket>>,
 ) -> Result<DiscoveryHandle, String> {
     let watcher =
         BluetoothLEAdvertisementWatcher::new().map_err(|e| format!("创建 BLE 扫描器失败: {e}"))?;
@@ -97,13 +122,12 @@ pub fn start_ble_discovery(
 
     let accumulator = Arc::new(Mutex::new(BleSightingAccumulator::new()));
     let acc_clone = Arc::clone(&accumulator);
-    let tx_clone = peer_tx;
 
     let recv_token = watcher
         .Received(&TypedEventHandler::new(
             move |_sender: windows_core::Ref<'_, BluetoothLEAdvertisementWatcher>,
                   args: windows_core::Ref<'_, windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementReceivedEventArgs>| {
-                handle_ble_received(args.as_ref(), &acc_clone, &tx_clone);
+                handle_ble_received(args.as_ref(), &acc_clone, peer_tx.as_ref(), raw_tx.as_ref());
                 Ok(())
             },
         ))
@@ -153,7 +177,8 @@ fn handle_ble_received(
         &windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementReceivedEventArgs,
     >,
     accumulator: &Arc<Mutex<BleSightingAccumulator>>,
-    peer_tx: &mpsc::UnboundedSender<LivePeer>,
+    peer_tx: Option<&mpsc::UnboundedSender<LivePeer>>,
+    raw_tx: Option<&mpsc::UnboundedSender<RawBlePacket>>,
 ) {
     let Some(args) = args else {
         return;
@@ -207,22 +232,37 @@ fn handle_ble_received(
     };
 
     let now = Instant::now();
-    if let Ok(mut guard) = accumulator.lock()
-        && let Some(sighting) = guard.ingest(&frame, now)
-    {
-        let mac = format_ble_mac(sighting.ble_address);
-        let peer = LivePeer {
-            key: format!("ble:{mac}"),
-            name: sighting.name,
-            brand: sighting.brand,
-            brand_id: sighting.brand_id,
-            protocol: ProtocolKind::Mta,
-            ble_address: Some(sighting.ble_address),
-            supports_5ghz: sighting.supports_5ghz,
-            rssi: Some(sighting.rssi),
-            seen_at: now,
-        };
-        let _ = peer_tx.send(peer);
+    let parsed_peer = accumulator
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.ingest(&frame, now))
+        .map(|sighting| {
+            let mac = format_ble_mac(sighting.ble_address);
+            LivePeer {
+                key: format!("ble:{mac}"),
+                name: sighting.name,
+                brand: sighting.brand,
+                brand_id: sighting.brand_id,
+                protocol: ProtocolKind::Mta,
+                ble_address: Some(sighting.ble_address),
+                supports_5ghz: sighting.supports_5ghz,
+                rssi: Some(sighting.rssi),
+                seen_at: now,
+            }
+        });
+
+    if let (Some(tx), Some(peer)) = (peer_tx, &parsed_peer) {
+        let _ = tx.send(peer.clone());
+    }
+    if let Some(tx) = raw_tx {
+        let _ = tx.send(RawBlePacket {
+            ble_address,
+            rssi,
+            local_name,
+            service_uuids,
+            raw_sections,
+            parsed_peer,
+        });
     }
 }
 

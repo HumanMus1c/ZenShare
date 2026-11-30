@@ -23,10 +23,9 @@ if ([string]::IsNullOrWhiteSpace($BinDir)) {
 
 $BinDir = (Resolve-Path $BinDir).Path
 $DllPath = Join-Path $BinDir "zenshare_shell_ext.dll"
-$SendExe = Join-Path $BinDir "zenshare-send.exe"
-$DesktopExe = Join-Path $BinDir "zenshare-desktop.exe"
+$AppExe = Join-Path $BinDir "ZenShare.exe"
 
-if (-not (Test-Path $DllPath) -or -not (Test-Path $SendExe) -or -not (Test-Path $DesktopExe)) {
+if (-not (Test-Path $DllPath) -or -not (Test-Path $AppExe)) {
     throw "Missing build artifacts in $BinDir. Run 'cargo build --workspace' or 'cargo build --release --workspace' first."
 }
 
@@ -39,7 +38,7 @@ try {
 } catch {}
 
 $manifestSrc = Join-Path $PSScriptRoot "AppxManifest.xml"
-$iconSrc = Join-Path $PSScriptRoot "..\..\crates\zenshare-ui\assets\app-icon.png"
+$iconSrc = Join-Path $PSScriptRoot "app-icon.png"
 
 if ($devMode) {
     $stage = Join-Path $env:LOCALAPPDATA "zenshare\win11-sparse-pkg"
