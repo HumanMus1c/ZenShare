@@ -397,22 +397,25 @@ fn log_startup_banner(
     let fw_public_allowed =
         zenshare_core::context_menu::check_firewall_public_allowed(exe_path.as_deref());
     #[cfg(target_os = "windows")]
-    let wifi_summary: Vec<String> = zenshare_transport::windows_wfd::list_wifi_adapters()
-        .into_iter()
-        .map(|a| {
-            format!(
-                "{} [if={}, wfd={}, up={}, mac={}, ips={:?}]",
-                a.desc,
-                a.if_index,
-                a.is_wfd_virtual,
-                a.is_up,
-                a.mac.as_deref().unwrap_or("-"),
-                a.ipv4s
-            )
-        })
-        .collect();
+    let (wifi_summary, wfd_conflict): (Vec<String>, Option<String>) = (
+        zenshare_transport::windows_wfd::list_wifi_adapters()
+            .into_iter()
+            .map(|a| {
+                format!(
+                    "{} [if={}, wfd={}, up={}, mac={}, ips={:?}]",
+                    a.desc,
+                    a.if_index,
+                    a.is_wfd_virtual,
+                    a.is_up,
+                    a.mac.as_deref().unwrap_or("-"),
+                    a.ipv4s
+                )
+            })
+            .collect(),
+        zenshare_transport::windows_wfd::detect_wfd_conflict().summary,
+    );
     #[cfg(not(target_os = "windows"))]
-    let wifi_summary: Vec<String> = Vec::new();
+    let (wifi_summary, wfd_conflict): (Vec<String>, Option<String>) = (Vec::new(), None);
 
     info!(
         version = %app_version(demo),
@@ -428,6 +431,7 @@ fn log_startup_banner(
         env_overridden = log_info.env_overridden,
         config_log_level = config_log_level.as_str(),
         firewall_public_allowed = fw_public_allowed,
+        ?wfd_conflict,
         ?wifi_summary,
         "ZenShare starting"
     );

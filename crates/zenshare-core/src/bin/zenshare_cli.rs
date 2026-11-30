@@ -109,6 +109,7 @@ struct DiagReport {
     wifi_direct_detail: Option<String>,
     p2p_mac: Option<String>,
     p2p_ipv4s: Vec<String>,
+    wfd_conflict: Option<String>,
     classic_menu_installed: bool,
     sendto_installed: bool,
     win11_sparse_registered: bool,
@@ -183,8 +184,9 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     let log_path = st_dir.as_ref().map(|d| d.join("zenshare.log"));
 
     #[cfg(target_os = "windows")]
-    let (p2p_mac, p2p_ipv4s, wifi_adapters) = {
+    let (p2p_mac, p2p_ipv4s, wifi_adapters, wfd_conflict) = {
         let info = zenshare_transport::windows_wfd::query_wifi_direct_adapter();
+        let conflict = zenshare_transport::windows_wfd::detect_wfd_conflict().summary;
         let adapters = zenshare_transport::windows_wfd::list_wifi_adapters()
             .into_iter()
             .map(|a| {
@@ -206,11 +208,16 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
                 .map(|ip| ip.to_string())
                 .collect::<Vec<_>>(),
             adapters,
+            conflict,
         )
     };
     #[cfg(not(target_os = "windows"))]
-    let (p2p_mac, p2p_ipv4s, wifi_adapters): (Option<String>, Vec<String>, Vec<String>) =
-        (None, Vec::new(), Vec::new());
+    let (p2p_mac, p2p_ipv4s, wifi_adapters, wfd_conflict): (
+        Option<String>,
+        Vec<String>,
+        Vec<String>,
+        Option<String>,
+    ) = (None, Vec::new(), Vec::new(), None);
 
     let firewall_public_allowed = check_firewall_public_allowed(cm.app_exe_path.as_deref());
     let config_log_level = ConfigFile::load_or_default()
@@ -226,6 +233,7 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
         wifi_direct_detail: radio.wifi_direct_detail,
         p2p_mac,
         p2p_ipv4s,
+        wfd_conflict,
         classic_menu_installed: cm.classic_menu_installed,
         sendto_installed: cm.sendto_installed,
         win11_sparse_registered: cm.win11_sparse_registered,
@@ -273,6 +281,9 @@ fn print_diag_report(report: &DiagReport) {
     }
     if !report.p2p_ipv4s.is_empty() {
         println!("P2P adapter IPv4s:     {}", report.p2p_ipv4s.join(", "));
+    }
+    if let Some(conflict) = &report.wfd_conflict {
+        println!("Wi-Fi Direct conflict: {conflict}");
     }
     if !report.wifi_adapters.is_empty() {
         println!("Wi-Fi adapters:");

@@ -243,10 +243,17 @@ impl WinRtWifiDirectAp {
                     return Ok(());
                 }
                 WiFiDirectAdvertisementPublisherStatus::Aborted => {
-                    return Err(TransferError::WifiDirect(
-                        "Wi-Fi Direct 启动被中止（请检查是否开启了 Windows“移动热点”或无线网卡被禁用）"
-                            .to_owned(),
-                    ));
+                    let conflict = tokio::task::spawn_blocking(detect_wfd_conflict)
+                        .await
+                        .unwrap_or_default();
+                    warn!(
+                        ?conflict,
+                        "[WIFI] Wi-Fi Direct publisher aborted; conflict diagnosis"
+                    );
+                    let msg = conflict.summary.unwrap_or_else(|| {
+                        "Wi-Fi Direct 启动被中止（请检查无线网卡是否已启用，或关闭「投影到此电脑」/「移动热点」等占用 Wi-Fi Direct 的功能）".to_owned()
+                    });
+                    return Err(TransferError::WifiDirect(msg));
                 }
                 _ => {}
             }
@@ -714,6 +721,135 @@ fn parse_wlan_events_xml(xml: &str) -> Vec<String> {
     events
 }
 
+/// Diagnosis of any active Windows service/app holding a Wi-Fi Direct virtual adapter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WfdConflictReport {
+    pub active_wfd_adapters: Vec<String>,
+    pub active_ssid: Option<String>,
+    pub cast_srv_running: bool,
+    pub mobile_hotspot_running: bool,
+    pub summary: Option<String>,
+}
+
+fn extract_active_wfd_ssid(wlan_events: &[String]) -> Option<String> {
+    for ev in wlan_events {
+        let mut id = None;
+        let mut ssid = None;
+        for token in ev.split_whitespace() {
+            if let Some(val) = token.strip_prefix("id=") {
+                id = Some(val);
+            } else if let Some(val) = token.strip_prefix("SSID=") {
+                ssid = Some(val);
+            }
+        }
+        match id {
+            Some("8001" | "8006") => return ssid.map(str::to_owned),
+            Some("8003" | "8008") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn build_wfd_conflict_summary(
+    active_wfd_adapters: &[String],
+    active_ssid: Option<&str>,
+    cast_srv_running: bool,
+    mobile_hotspot_running: bool,
+) -> Option<String> {
+    if active_wfd_adapters.is_empty() && !mobile_hotspot_running {
+        return None;
+    }
+    if mobile_hotspot_running {
+        return Some(
+            "检测到 Windows「移动热点」(icssvc) 正在运行并占用 Wi-Fi Direct 虚拟网卡，请打开「设置 → 网络和 Internet → 移动热点」关闭后再试".to_owned(),
+        );
+    }
+    let ssid_suffix = active_ssid
+        .filter(|s| !s.is_empty())
+        .map_or_else(String::new, |s| format!(" ({s})"));
+    if cast_srv_running {
+        return Some(format!(
+            "检测到 Windows「投影到此电脑 / 无线显示器」(CastSrv.exe) 正在占用 Wi-Fi Direct 热点{ssid_suffix}，与 ZenShare 互斥；请打开「设置 → 系统 → 投影到此电脑」将其设为「始终关闭」后再试"
+        ));
+    }
+    Some(format!(
+        "检测到已有其他程序占用 Wi-Fi Direct 虚拟网卡（{}{ssid_suffix}），请关闭投屏、热点或互联工具后再试",
+        active_wfd_adapters.join(", ")
+    ))
+}
+
+fn is_process_running(image_name: &str) -> bool {
+    let filter = format!("IMAGENAME eq {image_name}");
+    let Ok(output) = Command::new("tasklist")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .to_ascii_lowercase()
+        .contains(&image_name.to_ascii_lowercase())
+}
+
+fn is_service_running(service_name: &str) -> bool {
+    let Ok(output) = Command::new("sc")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["query", service_name])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&output.stdout).contains("RUNNING")
+}
+
+/// Detect whether Windows Mobile Hotspot (`icssvc`), Wireless Display (`CastSrv.exe`),
+/// or another process is actively holding a Wi-Fi Direct virtual adapter.
+#[must_use]
+pub fn detect_wfd_conflict() -> WfdConflictReport {
+    let active_wfd_adapters: Vec<String> = list_wifi_adapters()
+        .into_iter()
+        .filter(|a| a.is_wfd_virtual && a.is_up)
+        .map(|a| format!("{} [if={}, {:?}]", a.desc, a.if_index, a.ipv4s))
+        .collect();
+    let mobile_hotspot_running = is_service_running("icssvc");
+    if active_wfd_adapters.is_empty() && !mobile_hotspot_running {
+        return WfdConflictReport {
+            active_wfd_adapters,
+            active_ssid: None,
+            cast_srv_running: false,
+            mobile_hotspot_running: false,
+            summary: None,
+        };
+    }
+    let cast_srv_running = is_process_running("CastSrv.exe");
+    let active_ssid = if active_wfd_adapters.is_empty() {
+        None
+    } else {
+        extract_active_wfd_ssid(&query_recent_wlan_autoconfig_events(8))
+    };
+    let summary = build_wfd_conflict_summary(
+        &active_wfd_adapters,
+        active_ssid.as_deref(),
+        cast_srv_running,
+        mobile_hotspot_running,
+    );
+    WfdConflictReport {
+        active_wfd_adapters,
+        active_ssid,
+        cast_srv_running,
+        mobile_hotspot_running,
+        summary,
+    }
+}
+
 /// Query ARP neighbor IPv4s in the same `/24` subnet as `go_ips` AND all ARP entries on `if_index`
 /// (including `169.254.x.x` link-local neighbors if DHCP failed).
 #[must_use]
@@ -1006,5 +1142,54 @@ mod tests {
             parsed[0],
             "id=8001 time=2026-11-30T11:14:27.123Z SSID=DIRECT-AB-123456 PHYType=802.11n Authentication=WPA2-Personal Encryption=AES-CCMP"
         );
+    }
+
+    #[test]
+    fn extracts_active_ssid_only_when_newest_event_is_started() {
+        let running = vec![
+            "id=8006 time=t2 SSID=DIRECT-WIHUMANMUSICmsGI".to_owned(),
+            "id=8001 time=t1 SSID=DIRECT-WIHUMANMUSICmsGI".to_owned(),
+            "id=8003 time=t0 SSID=DIRECT-OLD".to_owned(),
+        ];
+        assert_eq!(
+            extract_active_wfd_ssid(&running).as_deref(),
+            Some("DIRECT-WIHUMANMUSICmsGI")
+        );
+
+        let stopped = vec![
+            "id=8008 time=t2 SSID=DIRECT-WIHUMANMUSICmsGI".to_owned(),
+            "id=8003 time=t1 SSID=DIRECT-WIHUMANMUSICmsGI".to_owned(),
+            "id=8006 time=t0 SSID=DIRECT-WIHUMANMUSICmsGI".to_owned(),
+        ];
+        assert_eq!(extract_active_wfd_ssid(&stopped), None);
+    }
+
+    #[test]
+    fn formats_cast_srv_and_mobile_hotspot_conflict_summaries() {
+        assert_eq!(build_wfd_conflict_summary(&[], None, false, false), None);
+
+        let hotspot =
+            build_wfd_conflict_summary(&["WFD #6".to_owned()], Some("DIRECT-TEST"), true, true)
+                .expect("hotspot conflict");
+        assert!(hotspot.contains("移动热点"));
+
+        let cast = build_wfd_conflict_summary(
+            &["Microsoft Wi-Fi Direct Virtual Adapter #6 [if=18, [192.168.137.1]]".to_owned()],
+            Some("DIRECT-WIHUMANMUSICmsGI"),
+            true,
+            false,
+        )
+        .expect("cast conflict");
+        assert!(cast.contains("CastSrv.exe"));
+        assert!(cast.contains("DIRECT-WIHUMANMUSICmsGI"));
+
+        let other = build_wfd_conflict_summary(
+            &["Microsoft Wi-Fi Direct Virtual Adapter #2".to_owned()],
+            None,
+            false,
+            false,
+        )
+        .expect("generic conflict");
+        assert!(other.contains("Microsoft Wi-Fi Direct Virtual Adapter #2"));
     }
 }
