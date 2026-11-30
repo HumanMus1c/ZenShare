@@ -21,7 +21,8 @@ use crate::windows_ble::{
 };
 use crate::windows_wfd::{
     HostWifiDirectInfo, WifiAdapterSnapshot, WinRtWifiDirectAp, list_wifi_adapters,
-    probe_wifi_direct_radio, query_arp_entries_for_adapter, wait_for_active_adapter_diff,
+    probe_wifi_direct_radio, query_arp_entries_for_adapter, query_recent_wlan_autoconfig_events,
+    wait_for_active_adapter_diff,
 };
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -95,15 +96,19 @@ async fn diagnose_ws_timeout(
 ) -> TransferError {
     let go_ips = adapter_info.ipv4_addrs.clone();
     let if_index = adapter_info.if_index;
-    let (arp_subnet, arp_if_entries) =
-        tokio::task::spawn_blocking(move || query_arp_entries_for_adapter(if_index, &go_ips))
-            .await
-            .unwrap_or_default();
+    let (arp_subnet, arp_if_entries, wlan_events) = tokio::task::spawn_blocking(move || {
+        let (sub, if_ent) = query_arp_entries_for_adapter(if_index, &go_ips);
+        let events = query_recent_wlan_autoconfig_events(12);
+        (sub, if_ent, events)
+    })
+    .await
+    .unwrap_or_default();
     let pub_status = wfd_ap.status_snapshot();
     warn!(
         ?arp_subnet,
         ?arp_if_entries,
         ?pub_status,
+        ?wlan_events,
         port,
         %local_mac,
         %ssid,
@@ -128,6 +133,27 @@ async fn diagnose_ws_timeout(
     ))
 }
 
+fn select_local_mac(adapter_info: &HostWifiDirectInfo) -> (&'static str, String) {
+    let use_device_mac =
+        std::env::var("ZENSHARE_WFD_MAC").is_ok_and(|v| v.eq_ignore_ascii_case("device"));
+    if use_device_mac && let Some(dev_mac) = &adapter_info.p2p_device_mac {
+        return ("device", dev_mac.clone());
+    }
+    let fallback = adapter_info
+        .p2p_mac
+        .clone()
+        .or_else(|| adapter_info.p2p_device_mac.clone())
+        .unwrap_or_else(|| "02:00:00:00:00:00".to_owned());
+    (
+        if use_device_mac {
+            "device-fallback"
+        } else {
+            "bssid"
+        },
+        fallback,
+    )
+}
+
 async fn start_wfd_and_wait_adapter(
     ssid: &str,
     psk: &str,
@@ -149,11 +175,25 @@ async fn start_wfd_and_wait_adapter(
     }
 
     let wfd_ap = WinRtWifiDirectAp::start(ssid, psk).await?;
-    let adapter_info = wait_for_active_adapter_diff(&before_adapters, Duration::from_secs(3)).await;
-    let after_adapters = tokio::task::spawn_blocking(list_wifi_adapters)
-        .await
-        .unwrap_or_default();
+    let mut adapter_info =
+        wait_for_active_adapter_diff(&before_adapters, Duration::from_secs(3)).await;
+    let (after_adapters, wlan_events) = tokio::task::spawn_blocking(|| {
+        (list_wifi_adapters(), query_recent_wlan_autoconfig_events(6))
+    })
+    .await
+    .unwrap_or_default();
+    if let Some(if_idx) = adapter_info.if_index
+        && let Some(latest) = after_adapters.iter().find(|a| a.if_index == if_idx)
+    {
+        for ip in &latest.ipv4s {
+            if !adapter_info.ipv4_addrs.contains(ip) {
+                adapter_info.ipv4_addrs.push(*ip);
+            }
+        }
+        adapter_info.is_up = latest.is_up;
+    }
     debug!(adapters = ?summarize_adapters(&after_adapters), "[WIFI] Adapter snapshot after Start()");
+    debug!(?wlan_events, "[WIFI] WLAN-AutoConfig events after Start()");
     Ok((wfd_ap, adapter_info))
 }
 
@@ -183,16 +223,19 @@ async fn run_send_files(
     let psk = generate_random_psk();
     let sender_id = generate_sender_id();
     let (wfd_ap, adapter_info) = start_wfd_and_wait_adapter(&ssid, &psk).await?;
+    let (actual_ssid, actual_psk) = wfd_ap.active_credentials();
+    let actual_ssid = actual_ssid.to_owned();
+    let actual_psk = actual_psk.to_owned();
 
-    let local_mac = adapter_info
-        .p2p_mac
-        .clone()
-        .unwrap_or_else(|| "02:00:00:00:00:00".to_owned());
+    let (mac_mode, local_mac) = select_local_mac(&adapter_info);
     info!(
-        %ssid,
+        ssid = %actual_ssid,
         adapter = ?adapter_info.adapter_desc,
         if_index = ?adapter_info.if_index,
+        mac_mode,
         %local_mac,
+        go_bssid_mac = ?adapter_info.p2p_mac,
+        p2p_device_mac = ?adapter_info.p2p_device_mac,
         ipv4s = ?adapter_info.ipv4_addrs,
         is_up = adapter_info.is_up,
         "[WIFI] Wi-Fi Direct Autonomous GO network interface ready"
@@ -218,8 +261,8 @@ async fn run_send_files(
     let peer_info = gatt_exchange_p2p_credentials(
         ble_addr,
         sender_id,
-        ssid.clone(),
-        psk,
+        actual_ssid.clone(),
+        actual_psk,
         local_mac.clone(),
         server.port(),
     )
@@ -246,7 +289,7 @@ async fn run_send_files(
                 &wfd_ap,
                 server.port(),
                 &local_mac,
-                &ssid,
+                &actual_ssid,
             )
             .await);
         }

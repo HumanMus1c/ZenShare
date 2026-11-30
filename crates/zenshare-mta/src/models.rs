@@ -16,15 +16,15 @@ pub struct DeviceInfo {
 /// Sender GATT `CHAR_P2P` JSON payload (`00009953`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct P2pInfo {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub ssid: String,
     pub psk: String,
     pub mac: String,
     pub port: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    #[serde(rename = "catShare", default)]
+    #[serde(rename = "catShare", default, skip_serializing_if = "Option::is_none")]
     pub cat_share: Option<i32>,
 }
 
@@ -68,18 +68,22 @@ pub struct TransferStatus {
     pub reason: String,
 }
 
-/// Generate a `DIRECT-XXXXXXXX` Wi-Fi Direct SSID (matching `P2pSenderService.kt`).
+/// Generate a Wi-Fi Direct Spec §3.2.1 compliant `DIRECT-XX-YYYYYY` SSID.
 #[must_use]
 pub fn generate_random_ssid() -> String {
     const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let mut rng = rand::thread_rng();
-    let suffix: String = (0..8)
-        .map(|_| {
-            let idx = rng.gen_range(0..CHARS.len());
-            char::from(CHARS[idx])
-        })
-        .collect();
-    format!("DIRECT-{suffix}")
+    let mut pick = |len: usize| -> String {
+        (0..len)
+            .map(|_| {
+                let idx = rng.gen_range(0..CHARS.len());
+                char::from(CHARS[idx])
+            })
+            .collect()
+    };
+    let prefix2 = pick(2);
+    let suffix6 = pick(6);
+    format!("DIRECT-{prefix2}-{suffix6}")
 }
 
 /// Generate an 8-character alphanumeric WPA2 passphrase.
@@ -107,4 +111,52 @@ pub fn generate_sender_id() -> String {
 pub fn generate_task_id() -> String {
     let id: u32 = rand::thread_rng().gen_range(100_000..=999_999);
     id.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_ssid_matches_wifi_p2p_two_hyphen_format() {
+        for _ in 0..16 {
+            let ssid = generate_random_ssid();
+            assert_eq!(ssid.len(), 16);
+            assert!(ssid.starts_with("DIRECT-"));
+            assert_eq!(ssid.as_bytes()[9], b'-');
+            assert!(
+                ssid.as_bytes()[7..9]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            );
+            assert!(
+                ssid.as_bytes()[10..]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            );
+        }
+    }
+
+    #[test]
+    fn p2p_info_omits_cat_share_when_none() {
+        let plain = P2pInfo {
+            id: Some("1234".to_owned()),
+            ssid: "DIRECT-AB-123456".to_owned(),
+            psk: "Passw0rd".to_owned(),
+            mac: "36:03:c8:3e:4d:2f".to_owned(),
+            port: 8443,
+            key: None,
+            cat_share: None,
+        };
+        let plain_json = serde_json::to_string(&plain).expect("serialize plain");
+        assert!(!plain_json.contains("catShare"));
+        assert!(!plain_json.contains("\"key\""));
+
+        let compat = P2pInfo {
+            cat_share: Some(1),
+            ..plain
+        };
+        let compat_json = serde_json::to_string(&compat).expect("serialize compat");
+        assert!(compat_json.contains("\"catShare\":1"));
+    }
 }

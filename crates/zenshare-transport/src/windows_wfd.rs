@@ -5,8 +5,10 @@
     reason = "Win32 GetAdaptersAddresses & GetIpNetTable query active Wi-Fi Direct adapter MAC/IP and ARP neighbors"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::windows::process::CommandExt as _;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,6 +53,8 @@ pub struct WinRtWifiDirectAp {
     listener: Option<WiFiDirectConnectionListener>,
     conn_token: Option<i64>,
     accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    active_ssid: String,
+    active_psk: String,
 }
 
 fn create_connection_listener(
@@ -124,7 +128,7 @@ impl WinRtWifiDirectAp {
         adv.SetIsAutonomousGroupOwnerEnabled(true)
             .map_err(|e| TransferError::WifiDirect(format!("启用 Autonomous GO 失败: {e}")))?;
         adv.SetListenStateDiscoverability(
-            WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
+            WiFiDirectAdvertisementListenStateDiscoverability::Normal,
         )
         .map_err(|e| TransferError::WifiDirect(format!("设置可发现性失败: {e}")))?;
 
@@ -134,9 +138,6 @@ impl WinRtWifiDirectAp {
         legacy
             .SetIsEnabled(true)
             .map_err(|e| TransferError::WifiDirect(format!("启用 Legacy SoftAP 失败: {e}")))?;
-        legacy
-            .SetSsid(&HSTRING::from(ssid))
-            .map_err(|e| TransferError::WifiDirect(format!("设置 SSID 失败: {e}")))?;
 
         let cred = PasswordCredential::new()
             .map_err(|e| TransferError::WifiDirect(format!("创建凭据失败: {e}")))?;
@@ -145,6 +146,9 @@ impl WinRtWifiDirectAp {
         legacy
             .SetPassphrase(&cred)
             .map_err(|e| TransferError::WifiDirect(format!("绑定 Wi-Fi 密码失败: {e}")))?;
+        legacy
+            .SetSsid(&HSTRING::from(ssid))
+            .map_err(|e| TransferError::WifiDirect(format!("设置 SSID 失败: {e}")))?;
 
         let notify = Arc::new(Notify::new());
         let notify_cb = Arc::clone(&notify);
@@ -175,20 +179,24 @@ impl WinRtWifiDirectAp {
             .Start()
             .map_err(|e| TransferError::WifiDirect(format!("启动 Wi-Fi Direct 热点失败: {e}")))?;
 
-        let ap = Self {
+        let mut ap = Self {
             publisher,
             status_token,
             listener,
             conn_token,
             accepted_peers,
+            active_ssid: ssid.to_owned(),
+            active_psk: passphrase.to_owned(),
         };
-        ap.wait_until_started(ssid, &adv, &legacy, &notify).await?;
+        ap.wait_until_started(ssid, passphrase, &adv, &legacy, &notify)
+            .await?;
         Ok(ap)
     }
 
     async fn wait_until_started(
-        &self,
+        &mut self,
         ssid: &str,
+        passphrase: &str,
         adv: &WiFiDirectAdvertisement,
         legacy: &WiFiDirectLegacySettings,
         notify: &Notify,
@@ -202,12 +210,32 @@ impl WinRtWifiDirectAp {
                 .unwrap_or(WiFiDirectAdvertisementPublisherStatus::Created);
             match status {
                 WiFiDirectAdvertisementPublisherStatus::Started => {
-                    let actual_ssid = legacy.Ssid().ok().map(|s| s.to_string_lossy());
+                    let actual_ssid = legacy
+                        .Ssid()
+                        .ok()
+                        .map(|s| s.to_string_lossy())
+                        .filter(|s| !s.is_empty());
+                    let actual_psk = legacy
+                        .Passphrase()
+                        .and_then(|c| c.Password())
+                        .ok()
+                        .map(|s| s.to_string_lossy())
+                        .filter(|s| !s.is_empty());
+                    if let Some(s) = &actual_ssid {
+                        self.active_ssid.clone_from(s);
+                    }
+                    if let Some(p) = &actual_psk {
+                        self.active_psk.clone_from(p);
+                    }
+                    let actual_psk_len = actual_psk.as_ref().map(String::len);
+                    let actual_psk_matches = actual_psk.as_deref() == Some(passphrase);
                     let is_go = adv.IsAutonomousGroupOwnerEnabled().ok();
                     let disc = adv.ListenStateDiscoverability().ok();
                     info!(
                         ssid,
                         ?actual_ssid,
+                        ?actual_psk_len,
+                        actual_psk_matches,
                         ?is_go,
                         ?disc,
                         "[WIFI] WinRT Wi-Fi Direct Autonomous GO started"
@@ -232,6 +260,12 @@ impl WinRtWifiDirectAp {
             }
             let _ = tokio::time::timeout(Duration::from_millis(400), notify.notified()).await;
         }
+    }
+
+    /// Return the actual OS-confirmed `(ssid, passphrase)` for the running SoftAP.
+    #[must_use]
+    pub fn active_credentials(&self) -> (&str, &str) {
+        (&self.active_ssid, &self.active_psk)
     }
 
     #[must_use]
@@ -271,6 +305,7 @@ pub struct HostWifiDirectInfo {
     pub adapter_desc: Option<String>,
     pub if_index: Option<u32>,
     pub p2p_mac: Option<String>,
+    pub p2p_device_mac: Option<String>,
     pub ipv4_addrs: Vec<IpAddr>,
     pub is_up: bool,
 }
@@ -282,47 +317,86 @@ impl HostWifiDirectInfo {
     }
 }
 
+fn is_routable_v4(ip: &IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_unspecified())
+}
+
 fn has_routable_v4(ipv4s: &[IpAddr]) -> bool {
+    ipv4s.iter().any(is_routable_v4)
+}
+
+fn has_new_routable_v4(
+    if_index: u32,
+    ipv4s: &[IpAddr],
+    before_ipv4s_by_if: &HashMap<u32, BTreeSet<IpAddr>>,
+) -> bool {
+    let prev = before_ipv4s_by_if.get(&if_index);
     ipv4s
         .iter()
-        .any(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_unspecified()))
+        .any(|ip| is_routable_v4(ip) && !prev.is_some_and(|set| set.contains(ip)))
 }
 
 fn select_best_wfd_candidate(
     candidates: &[WifiAdapterSnapshot],
     before_up_if_indices: &BTreeSet<u32>,
+    before_ipv4s_by_if: &HashMap<u32, BTreeSet<IpAddr>>,
 ) -> Option<HostWifiDirectInfo> {
+    let ics_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 137, 1));
     candidates
         .iter()
         .filter(|c| c.is_wfd_virtual)
         .max_by_key(|c| {
             let routable = has_routable_v4(&c.ipv4s);
             let newly_up = c.is_up && !before_up_if_indices.contains(&c.if_index);
-            let rank = if newly_up && routable {
+            let new_routable = has_new_routable_v4(c.if_index, &c.ipv4s, before_ipv4s_by_if);
+            let has_ics = c.ipv4s.contains(&ics_ip);
+            let new_ics = has_ics
+                && !before_ipv4s_by_if
+                    .get(&c.if_index)
+                    .is_some_and(|s| s.contains(&ics_ip));
+            let rank = if newly_up && (new_routable || new_ics) {
+                5u8
+            } else if newly_up && routable {
                 4u8
-            } else if c.is_up && routable {
+            } else if c.is_up && new_routable {
                 3u8
-            } else if c.is_up {
+            } else if c.is_up && routable {
                 2u8
             } else {
-                u8::from(c.desc.to_ascii_lowercase().contains("#2"))
+                u8::from(c.is_up)
             };
-            (rank, c.mac.is_some())
+            (
+                rank,
+                has_ics,
+                c.desc.to_ascii_lowercase().contains("#2"),
+                c.mac.is_some(),
+            )
         })
-        .map(|best| HostWifiDirectInfo {
-            adapter_desc: Some(best.desc.clone()),
-            if_index: Some(best.if_index),
-            p2p_mac: best.mac.clone(),
-            ipv4_addrs: best.ipv4s.clone(),
-            is_up: best.is_up,
+        .map(|best| {
+            let p2p_device_mac = candidates
+                .iter()
+                .filter(|c| c.is_wfd_virtual && c.if_index != best.if_index && c.mac.is_some())
+                .max_by_key(|c| !c.desc.to_ascii_lowercase().contains("#2"))
+                .and_then(|c| c.mac.clone());
+            HostWifiDirectInfo {
+                adapter_desc: Some(best.desc.clone()),
+                if_index: Some(best.if_index),
+                p2p_mac: best.mac.clone(),
+                p2p_device_mac,
+                ipv4_addrs: best.ipv4s.clone(),
+                is_up: best.is_up,
+            }
         })
 }
 
 fn resolve_from_snapshots(
     snapshots: &[WifiAdapterSnapshot],
     before_up_if_indices: &BTreeSet<u32>,
+    before_ipv4s_by_if: &HashMap<u32, BTreeSet<IpAddr>>,
 ) -> HostWifiDirectInfo {
-    if let Some(best) = select_best_wfd_candidate(snapshots, before_up_if_indices) {
+    if let Some(best) =
+        select_best_wfd_candidate(snapshots, before_up_if_indices, before_ipv4s_by_if)
+    {
         return best;
     }
     let wlan_mac = snapshots.iter().find_map(|s| s.mac.clone());
@@ -350,7 +424,7 @@ pub async fn probe_wifi_direct_radio() -> (bool, Option<String>) {
 }
 
 /// Wait briefly for the active SoftAP `Microsoft Wi-Fi Direct Virtual Adapter` to report `Up`
-/// with a non-link-local IPv4 address (preferring one that transitioned `Down -> Up` after `Start()`).
+/// with a newly assigned or routable IPv4 address (preferring `Down -> Up` after `Start()`).
 pub async fn wait_for_active_adapter_diff(
     before: &[WifiAdapterSnapshot],
     timeout: Duration,
@@ -360,11 +434,16 @@ pub async fn wait_for_active_adapter_diff(
         .filter(|a| a.is_wfd_virtual && a.is_up)
         .map(|a| a.if_index)
         .collect();
-    let min_grace = if before_up_if_indices.is_empty() {
+    let before_ipv4s_by_if: HashMap<u32, BTreeSet<IpAddr>> = before
+        .iter()
+        .map(|a| (a.if_index, a.ipv4s.iter().copied().collect()))
+        .collect();
+    let up_grace = if before_up_if_indices.is_empty() {
         Duration::ZERO
     } else {
         Duration::from_millis(500)
     };
+    let cached_ip_grace = Duration::from_millis(800);
     let start = tokio::time::Instant::now();
     let deadline = start + timeout;
 
@@ -372,18 +451,33 @@ pub async fn wait_for_active_adapter_diff(
         let snapshots = tokio::task::spawn_blocking(list_wifi_adapters)
             .await
             .unwrap_or_default();
-        let info = resolve_from_snapshots(&snapshots, &before_up_if_indices);
-        let is_newly_up_routable = info.is_up
-            && info.has_routable_ipv4()
+        let info = resolve_from_snapshots(&snapshots, &before_up_if_indices, &before_ipv4s_by_if);
+        let is_newly_up = info.is_up
             && info
                 .if_index
                 .is_some_and(|idx| !before_up_if_indices.contains(&idx));
+        let had_cached_routable = info.if_index.is_some_and(|idx| {
+            before_ipv4s_by_if
+                .get(&idx)
+                .is_some_and(|ips| ips.iter().any(is_routable_v4))
+        });
+        let has_new_routable = info
+            .if_index
+            .is_some_and(|idx| has_new_routable_v4(idx, &info.ipv4_addrs, &before_ipv4s_by_if));
         let elapsed = start.elapsed();
 
-        if is_newly_up_routable
-            || (elapsed >= min_grace && info.is_up && info.has_routable_ipv4())
-            || tokio::time::Instant::now() >= deadline
-        {
+        let ready_fresh =
+            is_newly_up && info.has_routable_ipv4() && (!had_cached_routable || has_new_routable);
+        let ready_after_grace = info.is_up
+            && info.has_routable_ipv4()
+            && elapsed
+                >= up_grace.max(if had_cached_routable {
+                    cached_ip_grace
+                } else {
+                    Duration::ZERO
+                });
+
+        if ready_fresh || ready_after_grace || tokio::time::Instant::now() >= deadline {
             return info;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -509,7 +603,115 @@ pub fn list_wifi_adapters() -> Vec<WifiAdapterSnapshot> {
 #[must_use]
 pub fn query_wifi_direct_adapter() -> HostWifiDirectInfo {
     let snapshots = list_wifi_adapters();
-    resolve_from_snapshots(&snapshots, &BTreeSet::new())
+    resolve_from_snapshots(&snapshots, &BTreeSet::new(), &HashMap::new())
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Query recent Windows `Microsoft-Windows-WLAN-AutoConfig/Operational` events as compact summaries.
+#[must_use]
+pub fn query_recent_wlan_autoconfig_events(max_events: usize) -> Vec<String> {
+    if max_events == 0 {
+        return Vec::new();
+    }
+    let count_arg = format!("/c:{max_events}");
+    let Ok(output) = Command::new("wevtutil")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "qe",
+            "Microsoft-Windows-WLAN-AutoConfig/Operational",
+            &count_arg,
+            "/rd:true",
+            "/f:xml",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let xml = String::from_utf8_lossy(&output.stdout);
+    parse_wlan_events_xml(&xml)
+}
+
+fn extract_xml_tag_value<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let end = block[start..].find(&close)?;
+    Some(block[start..start + end].trim())
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    for quote in ['\'', '"'] {
+        let prefix = format!("{attr}={quote}");
+        if let Some(pos) = tag.find(&prefix) {
+            let rest = &tag[pos + prefix.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(&rest[..end]);
+            }
+        }
+    }
+    None
+}
+
+fn parse_wlan_events_xml(xml: &str) -> Vec<String> {
+    const INTERESTING_FIELDS: &[&str] = &[
+        "InterfaceName",
+        "SSID",
+        "MACAddress",
+        "StationMACAddress",
+        "PHYType",
+        "Authentication",
+        "Encryption",
+        "Channel",
+        "Reason",
+        "FailureReason",
+        "ErrorCode",
+    ];
+    let mut events = Vec::new();
+    let mut cursor = xml;
+    while let Some(ev_start) = cursor.find("<Event ") {
+        let after_start = &cursor[ev_start..];
+        let Some(ev_end) = after_start.find("</Event>") else {
+            break;
+        };
+        let block = &after_start[..ev_end + "</Event>".len()];
+        cursor = &after_start[ev_end + "</Event>".len()..];
+
+        let event_id = extract_xml_tag_value(block, "EventID").unwrap_or("?");
+        let system_time = block
+            .find("<TimeCreated")
+            .and_then(|pos| block[pos..].find('>').map(|end| &block[pos..pos + end]))
+            .and_then(|tag| extract_xml_attr(tag, "SystemTime"))
+            .unwrap_or("?");
+
+        let mut parts = vec![format!("id={event_id}"), format!("time={system_time}")];
+        let mut data_scan = block;
+        while let Some(d_start) = data_scan.find("<Data Name=") {
+            let after_d = &data_scan[d_start..];
+            let Some(tag_end) = after_d.find('>') else {
+                break;
+            };
+            let tag = &after_d[..tag_end];
+            let rest = &after_d[tag_end + 1..];
+            let Some(val_end) = rest.find("</Data>") else {
+                data_scan = rest;
+                continue;
+            };
+            let value = rest[..val_end].trim();
+            if let Some(name) = extract_xml_attr(tag, "Name")
+                && INTERESTING_FIELDS.contains(&name)
+                && !value.is_empty()
+            {
+                parts.push(format!("{name}={value}"));
+            }
+            data_scan = &rest[val_end + "</Data>".len()..];
+        }
+        events.push(parts.join(" "));
+    }
+    events
 }
 
 /// Query ARP neighbor IPv4s in the same `/24` subnet as `go_ips` AND all ARP entries on `if_index`
@@ -668,13 +870,18 @@ mod tests {
             },
         ];
 
-        let selected = select_best_wfd_candidate(&candidates, &BTreeSet::new()).expect("candidate");
+        let selected = select_best_wfd_candidate(&candidates, &BTreeSet::new(), &HashMap::new())
+            .expect("candidate");
         assert_eq!(
             selected.adapter_desc.as_deref(),
             Some("Microsoft Wi-Fi Direct Virtual Adapter #2")
         );
         assert_eq!(selected.if_index, Some(12));
         assert_eq!(selected.p2p_mac.as_deref(), Some("92:12:21:a1:1f:6d"));
+        assert_eq!(
+            selected.p2p_device_mac.as_deref(),
+            Some("9e:12:21:a1:1f:6d")
+        );
         assert!(selected.is_up);
         assert!(selected.has_routable_ipv4());
     }
@@ -704,9 +911,14 @@ mod tests {
             },
         ];
         let before_up = BTreeSet::from([12u32]);
-        let selected = select_best_wfd_candidate(&candidates, &before_up).expect("candidate");
+        let selected =
+            select_best_wfd_candidate(&candidates, &before_up, &HashMap::new()).expect("candidate");
         assert_eq!(selected.if_index, Some(13));
         assert_eq!(selected.p2p_mac.as_deref(), Some("9e:12:21:a1:1f:6d"));
+        assert_eq!(
+            selected.p2p_device_mac.as_deref(),
+            Some("36:03:c8:3e:4d:2f")
+        );
     }
 
     #[test]
@@ -734,7 +946,65 @@ mod tests {
             },
         ];
 
-        let selected = select_best_wfd_candidate(&candidates, &BTreeSet::new()).expect("candidate");
+        let selected = select_best_wfd_candidate(&candidates, &BTreeSet::new(), &HashMap::new())
+            .expect("candidate");
         assert_eq!(selected.p2p_mac.as_deref(), Some("92:12:21:a1:1f:6d"));
+        assert_eq!(
+            selected.p2p_device_mac.as_deref(),
+            Some("9e:12:21:a1:1f:6d")
+        );
+    }
+
+    #[test]
+    fn extracts_p2p_device_mac_and_prefers_new_routable_ip() {
+        let candidates = vec![
+            WifiAdapterSnapshot {
+                desc: "Microsoft Wi-Fi Direct Virtual Adapter".to_owned(),
+                friendly_name: "Local Area Connection* 9".to_owned(),
+                if_index: 7,
+                mac: Some("32:03:c8:3e:4d:2f".to_owned()),
+                ipv4s: vec![IpAddr::V4(Ipv4Addr::new(169, 254, 175, 48))],
+                oper_status: 2,
+                is_up: false,
+                is_wfd_virtual: true,
+            },
+            WifiAdapterSnapshot {
+                desc: "Microsoft Wi-Fi Direct Virtual Adapter #2".to_owned(),
+                friendly_name: "Local Area Connection* 10".to_owned(),
+                if_index: 9,
+                mac: Some("36:03:c8:3e:4d:2f".to_owned()),
+                ipv4s: vec![
+                    IpAddr::V4(Ipv4Addr::new(172, 23, 52, 1)),
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 137, 1)),
+                ],
+                oper_status: 1,
+                is_up: true,
+                is_wfd_virtual: true,
+            },
+        ];
+        let before_ipv4s = HashMap::from([(
+            9u32,
+            BTreeSet::from([IpAddr::V4(Ipv4Addr::new(172, 23, 52, 1))]),
+        )]);
+        let selected = select_best_wfd_candidate(&candidates, &BTreeSet::new(), &before_ipv4s)
+            .expect("candidate");
+        assert_eq!(selected.if_index, Some(9));
+        assert_eq!(selected.p2p_mac.as_deref(), Some("36:03:c8:3e:4d:2f"));
+        assert_eq!(
+            selected.p2p_device_mac.as_deref(),
+            Some("32:03:c8:3e:4d:2f")
+        );
+        assert!(has_new_routable_v4(9, &selected.ipv4_addrs, &before_ipv4s));
+    }
+
+    #[test]
+    fn parses_wlan_autoconfig_xml_summary() {
+        let sample = r"<Events><Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>8001</EventID><TimeCreated SystemTime='2026-11-30T11:14:27.123Z'/></System><EventData><Data Name='SSID'>DIRECT-AB-123456</Data><Data Name='PHYType'>802.11n</Data><Data Name='Authentication'>WPA2-Personal</Data><Data Name='Encryption'>AES-CCMP</Data></EventData></Event></Events>";
+        let parsed = parse_wlan_events_xml(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0],
+            "id=8001 time=2026-11-30T11:14:27.123Z SSID=DIRECT-AB-123456 PHYType=802.11n Authentication=WPA2-Personal Encryption=AES-CCMP"
+        );
     }
 }

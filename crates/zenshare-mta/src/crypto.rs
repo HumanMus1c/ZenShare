@@ -57,6 +57,31 @@ impl BleSecurity {
         BASE64.encode(der)
     }
 
+    /// Generate an ephemeral ECDH keypair whose raw shared secret with `peer_public_key_b64`
+    /// has a non-zero leading byte, matching Java `KeyAgreement.generateSecret("TlsPremasterSecret")`
+    /// (which preserves a full 32-byte AES-256 key when leading byte != 0).
+    pub fn new_compatible_with_peer(
+        peer_public_key_b64: &str,
+    ) -> Result<(Self, SessionCipher), CryptoError> {
+        let der = BASE64.decode(peer_public_key_b64.trim())?;
+        let peer_pub = PublicKey::from_public_key_der(&der)?;
+        for _ in 0..8 {
+            let candidate = Self::new();
+            let shared = diffie_hellman(candidate.secret.to_nonzero_scalar(), peer_pub.as_affine());
+            let raw_bytes = shared.raw_secret_bytes();
+            let key: [u8; 32] = raw_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyLength)?;
+            if key[0] != 0 {
+                return Ok((candidate, SessionCipher { key }));
+            }
+        }
+        let fallback = Self::new();
+        let cipher = fallback.derive_session_cipher(peer_public_key_b64)?;
+        Ok((fallback, cipher))
+    }
+
     /// Derive an AES-256-CTR [`SessionCipher`] from the peer's Base64 SPKI public key.
     pub fn derive_session_cipher(
         &self,
@@ -130,5 +155,20 @@ mod tests {
             bob_cipher.decrypt(&mac_enc).expect("dec mac"),
             "9e:12:21:a1:1f:6d"
         );
+    }
+
+    #[test]
+    fn compatible_keypair_has_nonzero_leading_secret_and_roundtrips() {
+        let bob = BleSecurity::new();
+        let bob_pub = bob.encoded_public_key();
+        let (alice, alice_cipher) =
+            BleSecurity::new_compatible_with_peer(&bob_pub).expect("compatible keypair");
+        assert_ne!(alice_cipher.key[0], 0);
+        let bob_cipher = bob
+            .derive_session_cipher(&alice.encoded_public_key())
+            .expect("bob derive");
+
+        let enc = alice_cipher.encrypt("DIRECT-AB-123456");
+        assert_eq!(bob_cipher.decrypt(&enc).expect("dec"), "DIRECT-AB-123456");
     }
 }

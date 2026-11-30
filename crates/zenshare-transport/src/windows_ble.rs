@@ -271,7 +271,12 @@ fn handle_ble_received(
             }
         });
 
-    record_seen_peer(seen_peers, parsed_peer.as_ref());
+    record_seen_peer(
+        seen_peers,
+        parsed_peer.as_ref(),
+        &parsed_pairs,
+        &service_uuids,
+    );
 
     if let (Some(tx), Some(peer)) = (peer_tx, &parsed_peer) {
         let _ = tx.send(peer.clone());
@@ -291,6 +296,8 @@ fn handle_ble_received(
 fn record_seen_peer(
     seen_peers: &Arc<Mutex<HashMap<String, (String, bool)>>>,
     parsed_peer: Option<&LivePeer>,
+    parsed_pairs: &[(u16, &[u8])],
+    service_uuids: &[Uuid],
 ) {
     let Some(peer) = parsed_peer else {
         return;
@@ -301,12 +308,19 @@ fn record_seen_peer(
     let signature = (peer.name.clone(), peer.supports_5ghz);
     if seen.get(&peer.key) != Some(&signature) {
         seen.insert(peer.key.clone(), signature);
+        let service_data_tags: Vec<String> = parsed_pairs
+            .iter()
+            .map(|(u16_id, payload)| format!("0x{u16_id:04x}:{}", payload.len()))
+            .collect();
         debug!(
             key = %peer.key,
             name = %peer.name,
             brand = ?peer.brand,
+            brand_id = ?peer.brand_id,
             rssi = ?peer.rssi,
             supports_5ghz = peer.supports_5ghz,
+            ?service_uuids,
+            ?service_data_tags,
             "[SCAN] Discovered MTA peer"
         );
     }
@@ -498,6 +512,8 @@ fn gatt_exchange_blocking(
         "[BLE] Prepared encrypted GATT P2pInfo payload"
     );
     write_p2p_credentials(&service, &p2p_json, max_pdu_at_write)?;
+    // Give Windows GATT stack & peer BLE controller a short grace window before tearing down the link.
+    std::thread::sleep(Duration::from_millis(150));
 
     drop(session_guard);
     let _ = service.Close();
@@ -566,25 +582,24 @@ fn build_encrypted_p2p_payload(
     local_p2p_mac: &str,
     server_port: u16,
 ) -> Result<Vec<u8>, TransferError> {
-    let security = BleSecurity::new();
-    let cipher = match peer_info.key.as_deref() {
+    let negotiated = match peer_info.key.as_deref() {
         Some(pk) if !pk.trim().is_empty() => Some(
-            security
-                .derive_session_cipher(pk)
+            BleSecurity::new_compatible_with_peer(pk)
                 .map_err(|e| TransferError::Ble(format!("ECDH 密钥派生失败: {e}")))?,
         ),
         _ => None,
     };
 
-    let p2p_info = match &cipher {
-        Some(c) => P2pInfo {
+    let compat_version = peer_info.cat_share.map(|_| CATSHARE_COMPAT_VERSION);
+    let p2p_info = match &negotiated {
+        Some((security, cipher)) => P2pInfo {
             id: Some(sender_id.to_owned()),
-            ssid: c.encrypt(ssid),
-            psk: c.encrypt(psk),
-            mac: c.encrypt(local_p2p_mac),
+            ssid: cipher.encrypt(ssid),
+            psk: cipher.encrypt(psk),
+            mac: cipher.encrypt(local_p2p_mac),
             port: server_port,
             key: Some(security.encoded_public_key()),
-            cat_share: Some(CATSHARE_COMPAT_VERSION),
+            cat_share: compat_version,
         },
         None => P2pInfo {
             id: Some(sender_id.to_owned()),
@@ -593,22 +608,35 @@ fn build_encrypted_p2p_payload(
             mac: local_p2p_mac.to_owned(),
             port: server_port,
             key: None,
-            cat_share: Some(CATSHARE_COMPAT_VERSION),
+            cat_share: compat_version,
         },
     };
 
     let json_bytes = serde_json::to_vec(&p2p_info)
         .map_err(|e| TransferError::Ble(format!("序列化 P2pInfo 失败: {e}")))?;
+    let payload_keys: Vec<&'static str> = [
+        p2p_info.id.as_ref().map(|_| "id"),
+        Some("ssid"),
+        Some("psk"),
+        Some("mac"),
+        Some("port"),
+        p2p_info.key.as_ref().map(|_| "key"),
+        p2p_info.cat_share.map(|_| "catShare"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     debug!(
         ssid,
         mac = local_p2p_mac,
         psk_len = psk.len(),
         port = server_port,
         sender_id,
-        cat_share = CATSHARE_COMPAT_VERSION,
-        encrypted = cipher.is_some(),
+        cat_share = ?p2p_info.cat_share,
+        encrypted = negotiated.is_some(),
         local_pub_key_len = p2p_info.key.as_ref().map_or(0, String::len),
         payload_bytes = json_bytes.len(),
+        ?payload_keys,
         "[BLE] P2pInfo payload fields"
     );
     Ok(json_bytes)
