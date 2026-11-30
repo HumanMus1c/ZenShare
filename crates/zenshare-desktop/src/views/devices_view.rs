@@ -7,8 +7,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
+    AnyElement, App, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px, rgb,
 };
 use zenshare_core::model::PeerRecord;
 use zenshare_mta::{PeerPresence, ScanHealth};
@@ -48,29 +49,29 @@ pub fn render(
         .gap(px(12.0));
 
     if let Some(warning) = radio_warning(root) {
-        content = content.child(
-            div()
-                .p(px(10.0))
-                .rounded_lg()
-                .bg(Theme::bg_subtle(cx))
-                .border_1()
-                .border_color(Theme::warning())
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    Icon::new(IconName::CircleAlert)
-                        .size(px(16.0))
-                        .text_color(Theme::warning()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(Theme::text_primary(cx))
-                        .child(warning),
-                ),
-        );
+        content = content.child(warning_banner(warning, None, cx));
+    }
+
+    if !root.status.is_mock() && !root.firewall_allowed {
+        let btn = Button::new("btn-banner-allow-firewall")
+            .primary()
+            .small()
+            .disabled(root.firewall_busy)
+            .label(if root.firewall_busy {
+                "授权中…"
+            } else {
+                "申请放行"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.request_firewall_permission(false, cx);
+            }))
+            .into_any_element();
+        content = content.child(warning_banner(
+            "Windows 公用网络防火墙尚未放行当前程序路径，手机连接 Wi-Fi Direct 端口可能超时"
+                .to_owned(),
+            Some(btn),
+            cx,
+        ));
     }
 
     // Online section header
@@ -110,6 +111,34 @@ pub fn render(
     }
 
     content
+}
+
+fn warning_banner(message: String, action: Option<AnyElement>, cx: &App) -> impl IntoElement {
+    let mut row = div()
+        .p(px(10.0))
+        .rounded_lg()
+        .bg(Theme::bg_subtle(cx))
+        .border_1()
+        .border_color(Theme::warning())
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            Icon::new(IconName::CircleAlert)
+                .size(px(16.0))
+                .text_color(Theme::warning()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_xs()
+                .text_color(Theme::text_primary(cx))
+                .child(message),
+        );
+    if let Some(el) = action {
+        row = row.child(el);
+    }
+    row
 }
 
 fn render_empty_state(scan: &ScanHealth, cx: &App) -> impl IntoElement {

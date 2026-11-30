@@ -11,8 +11,9 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use zenshare_core::config::{ConfigFile, LogLevel};
 use zenshare_core::context_menu::{
-    check_firewall_public_allowed, install_classic_and_sendto, install_win11_sparse, query_status,
-    uninstall_classic_and_sendto, uninstall_win11_sparse,
+    FirewallRequestOutcome, check_firewall_public_allowed, install_classic_and_sendto,
+    install_win11_sparse, query_firewall_allowed, query_status, request_firewall_allow,
+    resolve_app_binary, uninstall_classic_and_sendto, uninstall_win11_sparse,
 };
 use zenshare_core::device_memory::RememberedDeviceStore;
 use zenshare_core::device_source::DeviceSource;
@@ -85,6 +86,11 @@ enum Commands {
         #[command(subcommand)]
         action: ContextMenuAction,
     },
+    /// Inspect or request Windows Firewall inbound allow rules (Public + Private)
+    Firewall {
+        #[command(subcommand)]
+        action: FirewallAction,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -94,6 +100,17 @@ enum ContextMenuAction {
     InstallWin11,
     UninstallWin11,
     Status,
+}
+
+#[derive(Clone, Copy, Subcommand)]
+enum FirewallAction {
+    /// Check whether Windows Firewall allows inbound connections on Public profile
+    Status,
+    /// Request UAC elevation to add/refresh Windows Firewall inbound allow rules
+    Allow {
+        #[arg(long, help = "Re-apply rules even if already allowed")]
+        force: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -170,6 +187,7 @@ async fn run(command: Commands, source: DeviceSource) -> Result<()> {
             wait_secs,
         } => handle_send(source, paths, to, direct, wait_secs).await?,
         Commands::ContextMenu { action } => handle_context_menu(action)?,
+        Commands::Firewall { action } => handle_firewall(action)?,
     }
     Ok(())
 }
@@ -302,7 +320,9 @@ fn print_diag_report(report: &DiagReport) {
     if report.firewall_public_allowed {
         println!("Firewall allow (Public): true");
     } else {
-        println!("Firewall allow (Public): false (hint: run tools\\配置防火墙.bat as Admin)");
+        println!(
+            "Firewall allow (Public): false (hint: run 'zenshare-cli firewall allow' or click 申请放行防火墙 in ZenShare)"
+        );
     }
     println!("Log level (config):    {}", report.log_level);
     if let Some(exe) = &report.app_exe_path {
@@ -612,6 +632,29 @@ fn handle_context_menu(action: ContextMenuAction) -> Result<()> {
                 println!("App binary:            {}", p.display());
             }
         }
+    }
+    Ok(())
+}
+
+fn handle_firewall(action: FirewallAction) -> Result<()> {
+    match action {
+        FirewallAction::Status => {
+            println!("Firewall allow (Public): {}", query_firewall_allowed());
+            if let Some(p) = resolve_app_binary() {
+                println!("App binary:              {}", p.display());
+            }
+        }
+        FirewallAction::Allow { force } => match request_firewall_allow(force)? {
+            FirewallRequestOutcome::AlreadyAllowed => {
+                println!("Firewall rules are already configured for this ZenShare.exe path.");
+            }
+            FirewallRequestOutcome::Granted => {
+                println!("Firewall inbound allow rules added (Private + Public).");
+            }
+            FirewallRequestOutcome::CancelledByUser => {
+                bail!("Administrator authorization (UAC) was cancelled by user");
+            }
+        },
     }
     Ok(())
 }

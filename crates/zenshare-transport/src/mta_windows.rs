@@ -116,7 +116,7 @@ async fn diagnose_ws_timeout(
     );
     if !arp_subnet.is_empty() {
         return TransferError::Timeout(format!(
-            "对方已连入热点 ({}) 但未连通本机端口 {}：可能被 Windows 防火墙（公用网络）拦截，请运行 tools\\配置防火墙.bat 或在防火墙放行 ZenShare.exe",
+            "对方已连入热点 ({}) 但未连通本机端口 {}：可能被 Windows 防火墙（公用网络）拦截，请在 ZenShare 点击「申请放行防火墙」或运行 zenshare-cli firewall allow",
             arp_subnet.join(", "),
             port
         ));
@@ -133,25 +133,38 @@ async fn diagnose_ws_timeout(
     ))
 }
 
-fn select_local_mac(adapter_info: &HostWifiDirectInfo) -> (&'static str, String) {
-    let use_device_mac =
-        std::env::var("ZENSHARE_WFD_MAC").is_ok_and(|v| v.eq_ignore_ascii_case("device"));
-    if use_device_mac && let Some(dev_mac) = &adapter_info.p2p_device_mac {
+fn select_local_mac_with_mode(
+    adapter_info: &HostWifiDirectInfo,
+    mode_override: Option<&str>,
+) -> (&'static str, String) {
+    if let Some(mode) = mode_override {
+        if mode.eq_ignore_ascii_case("zero") {
+            return ("zero", "02:00:00:00:00:00".to_owned());
+        }
+        if mode.eq_ignore_ascii_case("bssid") {
+            if let Some(bssid) = &adapter_info.p2p_mac {
+                return ("bssid", bssid.clone());
+            }
+            let fallback = adapter_info
+                .p2p_device_mac
+                .clone()
+                .unwrap_or_else(|| "02:00:00:00:00:00".to_owned());
+            return ("bssid-fallback", fallback);
+        }
+    }
+
+    if let Some(dev_mac) = &adapter_info.p2p_device_mac {
         return ("device", dev_mac.clone());
     }
-    let fallback = adapter_info
-        .p2p_mac
-        .clone()
-        .or_else(|| adapter_info.p2p_device_mac.clone())
-        .unwrap_or_else(|| "02:00:00:00:00:00".to_owned());
-    (
-        if use_device_mac {
-            "device-fallback"
-        } else {
-            "bssid"
-        },
-        fallback,
-    )
+    if let Some(bssid) = &adapter_info.p2p_mac {
+        return ("bssid-fallback", bssid.clone());
+    }
+    ("zero-fallback", "02:00:00:00:00:00".to_owned())
+}
+
+fn select_local_mac(adapter_info: &HostWifiDirectInfo) -> (&'static str, String) {
+    let mode_override = std::env::var("ZENSHARE_WFD_MAC").ok();
+    select_local_mac_with_mode(adapter_info, mode_override.as_deref())
 }
 
 async fn start_wfd_and_wait_adapter(
@@ -353,5 +366,45 @@ impl ProtocolAdapter for MtaWindowsAdapter {
             cancel,
             events_tx,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_local_mac_defaults_to_p2p_device_mac_with_fallbacks() {
+        let full = HostWifiDirectInfo {
+            p2p_mac: Some("b2:a4:60:33:6d:dc".to_owned()),
+            p2p_device_mac: Some("b0:a4:60:33:6d:dd".to_owned()),
+            ..HostWifiDirectInfo::default()
+        };
+        assert_eq!(
+            select_local_mac_with_mode(&full, None),
+            ("device", "b0:a4:60:33:6d:dd".to_owned())
+        );
+        assert_eq!(
+            select_local_mac_with_mode(&full, Some("device")),
+            ("device", "b0:a4:60:33:6d:dd".to_owned())
+        );
+        assert_eq!(
+            select_local_mac_with_mode(&full, Some("bssid")),
+            ("bssid", "b2:a4:60:33:6d:dc".to_owned())
+        );
+        assert_eq!(
+            select_local_mac_with_mode(&full, Some("zero")),
+            ("zero", "02:00:00:00:00:00".to_owned())
+        );
+
+        let only_bssid = HostWifiDirectInfo {
+            p2p_mac: Some("b2:a4:60:33:6d:dc".to_owned()),
+            p2p_device_mac: None,
+            ..HostWifiDirectInfo::default()
+        };
+        assert_eq!(
+            select_local_mac_with_mode(&only_bssid, None),
+            ("bssid-fallback", "b2:a4:60:33:6d:dc".to_owned())
+        );
     }
 }

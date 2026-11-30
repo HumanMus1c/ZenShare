@@ -16,7 +16,7 @@ use gpui_kit::{
     rgb,
 };
 use zenshare_core::config::{Appearance, Config};
-use zenshare_core::context_menu::{self, ContextMenuStatus};
+use zenshare_core::context_menu::{self, ContextMenuStatus, FirewallRequestOutcome};
 use zenshare_core::history::TransferRecord;
 use zenshare_core::model::{
     ActiveTransfer, AppSnapshot, AppStatus, PeerRecord, PendingSendIntent, format_bytes,
@@ -43,6 +43,10 @@ pub struct PendingBannerState<'a> {
     pub total_bytes: u64,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "top-level GPUI view tracks independent modal/busy/demo state flags"
+)]
 pub struct ZenShareRoot {
     pub active_tab: NavTab,
     pub status: AppStatus,
@@ -55,6 +59,9 @@ pub struct ZenShareRoot {
     pub config: Config,
     pub context_menu: ContextMenuStatus,
     pub win11_menu_busy: bool,
+    pub firewall_allowed: bool,
+    pub firewall_busy: bool,
+    firewall_auto_prompted: bool,
     pub toast: Option<String>,
     pub demo: bool,
     pub device_name_input: Entity<InputState>,
@@ -115,6 +122,9 @@ impl ZenShareRoot {
             config: initial.config,
             context_menu: context_menu::query_status(),
             win11_menu_busy: false,
+            firewall_allowed: context_menu::query_firewall_allowed(),
+            firewall_busy: false,
+            firewall_auto_prompted: false,
             toast: if quick_send {
                 Some("请选择目标设备一键发送".to_owned())
             } else {
@@ -150,6 +160,7 @@ impl ZenShareRoot {
 
     pub fn on_external_wake(&mut self, quick_send: bool, cx: &mut Context<Self>) {
         self.active_tab = NavTab::Devices;
+        self.firewall_allowed = context_menu::query_firewall_allowed();
         if quick_send {
             self.toast = Some("请选择目标设备一键发送".to_owned());
         }
@@ -280,7 +291,64 @@ impl ZenShareRoot {
         .detach();
     }
 
-    fn dispatch_send(&self, peer_key: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn dispatch_send(&mut self, peer_key: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if !self.demo
+            && !self.firewall_allowed
+            && !self.firewall_auto_prompted
+            && !self.firewall_busy
+        {
+            self.firewall_allowed = context_menu::query_firewall_allowed();
+            if !self.firewall_allowed {
+                self.firewall_auto_prompted = true;
+                self.firewall_busy = true;
+                self.toast =
+                    Some("检测到当前路径尚未放行公用网络防火墙，正在请求管理员授权…".to_owned());
+                cx.notify();
+
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let res = context_menu::request_firewall_allow(false);
+                    let _ = tx.send(res);
+                });
+
+                cx.spawn(async move |this, app| {
+                    let res = rx.await;
+                    let _ = this.update(app, |view, cx| {
+                        view.firewall_busy = false;
+                        view.firewall_allowed = context_menu::query_firewall_allowed();
+                        match res {
+                            Ok(Ok(
+                                FirewallRequestOutcome::Granted
+                                | FirewallRequestOutcome::AlreadyAllowed,
+                            )) => {
+                                view.toast = Some("防火墙已放行，正在开始传输…".to_owned());
+                            }
+                            Ok(Ok(FirewallRequestOutcome::CancelledByUser)) => {
+                                view.toast = Some(
+                                    "已跳过防火墙授权，将继续尝试发送（若连接超时请点击「申请放行」）"
+                                        .to_owned(),
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                view.toast =
+                                    Some(format!("防火墙放行失败，将继续尝试发送: {err}"));
+                            }
+                            Err(_) => {
+                                view.toast = Some("防火墙授权后台任务意外中止".to_owned());
+                            }
+                        }
+                        view.dispatch_send_now(peer_key, paths, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+        self.dispatch_send_now(peer_key, paths, cx);
+    }
+
+    fn dispatch_send_now(&self, peer_key: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let orch = self.orchestrator.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.rt.spawn(async move {
@@ -521,6 +589,53 @@ impl ZenShareRoot {
         })
         .detach();
     }
+
+    pub fn request_firewall_permission(&mut self, force_reapply: bool, cx: &mut Context<Self>) {
+        if self.firewall_busy {
+            return;
+        }
+        self.firewall_busy = true;
+        self.toast = None;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let res = context_menu::request_firewall_allow(force_reapply);
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, app| {
+            let res = rx.await;
+            let _ = this.update(app, |view, cx| {
+                view.firewall_busy = false;
+                view.firewall_allowed = context_menu::query_firewall_allowed();
+                match res {
+                    Ok(Ok(FirewallRequestOutcome::Granted)) => {
+                        view.toast = Some(
+                            "已为当前路径添加 Windows 防火墙（专用 + 公用网络）入站放行规则"
+                                .to_owned(),
+                        );
+                    }
+                    Ok(Ok(FirewallRequestOutcome::AlreadyAllowed)) => {
+                        view.toast =
+                            Some("当前路径的 Windows 防火墙公用网络规则已处于放行状态".to_owned());
+                    }
+                    Ok(Ok(FirewallRequestOutcome::CancelledByUser)) => {
+                        view.toast =
+                            Some("已取消管理员权限授权（UAC），未修改防火墙规则".to_owned());
+                    }
+                    Ok(Err(err)) => {
+                        view.toast = Some(format!("申请防火墙放行失败: {err}"));
+                    }
+                    Err(_) => {
+                        view.toast = Some("防火墙配置后台任务意外中止".to_owned());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 impl Render for ZenShareRoot {
@@ -547,6 +662,7 @@ impl Render for ZenShareRoot {
                                 1 => NavTab::History,
                                 2 => {
                                     this.context_menu = context_menu::query_status();
+                                    this.firewall_allowed = context_menu::query_firewall_allowed();
                                     NavTab::Settings
                                 }
                                 _ => NavTab::Devices,

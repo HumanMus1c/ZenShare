@@ -32,6 +32,7 @@ pub fn render(
         .gap(px(12.0))
         .child(general_group(root, cx))
         .child(context_menu_group(root, cx))
+        .child(network_firewall_group(root, cx))
         .child(diagnostics_group(root, cx))
         .child(protocol_group(root, cx))
 }
@@ -168,6 +169,51 @@ fn context_menu_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> im
         ))
 }
 
+fn network_firewall_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
+    let allowed = root.firewall_allowed;
+    let busy = root.firewall_busy;
+    let desc = if allowed {
+        "当前 ZenShare.exe 路径已允许公用/专用网络入站（移动便携包目录后可点右侧重新申请）"
+    } else {
+        "Wi-Fi Direct 虚拟网卡属于未识别的公用网络，点击右侧按钮通过 UAC 管理员授权一键放行"
+    };
+    let action_btn = if allowed {
+        Button::new("btn-request-firewall")
+            .outline()
+            .small()
+            .label(if busy {
+                "授权中…"
+            } else {
+                "重新申请放行"
+            })
+    } else {
+        Button::new("btn-request-firewall")
+            .primary()
+            .small()
+            .label(if busy {
+                "授权中…"
+            } else {
+                "申请防火墙放行"
+            })
+    }
+    .disabled(busy)
+    .on_click(cx.listener(move |this, _, _, cx| {
+        this.request_firewall_permission(allowed, cx);
+    }));
+
+    GroupBox::new()
+        .id("group-network-firewall")
+        .outline()
+        .title("网络与防火墙")
+        .child(status_control_row(
+            "Windows 防火墙公用网络放行",
+            status_badge_labeled(allowed, busy, "已放行", "未放行", cx),
+            desc,
+            action_btn,
+            cx,
+        ))
+}
+
 fn diagnostics_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
     let level_idx = match root.config.log_level {
         LogLevel::Trace => 2,
@@ -245,6 +291,16 @@ fn switch_row(
 }
 
 fn status_badge(registered: bool, busy: bool, cx: &App) -> impl IntoElement {
+    status_badge_labeled(registered, busy, "已注册", "未注册", cx)
+}
+
+fn status_badge_labeled(
+    active: bool,
+    busy: bool,
+    active_label: &'static str,
+    inactive_label: &'static str,
+    cx: &App,
+) -> impl IntoElement {
     let (label, bg, fg, border) = if busy {
         (
             "处理中…",
@@ -252,16 +308,16 @@ fn status_badge(registered: bool, busy: bool, cx: &App) -> impl IntoElement {
             rgb(0x00ff_ffff).into(),
             Theme::warning(),
         )
-    } else if registered {
+    } else if active {
         (
-            "已注册",
+            active_label,
             Theme::success(),
             rgb(0x00ff_ffff).into(),
             Theme::success(),
         )
     } else {
         (
-            "未注册",
+            inactive_label,
             Theme::bg_subtle(cx),
             Theme::text_muted(cx),
             Theme::border_card(cx),
