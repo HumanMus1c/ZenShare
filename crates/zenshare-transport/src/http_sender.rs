@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,7 @@ use zenshare_mta::ws::WsMessage;
 use crate::adapter::{TransferCancelToken, TransferError, TransferEvent};
 use crate::tls::build_ephemeral_server_config;
 
-const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(35);
 const USER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(45);
 const FINAL_STATUS_GRACE: Duration = Duration::from_secs(5);
 
@@ -111,12 +112,14 @@ pub enum WsOutcome {
 
 struct ServerShared {
     device_name: String,
+    sender_id: String,
     task_id: String,
     specs: Vec<FileSpec>,
     zip_files: Vec<ZipInputFile>,
     total_size: u64,
     cancel: TransferCancelToken,
     events_tx: mpsc::UnboundedSender<TransferEvent>,
+    tcp_accepted: AtomicUsize,
     ws_connected: Notify,
     download_started: Notify,
     download_finished: Notify,
@@ -134,6 +137,7 @@ pub struct MtaSenderServer {
 impl MtaSenderServer {
     pub async fn bind(
         device_name: String,
+        sender_id: String,
         zip_files: Vec<ZipInputFile>,
         specs: Vec<FileSpec>,
         extra_ips: &[std::net::IpAddr],
@@ -151,18 +155,21 @@ impl MtaSenderServer {
             .map_err(|e| TransferError::Server(format!("local_addr failed: {e}")))?;
 
         let total_size: u64 = specs.iter().map(|s| s.size).sum();
-        let proto_preview = SenderProtocol::new(device_name.clone(), specs.clone());
+        let proto_preview =
+            SenderProtocol::with_sender_id(device_name.clone(), sender_id.clone(), specs.clone());
         let task_id = proto_preview.task_id.clone();
 
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let shared = Arc::new(ServerShared {
             device_name,
+            sender_id,
             task_id,
             specs,
             zip_files,
             total_size,
             cancel,
             events_tx,
+            tcp_accepted: AtomicUsize::new(0),
             ws_connected: Notify::new(),
             download_started: Notify::new(),
             download_finished: Notify::new(),
@@ -179,13 +186,17 @@ impl MtaSenderServer {
                         let Ok((stream, remote)) = accepted else {
                             break;
                         };
-                        debug!(%remote, "MTA TLS TCP accepted");
+                        shared_loop.tcp_accepted.fetch_add(1, Ordering::Relaxed);
+                        info!(%remote, "MTA TCP connection accepted");
                         let acceptor = acceptor.clone();
                         let shared_conn = Arc::clone(&shared_loop);
                         tokio::spawn(async move {
-                            let Ok(tls_stream) = acceptor.accept(stream).await else {
-                                warn!(%remote, "MTA TLS handshake failed");
-                                return;
+                            let tls_stream = match acceptor.accept(stream).await {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    warn!(%remote, error = %err, "MTA TLS handshake failed");
+                                    return;
+                                }
                             };
                             let io = TokioIo::new(tls_stream);
                             let svc = service_fn(move |req| {
@@ -220,6 +231,11 @@ impl MtaSenderServer {
     #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
+    }
+
+    #[must_use]
+    pub fn tcp_accepted_count(&self) -> usize {
+        self.shared.tcp_accepted.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -321,6 +337,7 @@ fn handle_http_request(
 ) -> Response<BoxBody> {
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
+    info!(%remote, method = %req.method(), path = %path, "MTA HTTP request");
 
     if req.method() == Method::GET && path == "/websocket" {
         return handle_websocket_upgrade(req, Arc::clone(shared), remote);
@@ -450,7 +467,11 @@ async fn run_ws_session<S>(
     info!(%remote, "MTA WebSocket session connected");
     shared.ws_connected.notify_waiters();
 
-    let mut protocol = SenderProtocol::new(shared.device_name.clone(), shared.specs.clone());
+    let mut protocol = SenderProtocol::with_sender_id(
+        shared.device_name.clone(),
+        shared.sender_id.clone(),
+        shared.specs.clone(),
+    );
     protocol.task_id = shared.task_id.clone();
 
     for msg in protocol.start_handshake() {
@@ -657,10 +678,17 @@ mod tests {
         let cancel = TransferCancelToken::new();
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
-        let (server, outcome_rx) =
-            MtaSenderServer::bind("WinTestPC".to_owned(), zip_files, specs, &[], cancel, ev_tx)
-                .await
-                .expect("bind");
+        let (server, outcome_rx) = MtaSenderServer::bind(
+            "WinTestPC".to_owned(),
+            "a1b2".to_owned(),
+            zip_files,
+            specs,
+            &[],
+            cancel,
+            ev_tx,
+        )
+        .await
+        .expect("bind");
         let port = server.port();
 
         let client_task = tokio::spawn(async move {

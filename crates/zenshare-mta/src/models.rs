@@ -2,7 +2,6 @@
 
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// Peer GATT `CHAR_STATUS` JSON payload (`00009954`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,8 +102,9 @@ pub fn generate_sender_id() -> String {
     format!("{id:04x}")
 }
 
-/// Generate a fresh unique transfer task ID.
+/// Generate a fresh unique numeric transfer task ID (matching CatShare / mtapy).
 #[must_use]
 pub fn generate_task_id() -> String {
-    Uuid::new_v4().simple().to_string()
+    let id: u32 = rand::thread_rng().gen_range(100_000..=999_999);
+    id.to_string()
 }

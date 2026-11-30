@@ -1,11 +1,12 @@
 //! Windows native MTA adapter wiring WinRT BLE + Wi-Fi Direct + TLS/WSS/HTTPS.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
 use zenshare_mta::archive::collect_zip_inputs;
-use zenshare_mta::models::{generate_random_psk, generate_random_ssid};
+use zenshare_mta::models::{generate_random_psk, generate_random_ssid, generate_sender_id};
 use zenshare_mta::{ProtocolKind, TransferPhase};
 
 use crate::adapter::{
@@ -16,7 +17,10 @@ use crate::http_sender::MtaSenderServer;
 use crate::windows_ble::{
     gatt_exchange_p2p_credentials, probe_bluetooth_radio, start_ble_discovery,
 };
-use crate::windows_wfd::{WinRtWifiDirectAp, probe_wifi_direct_radio, query_wifi_direct_adapter};
+use crate::windows_wfd::{
+    WinRtWifiDirectAp, probe_wifi_direct_radio, query_arp_neighbors_on_subnet,
+    wait_for_active_adapter,
+};
 
 #[derive(Debug, Default)]
 pub struct MtaWindowsAdapter;
@@ -80,15 +84,26 @@ impl ProtocolAdapter for MtaWindowsAdapter {
             let _ = events_tx.send(TransferEvent::Phase(TransferPhase::StartingWifiDirect));
             let ssid = generate_random_ssid();
             let psk = generate_random_psk();
+            let sender_id = generate_sender_id();
             let _wfd_ap = WinRtWifiDirectAp::start(&ssid, &psk).await?;
 
-            let adapter_info = query_wifi_direct_adapter();
+            let adapter_info = wait_for_active_adapter(Duration::from_secs(3)).await;
             let local_mac = adapter_info
                 .p2p_mac
+                .clone()
                 .unwrap_or_else(|| "02:00:00:00:00:00".to_owned());
+            info!(
+                %ssid,
+                adapter = ?adapter_info.adapter_desc,
+                %local_mac,
+                ipv4s = ?adapter_info.ipv4_addrs,
+                is_up = adapter_info.is_up,
+                "Wi-Fi Direct Autonomous GO network interface ready"
+            );
 
             let (server, outcome_rx) = MtaSenderServer::bind(
                 local_device_name,
+                sender_id.clone(),
                 zip_files,
                 specs,
                 &adapter_info.ipv4_addrs,
@@ -103,9 +118,15 @@ impl ProtocolAdapter for MtaWindowsAdapter {
             }
 
             let _ = events_tx.send(TransferEvent::Phase(TransferPhase::GattHandshake));
-            let peer_info =
-                gatt_exchange_p2p_credentials(ble_addr, ssid, psk, local_mac, server.port())
-                    .await?;
+            let peer_info = gatt_exchange_p2p_credentials(
+                ble_addr,
+                sender_id,
+                ssid.clone(),
+                psk,
+                local_mac.clone(),
+                server.port(),
+            )
+            .await?;
 
             info!(
                 peer = %peer.name,
@@ -115,7 +136,34 @@ impl ProtocolAdapter for MtaWindowsAdapter {
             );
 
             let _ = events_tx.send(TransferEvent::Phase(TransferPhase::WaitingPeerConnect));
-            let bytes_sent = server.wait_for_completion(outcome_rx).await?;
+            let bytes_sent = match server.wait_for_completion(outcome_rx).await {
+                Ok(bytes) => bytes,
+                Err(TransferError::Timeout(msg)) if server.tcp_accepted_count() == 0 => {
+                    let go_ips = adapter_info.ipv4_addrs.clone();
+                    let arp_peers =
+                        tokio::task::spawn_blocking(move || query_arp_neighbors_on_subnet(&go_ips))
+                            .await
+                            .unwrap_or_default();
+                    warn!(
+                        ?arp_peers,
+                        port = server.port(),
+                        %local_mac,
+                        %ssid,
+                        "WebSocket connect timed out with 0 TCP connections"
+                    );
+                    if !arp_peers.is_empty() {
+                        return Err(TransferError::Timeout(format!(
+                            "对方已连入热点 ({}) 但未连通本机端口 {}：可能被 Windows 防火墙（公用网络）拦截，请运行 tools\\配置防火墙.bat 或在防火墙放行 ZenShare.exe",
+                            arp_peers.join(", "),
+                            server.port()
+                        )));
+                    }
+                    return Err(TransferError::Timeout(format!(
+                        "{msg}（35s 内未检测到对端接入热点 {ssid} / MAC {local_mac}，请确认对端未处于锁屏且本机未开启 Windows 移动热点）"
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
 
             Ok(TransferOutcomeInfo {
                 peer_p2p_mac: Some(peer_info.mac),

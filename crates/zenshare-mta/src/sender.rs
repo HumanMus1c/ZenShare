@@ -42,9 +42,18 @@ pub struct SenderProtocol {
 impl SenderProtocol {
     #[must_use]
     pub fn new(device_name: impl Into<String>, files: Vec<FileSpec>) -> Self {
+        Self::with_sender_id(device_name, generate_sender_id(), files)
+    }
+
+    #[must_use]
+    pub fn with_sender_id(
+        device_name: impl Into<String>,
+        sender_id: impl Into<String>,
+        files: Vec<FileSpec>,
+    ) -> Self {
         Self {
             device_name: device_name.into(),
-            sender_id: generate_sender_id(),
+            sender_id: sender_id.into(),
             task_id: generate_task_id(),
             state: SenderState::Initial,
             version: PROTOCOL_VERSION,

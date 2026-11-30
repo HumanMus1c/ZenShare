@@ -30,6 +30,7 @@ windows = { workspace = true, features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
     "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Enumeration",
     "Devices_WiFiDirect",
     "Security_Credentials",
     "Storage_Streams",

@@ -11,7 +11,7 @@ use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEScanningMode,
 };
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
-    GattCommunicationStatus, GattWriteOption,
+    GattCommunicationStatus, GattSession, GattWriteOption,
 };
 use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothCacheMode, BluetoothLEDevice};
 use windows::Foundation::TypedEventHandler;
@@ -26,7 +26,7 @@ use zenshare_mta::constants::{
     GATT_SERVICE_UUID,
 };
 use zenshare_mta::crypto::BleSecurity;
-use zenshare_mta::models::{DeviceInfo, P2pInfo, generate_sender_id};
+use zenshare_mta::models::{DeviceInfo, P2pInfo};
 
 use crate::adapter::{DiscoveryHandle, LivePeer, TransferError};
 
@@ -269,13 +269,21 @@ fn handle_ble_received(
 /// Connect via WinRT GATT to `ble_address`, read `DeviceInfo`, and write encrypted `P2pInfo`.
 pub async fn gatt_exchange_p2p_credentials(
     ble_address: u64,
+    sender_id: String,
     ssid: String,
     psk: String,
     local_p2p_mac: String,
     server_port: u16,
 ) -> Result<DeviceInfo, TransferError> {
     tokio::task::spawn_blocking(move || {
-        gatt_exchange_blocking(ble_address, &ssid, &psk, &local_p2p_mac, server_port)
+        gatt_exchange_blocking(
+            ble_address,
+            &sender_id,
+            &ssid,
+            &psk,
+            &local_p2p_mac,
+            server_port,
+        )
     })
     .await
     .map_err(|e| TransferError::Ble(format!("GATT worker panicked: {e}")))?
@@ -283,6 +291,7 @@ pub async fn gatt_exchange_p2p_credentials(
 
 fn gatt_exchange_blocking(
     ble_address: u64,
+    sender_id: &str,
     ssid: &str,
     psk: &str,
     local_p2p_mac: &str,
@@ -292,6 +301,13 @@ fn gatt_exchange_blocking(
         .map_err(|e| TransferError::Ble(format!("FromBluetoothAddressAsync: {e}")))?
         .join()
         .map_err(|e| TransferError::Ble(format!("连接 BLE 设备失败: {e}")))?;
+
+    let max_pdu_size = device
+        .BluetoothDeviceId()
+        .and_then(|dev_id| GattSession::FromDeviceIdAsync(&dev_id))
+        .and_then(|op| op.join())
+        .and_then(|session| session.MaxPduSize())
+        .ok();
 
     let services_res = device
         .GetGattServicesForUuidAsync(uuid_to_guid(GATT_SERVICE_UUID))
@@ -321,7 +337,16 @@ fn gatt_exchange_blocking(
         .map_err(|e| TransferError::Ble(format!("GetAt(0): {e}")))?;
 
     let peer_info = read_peer_device_info(&service)?;
-    let p2p_json = build_encrypted_p2p_payload(&peer_info, ssid, psk, local_p2p_mac, server_port)?;
+    let p2p_json =
+        build_encrypted_p2p_payload(&peer_info, sender_id, ssid, psk, local_p2p_mac, server_port)?;
+    info!(
+        payload_bytes = p2p_json.len(),
+        ?max_pdu_size,
+        %sender_id,
+        %local_p2p_mac,
+        server_port,
+        "Prepared encrypted GATT P2pInfo payload"
+    );
     write_p2p_credentials(&service, &p2p_json)?;
 
     let _ = service.Close();
@@ -368,7 +393,10 @@ fn read_peer_device_info(
 
     info!(
         mac = %peer_info.mac,
+        state = peer_info.state,
+        cat_share = ?peer_info.cat_share,
         has_key = peer_info.key.is_some(),
+        key_len = peer_info.key.as_ref().map(String::len),
         "Read peer MTA DeviceInfo"
     );
     Ok(peer_info)
@@ -376,6 +404,7 @@ fn read_peer_device_info(
 
 fn build_encrypted_p2p_payload(
     peer_info: &DeviceInfo,
+    sender_id: &str,
     ssid: &str,
     psk: &str,
     local_p2p_mac: &str,
@@ -393,7 +422,7 @@ fn build_encrypted_p2p_payload(
 
     let p2p_info = match &cipher {
         Some(c) => P2pInfo {
-            id: Some(generate_sender_id()),
+            id: Some(sender_id.to_owned()),
             ssid: c.encrypt(ssid),
             psk: c.encrypt(psk),
             mac: c.encrypt(local_p2p_mac),
@@ -402,7 +431,7 @@ fn build_encrypted_p2p_payload(
             cat_share: Some(CATSHARE_COMPAT_VERSION),
         },
         None => P2pInfo {
-            id: Some(generate_sender_id()),
+            id: Some(sender_id.to_owned()),
             ssid: ssid.to_owned(),
             psk: psk.to_owned(),
             mac: local_p2p_mac.to_owned(),

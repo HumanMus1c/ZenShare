@@ -308,11 +308,42 @@ mod imp {
             res.map_err(|e| std::io::Error::other(format!("IShellLinkW failed: {e}")))
         }
     }
+
+    pub fn check_firewall_public_allowed(app_exe: Option<&Path>) -> bool {
+        let Some(exe) = app_exe else {
+            return false;
+        };
+        let exe_lower = exe
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_start_matches(r"\\?\")
+            .to_ascii_lowercase();
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let Ok(rules) = hklm.open_subkey(
+            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules",
+        ) else {
+            return false;
+        };
+        let expected_app = format!("app={exe_lower}");
+        rules.enum_values().filter_map(Result::ok).any(|(_, val)| {
+            let raw = val.to_string().to_ascii_lowercase();
+            let tokens: Vec<&str> = raw.split('|').collect();
+            let is_allow = tokens.contains(&"action=allow");
+            let is_active = tokens.contains(&"active=true");
+            let is_in = tokens.contains(&"dir=in");
+            let matches_app = tokens.contains(&expected_app.as_str());
+            let has_protocol = tokens.iter().any(|t| t.starts_with("protocol="));
+            let matches_tcp = !has_protocol || tokens.contains(&"protocol=6");
+            let has_profile = tokens.iter().any(|t| t.starts_with("profile="));
+            let matches_public = !has_profile || tokens.contains(&"profile=public");
+            is_allow && is_active && is_in && matches_app && matches_tcp && matches_public
+        })
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::ContextMenuStatus;
+    use super::{ContextMenuStatus, Path};
 
     pub fn query_status() -> ContextMenuStatus {
         ContextMenuStatus::default()
@@ -336,9 +367,13 @@ mod imp {
     pub fn uninstall_win11_sparse() -> std::io::Result<ContextMenuStatus> {
         Ok(ContextMenuStatus::default())
     }
+
+    pub fn check_firewall_public_allowed(_app_exe: Option<&Path>) -> bool {
+        true
+    }
 }
 
 pub use imp::{
-    install_classic_and_sendto, install_win11_sparse, query_status, uninstall_classic_and_sendto,
-    uninstall_win11_sparse,
+    check_firewall_public_allowed, install_classic_and_sendto, install_win11_sparse, query_status,
+    uninstall_classic_and_sendto, uninstall_win11_sparse,
 };

@@ -11,8 +11,8 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use zenshare_core::config::ConfigFile;
 use zenshare_core::context_menu::{
-    install_classic_and_sendto, install_win11_sparse, query_status, uninstall_classic_and_sendto,
-    uninstall_win11_sparse,
+    check_firewall_public_allowed, install_classic_and_sendto, install_win11_sparse, query_status,
+    uninstall_classic_and_sendto, uninstall_win11_sparse,
 };
 use zenshare_core::device_memory::RememberedDeviceStore;
 use zenshare_core::device_source::DeviceSource;
@@ -107,6 +107,7 @@ struct DiagReport {
     win11_package_full_name: Option<String>,
     win11_developer_mode: bool,
     shell_ext_dll_present: bool,
+    firewall_public_allowed: bool,
     app_exe_path: Option<String>,
     config_dir: Option<String>,
     state_dir: Option<String>,
@@ -180,6 +181,8 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     #[cfg(not(target_os = "windows"))]
     let (p2p_mac, p2p_ipv4s): (Option<String>, Vec<String>) = (None, Vec::new());
 
+    let firewall_public_allowed = check_firewall_public_allowed(cm.app_exe_path.as_deref());
+
     let report = DiagReport {
         app_running: running,
         bluetooth_available: radio.bluetooth_available,
@@ -194,6 +197,7 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
         win11_package_full_name: cm.win11_package_full_name,
         win11_developer_mode: cm.win11_env.developer_mode,
         shell_ext_dll_present: cm.win11_env.shell_ext_dll_present,
+        firewall_public_allowed,
         app_exe_path: cm.app_exe_path.map(|p| p.display().to_string()),
         config_dir: cfg_dir.map(|p| p.display().to_string()),
         state_dir: st_dir.map(|p| p.display().to_string()),
@@ -236,6 +240,11 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     }
     println!("Win11 developer mode:  {}", report.win11_developer_mode);
     println!("Shell ext DLL present: {}", report.shell_ext_dll_present);
+    if report.firewall_public_allowed {
+        println!("Firewall allow (Public): true");
+    } else {
+        println!("Firewall allow (Public): false (hint: run tools\\配置防火墙.bat as Admin)");
+    }
     if let Some(exe) = &report.app_exe_path {
         println!("App binary:            {exe}");
     }

@@ -1,12 +1,13 @@
-//! Windows WinRT Wi-Fi Direct Autonomous Group Owner (Legacy SoftAP) & adapter MAC query.
+//! Windows WinRT Wi-Fi Direct Autonomous Group Owner (Legacy SoftAP), adapter MAC query, and ARP diagnostics.
 
 #![expect(
     unsafe_code,
-    reason = "Win32 GetAdaptersAddresses queries active Wi-Fi Direct virtual adapter MAC/IP"
+    reason = "Win32 GetAdaptersAddresses & GetIpNetTable query active Wi-Fi Direct adapter MAC/IP and ARP neighbors"
 )]
 
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -14,13 +15,16 @@ use tracing::{info, warn};
 use windows::Devices::WiFiDirect::{
     WiFiDirectAdvertisementListenStateDiscoverability, WiFiDirectAdvertisementPublisher,
     WiFiDirectAdvertisementPublisherStatus, WiFiDirectAdvertisementPublisherStatusChangedEventArgs,
+    WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice,
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Security::Credentials::PasswordCredential;
-use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_INCLUDE_PREFIX, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    GAA_FLAG_INCLUDE_PREFIX, GetAdaptersAddresses, GetIpNetTable, IP_ADAPTER_ADDRESSES_LH,
+    MIB_IPNETROW_LH, MIB_IPNETTABLE,
 };
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows_core::HSTRING;
 
@@ -30,10 +34,74 @@ use crate::adapter::TransferError;
 pub struct WinRtWifiDirectAp {
     publisher: WiFiDirectAdvertisementPublisher,
     status_token: i64,
+    listener: Option<WiFiDirectConnectionListener>,
+    conn_token: Option<i64>,
+    accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>>,
+}
+
+fn create_connection_listener(
+    accepted_peers: &Arc<Mutex<Vec<WiFiDirectDevice>>>,
+) -> (Option<WiFiDirectConnectionListener>, Option<i64>) {
+    let listener = match WiFiDirectConnectionListener::new() {
+        Ok(l) => l,
+        Err(err) => {
+            warn!(error = %err, "Could not create WiFiDirectConnectionListener; continuing with Legacy SoftAP only");
+            return (None, None);
+        }
+    };
+    let peers_ref = Arc::clone(accepted_peers);
+    match listener.ConnectionRequested(&TypedEventHandler::new(
+        move |_sender: windows_core::Ref<'_, WiFiDirectConnectionListener>,
+              args: windows_core::Ref<'_, WiFiDirectConnectionRequestedEventArgs>| {
+            if let Some(args) = args.as_ref()
+                && let Ok(req) = args.GetConnectionRequest()
+                && let Ok(dev_info) = req.DeviceInformation()
+            {
+                let dev_id = dev_info.Id().ok();
+                let dev_name = dev_info
+                    .Name()
+                    .map_or_else(|_| "<unknown>".to_owned(), |s| s.to_string_lossy());
+                let id_str = dev_id
+                    .as_ref()
+                    .map_or_else(String::new, HSTRING::to_string_lossy);
+                info!(
+                    device_name = %dev_name,
+                    device_id = %id_str,
+                    "Wi-Fi Direct P2P connection requested"
+                );
+                if let Some(id) = dev_id {
+                    let peers_clone = Arc::clone(&peers_ref);
+                    std::thread::spawn(move || {
+                        match WiFiDirectDevice::FromIdAsync(&id).and_then(|op| op.join()) {
+                            Ok(wfd_dev) => {
+                                info!("Accepted Wi-Fi Direct P2P peer connection");
+                                if let Ok(mut guard) = peers_clone.lock() {
+                                    guard.push(wfd_dev);
+                                }
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "WiFiDirectDevice::FromIdAsync failed");
+                            }
+                        }
+                    });
+                }
+            }
+            Ok(())
+        },
+    )) {
+        Ok(token) => (Some(listener), Some(token)),
+        Err(err) => {
+            warn!(error = %err, "Could not attach WiFiDirectConnectionListener; continuing with Legacy SoftAP only");
+            (None, None)
+        }
+    }
 }
 
 impl WinRtWifiDirectAp {
     pub async fn start(ssid: &str, passphrase: &str) -> Result<Self, TransferError> {
+        let accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>> = Arc::new(Mutex::new(Vec::new()));
+        let (listener, conn_token) = create_connection_listener(&accepted_peers);
+
         let publisher = WiFiDirectAdvertisementPublisher::new()
             .map_err(|e| TransferError::WifiDirect(format!("创建 Wi-Fi Direct 广播器失败: {e}")))?;
         let adv = publisher
@@ -42,7 +110,7 @@ impl WinRtWifiDirectAp {
         adv.SetIsAutonomousGroupOwnerEnabled(true)
             .map_err(|e| TransferError::WifiDirect(format!("启用 Autonomous GO 失败: {e}")))?;
         adv.SetListenStateDiscoverability(
-            WiFiDirectAdvertisementListenStateDiscoverability::Normal,
+            WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
         )
         .map_err(|e| TransferError::WifiDirect(format!("设置可发现性失败: {e}")))?;
 
@@ -91,6 +159,9 @@ impl WinRtWifiDirectAp {
         let ap = Self {
             publisher,
             status_token,
+            listener,
+            conn_token,
+            accepted_peers,
         };
 
         // Wait up to 4 seconds for Started state (or detect Aborted e.g. Mobile Hotspot conflict).
@@ -128,6 +199,12 @@ impl WinRtWifiDirectAp {
 
 impl Drop for WinRtWifiDirectAp {
     fn drop(&mut self) {
+        if let (Some(listener), Some(token)) = (&self.listener, self.conn_token) {
+            let _ = listener.RemoveConnectionRequested(token);
+        }
+        if let Ok(mut guard) = self.accepted_peers.lock() {
+            guard.clear();
+        }
         let _ = self.publisher.RemoveStatusChanged(self.status_token);
         let _ = self.publisher.Stop();
         info!("WinRT Wi-Fi Direct Autonomous GO stopped");
@@ -137,8 +214,55 @@ impl Drop for WinRtWifiDirectAp {
 /// Discovered host Wi-Fi Direct virtual adapter MAC & IPv4 addresses.
 #[derive(Debug, Clone, Default)]
 pub struct HostWifiDirectInfo {
+    pub adapter_desc: Option<String>,
     pub p2p_mac: Option<String>,
     pub ipv4_addrs: Vec<IpAddr>,
+    pub is_up: bool,
+}
+
+impl HostWifiDirectInfo {
+    #[must_use]
+    pub fn has_routable_ipv4(&self) -> bool {
+        self.ipv4_addrs
+            .iter()
+            .any(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_unspecified()))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WfdAdapterCandidate {
+    desc: String,
+    mac: Option<String>,
+    ipv4s: Vec<IpAddr>,
+    is_up: bool,
+}
+
+fn has_routable_v4(ipv4s: &[IpAddr]) -> bool {
+    ipv4s
+        .iter()
+        .any(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_unspecified()))
+}
+
+fn select_best_wfd_candidate(candidates: &[WfdAdapterCandidate]) -> Option<HostWifiDirectInfo> {
+    candidates
+        .iter()
+        .max_by_key(|c| {
+            let routable = has_routable_v4(&c.ipv4s);
+            let rank = if c.is_up && routable {
+                3u8
+            } else if c.is_up {
+                2u8
+            } else {
+                u8::from(c.desc.to_ascii_lowercase().contains("#2"))
+            };
+            (rank, c.mac.is_some())
+        })
+        .map(|best| HostWifiDirectInfo {
+            adapter_desc: Some(best.desc.clone()),
+            p2p_mac: best.mac.clone(),
+            ipv4_addrs: best.ipv4s.clone(),
+            is_up: best.is_up,
+        })
 }
 
 /// Probe whether the machine exposes a Wi-Fi or Microsoft Wi-Fi Direct Virtual Adapter.
@@ -158,11 +282,26 @@ pub async fn probe_wifi_direct_radio() -> (bool, Option<String>) {
     .unwrap_or_else(|e| (false, Some(format!("Wi-Fi Direct 探测异常: {e}"))))
 }
 
-/// Query `GetAdaptersAddresses` for `Microsoft Wi-Fi Direct Virtual Adapter` MAC and IPv4s,
-/// falling back to the physical WLAN MAC if the virtual adapter isn't enumerated yet.
+/// Wait briefly for the active SoftAP `Microsoft Wi-Fi Direct Virtual Adapter` to report `Up`
+/// with a non-link-local IPv4 address (e.g. `192.168.137.1`).
+pub async fn wait_for_active_adapter(timeout: Duration) -> HostWifiDirectInfo {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let info = tokio::task::spawn_blocking(query_wifi_direct_adapter)
+            .await
+            .unwrap_or_default();
+        if (info.is_up && info.has_routable_ipv4()) || tokio::time::Instant::now() >= deadline {
+            return info;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Query `GetAdaptersAddresses` for the best `Microsoft Wi-Fi Direct Virtual Adapter` candidate
+/// (preferring `Up` + non-link-local IPv4, then `#2`), falling back to the physical WLAN MAC if none exists.
 #[must_use]
 pub fn query_wifi_direct_adapter() -> HostWifiDirectInfo {
-    let mut out = HostWifiDirectInfo::default();
+    let mut candidates: Vec<WfdAdapterCandidate> = Vec::new();
     let mut wlan_mac: Option<String> = None;
 
     let mut size: u32 = 16 * 1024;
@@ -191,10 +330,10 @@ pub fn query_wifi_direct_adapter() -> HostWifiDirectInfo {
             )
         };
         if rc2 != 0 {
-            return out;
+            return HostWifiDirectInfo::default();
         }
     } else if rc != 0 {
-        return out;
+        return HostWifiDirectInfo::default();
     }
 
     let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
@@ -218,9 +357,7 @@ pub fn query_wifi_direct_adapter() -> HostWifiDirectInfo {
 
         let lower = desc.to_ascii_lowercase();
         if lower.contains("wi-fi direct virtual adapter") {
-            if out.p2p_mac.is_none() {
-                out.p2p_mac.clone_from(&mac);
-            }
+            let mut ipv4s = Vec::new();
             let mut uni = node.FirstUnicastAddress;
             while !uni.is_null() {
                 // SAFETY: unicast address list lives inside `buf`.
@@ -234,7 +371,7 @@ pub fn query_wifi_direct_adapter() -> HostWifiDirectInfo {
                         let sin = unsafe { sa.cast::<SOCKADDR_IN>().read_unaligned() };
                         // SAFETY: `sin_addr.S_un.S_un_b` holds the initialized 4 IPv4 octets.
                         let octets = unsafe { sin.sin_addr.S_un.S_un_b };
-                        out.ipv4_addrs.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                        ipv4s.push(IpAddr::V4(Ipv4Addr::new(
                             octets.s_b1,
                             octets.s_b2,
                             octets.s_b3,
@@ -244,6 +381,12 @@ pub fn query_wifi_direct_adapter() -> HostWifiDirectInfo {
                 }
                 uni = ua.Next;
             }
+            candidates.push(WfdAdapterCandidate {
+                desc,
+                mac,
+                ipv4s,
+                is_up: node.OperStatus == IfOperStatusUp,
+            });
         } else if (lower.contains("wi-fi") || lower.contains("wireless") || lower.contains("wlan"))
             && wlan_mac.is_none()
         {
@@ -253,10 +396,91 @@ pub fn query_wifi_direct_adapter() -> HostWifiDirectInfo {
         ptr = node.Next;
     }
 
-    if out.p2p_mac.is_none() {
-        out.p2p_mac = wlan_mac;
+    if let Some(best) = select_best_wfd_candidate(&candidates) {
+        return best;
     }
-    out
+
+    HostWifiDirectInfo {
+        p2p_mac: wlan_mac,
+        ..HostWifiDirectInfo::default()
+    }
+}
+
+/// Query ARP neighbor IPv4s in the same `/24` subnet as any non-link-local IPv4 in `go_ips`.
+#[must_use]
+pub fn query_arp_neighbors_on_subnet(go_ips: &[IpAddr]) -> Vec<String> {
+    let go_v4s: Vec<Ipv4Addr> = go_ips
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_unspecified() => Some(*v4),
+            _ => None,
+        })
+        .collect();
+    if go_v4s.is_empty() {
+        return Vec::new();
+    }
+
+    let mut size: u32 = 8 * 1024;
+    let mut buf: Vec<u64> = vec![0u64; (size as usize).div_ceil(std::mem::size_of::<u64>())];
+
+    // SAFETY: `buf` is 8-byte aligned (>= align_of::<MIB_IPNETTABLE>()) and bounded by `size`.
+    let mut rc = unsafe {
+        GetIpNetTable(
+            Some(buf.as_mut_ptr().cast::<MIB_IPNETTABLE>()),
+            &raw mut size,
+            false,
+        )
+    };
+    if rc == ERROR_INSUFFICIENT_BUFFER.0 {
+        buf.resize((size as usize).div_ceil(std::mem::size_of::<u64>()), 0);
+        // SAFETY: resized 8-byte-aligned buffer matches `size` reported by Windows.
+        rc = unsafe {
+            GetIpNetTable(
+                Some(buf.as_mut_ptr().cast::<MIB_IPNETTABLE>()),
+                &raw mut size,
+                false,
+            )
+        };
+    }
+    if rc != NO_ERROR.0 || (size as usize) < std::mem::size_of::<u32>() {
+        return Vec::new();
+    }
+
+    let byte_len = buf.len().saturating_mul(std::mem::size_of::<u64>());
+    let table_ptr = buf.as_ptr().cast::<MIB_IPNETTABLE>();
+    // SAFETY: `buf` is 8-byte aligned and holds at least `size_of::<u32>()` bytes for `dwNumEntries`.
+    let num_entries = unsafe { (*table_ptr).dwNumEntries } as usize;
+    let header_bytes = std::mem::offset_of!(MIB_IPNETTABLE, table);
+    let max_rows = byte_len
+        .saturating_sub(header_bytes)
+        .checked_div(std::mem::size_of::<MIB_IPNETROW_LH>())
+        .unwrap_or(0);
+    let count = num_entries.min(max_rows);
+    // SAFETY: `count` is clamped by the remaining buffer capacity.
+    let rows = unsafe { std::slice::from_raw_parts((*table_ptr).table.as_ptr(), count) };
+
+    let mut neighbors = BTreeSet::new();
+    for row in rows {
+        // SAFETY: `row.Anonymous.dwType` holds `MIB_IPNET_TYPE` (3=dynamic, 4=static).
+        let entry_type = unsafe { row.Anonymous.dwType };
+        if entry_type != 3 && entry_type != 4 {
+            continue;
+        }
+        let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+        let oct = ip.octets();
+        if oct[3] == 0 || oct[3] == 255 || ip.is_multicast() || ip.is_unspecified() {
+            continue;
+        }
+        let matches_subnet = go_v4s.iter().any(|go| {
+            let g = go.octets();
+            *go != ip && g[0] == oct[0] && g[1] == oct[1] && g[2] == oct[2]
+        });
+        if matches_subnet {
+            neighbors.insert(ip.to_string());
+        }
+    }
+
+    neighbors.into_iter().collect()
 }
 
 fn pwstr_to_string(ptr: *const u16) -> String {
@@ -270,5 +494,58 @@ fn pwstr_to_string(ptr: *const u16) -> String {
             len += 1;
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_up_routable_adapter_2_over_disconnected_adapter_1() {
+        let candidates = vec![
+            WfdAdapterCandidate {
+                desc: "Microsoft Wi-Fi Direct Virtual Adapter".to_owned(),
+                mac: Some("9e:12:21:a1:1f:6d".to_owned()),
+                ipv4s: vec![IpAddr::V4(Ipv4Addr::new(169, 254, 231, 239))],
+                is_up: false,
+            },
+            WfdAdapterCandidate {
+                desc: "Microsoft Wi-Fi Direct Virtual Adapter #2".to_owned(),
+                mac: Some("92:12:21:a1:1f:6d".to_owned()),
+                ipv4s: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 137, 1))],
+                is_up: true,
+            },
+        ];
+
+        let selected = select_best_wfd_candidate(&candidates).expect("candidate");
+        assert_eq!(
+            selected.adapter_desc.as_deref(),
+            Some("Microsoft Wi-Fi Direct Virtual Adapter #2")
+        );
+        assert_eq!(selected.p2p_mac.as_deref(), Some("92:12:21:a1:1f:6d"));
+        assert!(selected.is_up);
+        assert!(selected.has_routable_ipv4());
+    }
+
+    #[test]
+    fn falls_back_to_adapter_2_when_both_disconnected() {
+        let candidates = vec![
+            WfdAdapterCandidate {
+                desc: "Microsoft Wi-Fi Direct Virtual Adapter".to_owned(),
+                mac: Some("9e:12:21:a1:1f:6d".to_owned()),
+                ipv4s: vec![IpAddr::V4(Ipv4Addr::new(169, 254, 231, 239))],
+                is_up: false,
+            },
+            WfdAdapterCandidate {
+                desc: "Microsoft Wi-Fi Direct Virtual Adapter #2".to_owned(),
+                mac: Some("92:12:21:a1:1f:6d".to_owned()),
+                ipv4s: vec![IpAddr::V4(Ipv4Addr::new(169, 254, 142, 204))],
+                is_up: false,
+            },
+        ];
+
+        let selected = select_best_wfd_candidate(&candidates).expect("candidate");
+        assert_eq!(selected.p2p_mac.as_deref(), Some("92:12:21:a1:1f:6d"));
     }
 }
