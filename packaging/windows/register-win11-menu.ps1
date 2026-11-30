@@ -10,9 +10,27 @@ if ([string]::IsNullOrWhiteSpace($BinDir)) {
         $candidates += (Join-Path $env:CARGO_TARGET_DIR "release")
         $candidates += (Join-Path $env:CARGO_TARGET_DIR "debug")
     }
-    $candidates += (Join-Path $PSScriptRoot "..\..\target\release")
-    $candidates += (Join-Path $PSScriptRoot "..\..\target\debug")
+    $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+    $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
+    if ($cargoCmd) {
+        Push-Location $repoRoot
+        try {
+            $metaRaw = & $cargoCmd.Source metadata --no-deps --format-version 1 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($metaRaw)) {
+                $meta = $metaRaw | ConvertFrom-Json
+                if (-not [string]::IsNullOrWhiteSpace($meta.target_directory)) {
+                    $candidates += (Join-Path $meta.target_directory "release")
+                    $candidates += (Join-Path $meta.target_directory "debug")
+                }
+            }
+        } catch {} finally {
+            Pop-Location
+        }
+    }
+    $candidates += (Join-Path $repoRoot "target\release")
+    $candidates += (Join-Path $repoRoot "target\debug")
 
+    $candidates = $candidates | Select-Object -Unique
     $resolved = $candidates | Where-Object { Test-Path (Join-Path $_ "zenshare_shell_ext.dll") } | Select-Object -First 1
     if ($resolved) {
         $BinDir = $resolved
