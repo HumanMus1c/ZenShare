@@ -91,6 +91,15 @@ enum Commands {
         #[command(subcommand)]
         action: FirewallAction,
     },
+    /// Temporarily broadcast a WinRT Wi-Fi Direct Legacy SoftAP for air-interface diagnostics
+    WfdProbe {
+        #[arg(long, default_value_t = 12, help = "Seconds to hold the SoftAP open")]
+        secs: u64,
+        #[arg(long, default_value = "DIRECT-ZZ-P2PIE3", help = "SoftAP SSID")]
+        ssid: String,
+        #[arg(long, default_value = "Test1234", help = "SoftAP WPA2 passphrase")]
+        psk: String,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -188,6 +197,7 @@ async fn run(command: Commands, source: DeviceSource) -> Result<()> {
         } => handle_send(source, paths, to, direct, wait_secs).await?,
         Commands::ContextMenu { action } => handle_context_menu(action)?,
         Commands::Firewall { action } => handle_firewall(action)?,
+        Commands::WfdProbe { secs, ssid, psk } => handle_wfd_probe(secs, &ssid, &psk).await?,
     }
     Ok(())
 }
@@ -657,4 +667,36 @@ fn handle_firewall(action: FirewallAction) -> Result<()> {
         },
     }
     Ok(())
+}
+
+async fn handle_wfd_probe(secs: u64, ssid: &str, psk: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use zenshare_transport::windows_wfd::{
+            WinRtWifiDirectAp, list_wifi_adapters, wait_for_active_adapter_diff,
+        };
+
+        let before = list_wifi_adapters();
+        let ap = WinRtWifiDirectAp::start(ssid, psk)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let info = wait_for_active_adapter_diff(&before, Duration::from_secs(3)).await;
+        let (status, actual_ssid_opt) = ap.status_snapshot();
+        let (cred_ssid, _cred_psk) = ap.active_credentials();
+        println!("WFD publisher status: {status}");
+        println!("WFD active SSID:      {cred_ssid} (snapshot={actual_ssid_opt:?})");
+        println!("WFD P2P IE attached:  {}", ap.p2p_ie_attached());
+        println!("WFD adapter desc:     {:?}", info.adapter_desc);
+        println!("WFD GO BSSID MAC:     {:?}", info.p2p_mac);
+        println!("WFD Device MAC:       {:?}", info.p2p_device_mac);
+        println!("WFD IPv4s:            {:?}", info.ipv4_addrs);
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        drop(ap);
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (secs, ssid, psk);
+        bail!("wfd-probe is Windows-only")
+    }
 }
