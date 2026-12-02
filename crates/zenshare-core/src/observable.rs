@@ -3,11 +3,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
-use zenshare_mta::{RadioStatus, ScanHealth};
+use zenshare_mta::{RadioStatus, ReceiveHealth, ScanHealth};
 
 use crate::config::Config;
 use crate::history::TransferRecord;
-use crate::model::{ActiveTransfer, AppSnapshot, AppStatus, PeerRecord, PendingSendIntent};
+use crate::model::{
+    ActiveTransfer, AppSnapshot, AppStatus, IncomingTransferPrompt, PeerRecord, PendingSendIntent,
+};
 
 /// Single authoritative observable snapshot held in-process and watched by UI & tray.
 pub struct ObservableState {
@@ -22,12 +24,14 @@ impl ObservableState {
             status: AppStatus {
                 app_version,
                 scan: ScanHealth::Idle,
+                receive: ReceiveHealth::Idle,
                 radio: RadioStatus::default(),
                 launch_at_login: config.launch_at_login,
                 show_in_tray: config.show_in_tray,
             },
             peers: Vec::new(),
             pending_intent: None,
+            incoming_prompt: None,
             active_transfer: None,
             history,
             config,
@@ -75,6 +79,26 @@ impl ObservableState {
             }
             snap.status.scan = scan;
             snap.status.radio = radio;
+            true
+        });
+    }
+
+    pub fn set_receive_health(&self, receive: ReceiveHealth) {
+        self.update(|snap| {
+            if snap.status.receive == receive {
+                return false;
+            }
+            snap.status.receive = receive;
+            true
+        });
+    }
+
+    pub fn set_incoming_prompt(&self, prompt: Option<IncomingTransferPrompt>) {
+        self.update(|snap| {
+            if snap.incoming_prompt == prompt {
+                return false;
+            }
+            snap.incoming_prompt = prompt;
             true
         });
     }

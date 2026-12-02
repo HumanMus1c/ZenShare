@@ -99,6 +99,8 @@ pub struct Config {
     pub show_in_tray: bool,
     pub prefer_5ghz: bool,
     pub auto_scan_on_open: bool,
+    pub receive_enabled: bool,
+    pub auto_accept: bool,
     pub save_dir: Option<PathBuf>,
 }
 
@@ -113,8 +115,22 @@ impl Default for Config {
             show_in_tray: true,
             prefer_5ghz: true,
             auto_scan_on_open: true,
+            receive_enabled: true,
+            auto_accept: false,
             save_dir: None,
         }
+    }
+}
+
+impl Config {
+    /// Resolve the effective directory for incoming files (`save_dir` → `~/Downloads/ZenShare` → `%TEMP%\ZenShare`).
+    #[must_use]
+    pub fn effective_save_dir(&self) -> PathBuf {
+        self.save_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| paths::default_downloads_dir().ok())
+            .unwrap_or_else(|| std::env::temp_dir().join("ZenShare"))
     }
 }
 

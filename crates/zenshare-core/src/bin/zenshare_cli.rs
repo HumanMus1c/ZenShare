@@ -24,7 +24,7 @@ use zenshare_core::orchestrator::Orchestrator;
 use zenshare_core::paths;
 use zenshare_core::wake_pipe::{self, WakeCommand};
 use zenshare_mta::ble::format_ble_mac;
-use zenshare_mta::{PeerPresence, TransferPhase};
+use zenshare_mta::{PeerPresence, ReceiveHealth, TransferPhase};
 use zenshare_transport::ProtocolAdapter;
 use zenshare_transport::mock::MockMtaAdapter;
 
@@ -81,6 +81,21 @@ enum Commands {
         )]
         wait_secs: u64,
     },
+    /// Listen as an MTA receiver (BLE GATT + Wi-Fi Direct STA + HTTPS/WSS download)
+    Receive {
+        #[arg(long, help = "Directory to save received files")]
+        save_dir: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Automatically accept incoming transfers without prompting"
+        )]
+        auto_accept: bool,
+        #[arg(
+            long,
+            help = "Trigger one scripted incoming transfer when running with --mock"
+        )]
+        simulate_mock: bool,
+    },
     /// Install, uninstall, or inspect Windows Explorer right-click & SendTo integration
     ContextMenu {
         #[command(subcommand)]
@@ -131,6 +146,8 @@ struct DiagReport {
     app_running: bool,
     bluetooth_available: bool,
     bluetooth_detail: Option<String>,
+    ble_peripheral_supported: bool,
+    ble_peripheral_detail: Option<String>,
     wifi_direct_available: bool,
     wifi_direct_detail: Option<String>,
     p2p_mac: Option<String>,
@@ -195,6 +212,11 @@ async fn run(command: Commands, source: DeviceSource) -> Result<()> {
             direct,
             wait_secs,
         } => handle_send(source, paths, to, direct, wait_secs).await?,
+        Commands::Receive {
+            save_dir,
+            auto_accept,
+            simulate_mock,
+        } => handle_receive(source, save_dir, auto_accept, simulate_mock).await?,
         Commands::ContextMenu { action } => handle_context_menu(action)?,
         Commands::Firewall { action } => handle_firewall(action)?,
         Commands::WfdProbe { secs, ssid, psk } => handle_wfd_probe(secs, &ssid, &psk).await?,
@@ -257,6 +279,8 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
         app_running: running,
         bluetooth_available: radio.bluetooth_available,
         bluetooth_detail: radio.bluetooth_detail,
+        ble_peripheral_supported: radio.ble_peripheral_supported,
+        ble_peripheral_detail: radio.ble_peripheral_detail,
         wifi_direct_available: radio.wifi_direct_available,
         wifi_direct_detail: radio.wifi_direct_detail,
         p2p_mac,
@@ -293,6 +317,14 @@ fn print_diag_report(report: &DiagReport) {
         report.bluetooth_available,
         report
             .bluetooth_detail
+            .as_deref()
+            .map_or(String::new(), |d| format!("({d})"))
+    );
+    println!(
+        "BLE Peripheral Role:   {} {}",
+        report.ble_peripheral_supported,
+        report
+            .ble_peripheral_detail
             .as_deref()
             .map_or(String::new(), |d| format!("({d})"))
     );
@@ -590,6 +622,164 @@ async fn handle_send_direct(
     Ok(())
 }
 
+async fn prompt_cli_accept(
+    sender_name: String,
+    file_name: String,
+    file_count: usize,
+    total_bytes: u64,
+    text_preview: Option<String>,
+) -> bool {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        if let Some(txt) = text_preview {
+            println!("Incoming text from {sender_name}: {txt}");
+        } else {
+            println!(
+                "Incoming transfer from {sender_name}: {file_name} ({file_count} files, {})",
+                format_bytes(total_bytes)
+            );
+        }
+        print!("Accept? [Y/n]: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return false;
+        }
+        let trimmed = line.trim().to_ascii_lowercase();
+        trimmed.is_empty() || trimmed == "y" || trimmed == "yes"
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn handle_receive(
+    source: DeviceSource,
+    save_dir: Option<PathBuf>,
+    auto_accept: bool,
+    simulate_mock: bool,
+) -> Result<()> {
+    let adapter = build_adapter(source);
+    let (mut cfg, cfg_file) = ConfigFile::load_or_default()?;
+    cfg.auto_scan_on_open = false;
+    cfg.receive_enabled = true;
+    cfg.auto_accept = auto_accept;
+    if let Some(dir) = save_dir {
+        cfg.save_dir = Some(dir);
+    }
+    let effective_dir = cfg.effective_save_dir();
+
+    let mem = RememberedDeviceStore::load_or_default()?;
+    let hist = TransferHistoryStore::load_or_default()?;
+    let version = if source.is_mock() {
+        format!("{}-mock", env!("CARGO_PKG_VERSION"))
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
+    };
+    let obs = Arc::new(ObservableState::new(
+        version,
+        cfg.clone(),
+        hist.records().to_vec(),
+    ));
+    let orch = Orchestrator::new(adapter, Arc::clone(&obs), cfg, cfg_file, mem, hist, None);
+    orch.set_receiving(true).await;
+
+    if let ReceiveHealth::Unavailable { reason } = obs.snapshot().status.receive {
+        bail!("receiver unavailable: {reason}");
+    }
+
+    println!(
+        "Listening for incoming MTA transfers (save_dir={}, auto_accept={auto_accept}). Press Ctrl+C to stop.",
+        effective_dir.display()
+    );
+
+    if simulate_mock {
+        orch.trigger_mock_incoming()
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+
+    run_receive_loop(&orch, &obs, &effective_dir, auto_accept, simulate_mock).await
+}
+
+async fn run_receive_loop(
+    orch: &Orchestrator,
+    obs: &Arc<ObservableState>,
+    effective_dir: &std::path::Path,
+    auto_accept: bool,
+    simulate_mock: bool,
+) -> Result<()> {
+    let mut rx = obs.subscribe();
+    let mut handled_prompt_id: Option<u64> = None;
+    let mut last_phase = String::new();
+
+    loop {
+        let snap = rx.borrow().clone();
+        if let Some(prompt) = snap.incoming_prompt
+            && handled_prompt_id != Some(prompt.id)
+        {
+            handled_prompt_id = Some(prompt.id);
+            let accepted = if auto_accept {
+                true
+            } else {
+                prompt_cli_accept(
+                    prompt.sender_name,
+                    prompt.file_name,
+                    prompt.file_count,
+                    prompt.total_bytes,
+                    prompt.text_preview,
+                )
+                .await
+            };
+            orch.respond_incoming_transfer(prompt.id, accepted).await;
+        }
+
+        if let Some(active) = snap.active_transfer {
+            let phase_name = format!("{:?}", active.phase);
+            if phase_name != last_phase || active.phase == TransferPhase::Transferring {
+                println!(
+                    "[{}] {} · {} / {}",
+                    phase_name,
+                    active.peer_name,
+                    format_bytes(active.bytes_sent),
+                    format_bytes(active.total_bytes)
+                );
+                last_phase = phase_name;
+            }
+            if active.phase.is_terminal() {
+                if let TransferPhase::Failed { message } = &active.phase {
+                    println!("Receive finished with error: {message}");
+                } else {
+                    println!(
+                        "Receive finished: {:?} (saved in {})",
+                        active.phase,
+                        effective_dir.display()
+                    );
+                }
+                if simulate_mock {
+                    orch.stop_receiver().await;
+                    if let TransferPhase::Failed { message } = active.phase {
+                        bail!("{message}");
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nStopping receiver...");
+                orch.stop_receiver().await;
+                return Ok(());
+            }
+            res = rx.changed() => {
+                if res.is_err() {
+                    orch.stop_receiver().await;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 fn handle_context_menu(action: ContextMenuAction) -> Result<()> {
     match action {
         ContextMenuAction::Install => {
@@ -685,7 +875,6 @@ async fn handle_wfd_probe(secs: u64, ssid: &str, psk: &str) -> Result<()> {
         let (cred_ssid, _cred_psk) = ap.active_credentials();
         println!("WFD publisher status: {status}");
         println!("WFD active SSID:      {cred_ssid} (snapshot={actual_ssid_opt:?})");
-        println!("WFD P2P IE attached:  {}", ap.p2p_ie_attached());
         println!("WFD adapter desc:     {:?}", info.adapter_desc);
         println!("WFD GO BSSID MAC:     {:?}", info.p2p_mac);
         println!("WFD Device MAC:       {:?}", info.p2p_device_mac);

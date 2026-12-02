@@ -12,7 +12,7 @@ use gpui_kit::{
     px, rgb,
 };
 use zenshare_core::model::PeerRecord;
-use zenshare_mta::{PeerPresence, ScanHealth};
+use zenshare_mta::{PeerPresence, ReceiveHealth, ScanHealth};
 
 use crate::i18n::brand_accent_rgb;
 use crate::theme::Theme;
@@ -46,7 +46,8 @@ pub fn render(
         .pb(px(16.0))
         .flex()
         .flex_col()
-        .gap(px(12.0));
+        .gap(px(12.0))
+        .child(render_receiver_strip(root, cx));
 
     if let Some(warning) = radio_warning(root) {
         content = content.child(warning_banner(warning, None, cx));
@@ -111,6 +112,102 @@ pub fn render(
     }
 
     content
+}
+
+fn render_receiver_strip(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
+    let listening = matches!(root.status.receive, ReceiveHealth::Listening);
+    let (dot_color, title, sub) = match &root.status.receive {
+        ReceiveHealth::Listening => (
+            Theme::success(),
+            "本机可被手机发现（等待接收）".to_owned(),
+            format!("保存目录：{}", root.config.effective_save_dir().display()),
+        ),
+        ReceiveHealth::Idle => (
+            Theme::text_muted(cx),
+            "接收通道已暂停".to_owned(),
+            "开启后，小米/OPPO/vivo 等手机可在系统分享页发现此电脑".to_owned(),
+        ),
+        ReceiveHealth::Unavailable { reason } => (
+            Theme::warning(),
+            "当前蓝牙不支持被手机发现".to_owned(),
+            reason.clone(),
+        ),
+    };
+
+    let row = div()
+        .p(px(10.0))
+        .rounded_xl()
+        .bg(Theme::bg_card(cx))
+        .border_1()
+        .border_color(Theme::border_card(cx))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Theme::text_primary(cx))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(Theme::text_muted(cx))
+                                .child(sub),
+                        ),
+                ),
+        );
+
+    let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+    if root.status.is_mock() && listening {
+        actions = actions.child(
+            Button::new("btn-mock-incoming")
+                .outline()
+                .small()
+                .label("模拟接收")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.trigger_mock_incoming(cx);
+                })),
+        );
+    }
+    actions = actions.child(
+        Button::new("btn-toggle-receive")
+            .outline()
+            .small()
+            .label(if listening {
+                "暂停接收"
+            } else {
+                "开启接收"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_receiving(cx);
+            })),
+    );
+    row.child(actions)
 }
 
 fn warning_banner(message: String, action: Option<AnyElement>, cx: &App) -> impl IntoElement {

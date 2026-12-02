@@ -12,4 +12,6 @@ pub mod types;
 pub mod ws;
 
 pub use brand::OemBrand;
-pub use types::{PeerPresence, ProtocolKind, RadioStatus, ScanHealth, TransferPhase};
+pub use types::{
+    PeerPresence, ProtocolKind, RadioStatus, ReceiveHealth, ScanHealth, TransferPhase,
+};

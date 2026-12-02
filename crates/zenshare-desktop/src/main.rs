@@ -32,11 +32,11 @@ use tracing::{error, info, warn};
 use zenshare_core::config::{Config, ConfigFile, LogLevel};
 use zenshare_core::device_memory::RememberedDeviceStore;
 use zenshare_core::device_source::{DeviceSource, MOCK_VERSION_SUFFIX};
-use zenshare_core::history::TransferHistoryStore;
+use zenshare_core::history::{TransferDirection, TransferHistoryStore};
 use zenshare_core::intent_batcher::IntentBatcher;
 use zenshare_core::model::format_bytes;
 use zenshare_core::observable::ObservableState;
-use zenshare_core::orchestrator::{Orchestrator, TransferCompletionHook};
+use zenshare_core::orchestrator::{IncomingOfferHook, Orchestrator, TransferCompletionHook};
 use zenshare_core::single_instance::{self, InstanceError};
 use zenshare_core::wake_pipe::{self, WakeCommand};
 use zenshare_mta::TransferPhase;
@@ -110,11 +110,26 @@ fn build_completion_hook() -> TransferCompletionHook {
     Arc::new(|transfer| {
         #[cfg(target_os = "windows")]
         {
-            let title = match &transfer.phase {
-                TransferPhase::Completed => format!("已发送至 {}", transfer.peer_name),
-                TransferPhase::Rejected => format!("{} 拒绝接收", transfer.peer_name),
-                TransferPhase::Cancelled => "传输已取消".to_owned(),
-                TransferPhase::Failed { .. } => format!("发送至 {} 失败", transfer.peer_name),
+            let title = match (transfer.direction, &transfer.phase) {
+                (TransferDirection::Send, TransferPhase::Completed) => {
+                    format!("已发送至 {}", transfer.peer_name)
+                }
+                (TransferDirection::Send, TransferPhase::Rejected) => {
+                    format!("{} 拒绝接收", transfer.peer_name)
+                }
+                (TransferDirection::Send, TransferPhase::Failed { .. }) => {
+                    format!("发送至 {} 失败", transfer.peer_name)
+                }
+                (TransferDirection::Receive, TransferPhase::Completed) => {
+                    format!("已接收来自 {}", transfer.peer_name)
+                }
+                (TransferDirection::Receive, TransferPhase::Rejected) => {
+                    format!("已拒绝来自 {} 的文件", transfer.peer_name)
+                }
+                (TransferDirection::Receive, TransferPhase::Failed { .. }) => {
+                    format!("接收来自 {} 失败", transfer.peer_name)
+                }
+                (_, TransferPhase::Cancelled) => "传输已取消".to_owned(),
                 _ => return,
             };
             let body = match &transfer.phase {
@@ -131,8 +146,37 @@ fn build_completion_hook() -> TransferCompletionHook {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (transfer, format_bytes(0));
+            let _ = (transfer, TransferDirection::Send, format_bytes(0));
         }
+    })
+}
+
+fn build_incoming_hook(app_tx: mpsc::UnboundedSender<AppEvent>) -> IncomingOfferHook {
+    Arc::new(move |prompt| {
+        let _ = app_tx.send(AppEvent::OpenWindow { quick_send: false });
+        #[cfg(target_os = "windows")]
+        {
+            let title = format!("收到来自 {} 的文件", prompt.sender_name);
+            let body = if let Some(text) = &prompt.text_preview {
+                text.clone()
+            } else if prompt.file_count > 1 {
+                format!(
+                    "{} 等 {} 个文件 ({}) · 请在 ZenShare 窗口确认接收",
+                    prompt.file_name,
+                    prompt.file_count,
+                    format_bytes(prompt.total_bytes)
+                )
+            } else {
+                format!(
+                    "{} ({}) · 请在 ZenShare 窗口确认接收",
+                    prompt.file_name,
+                    format_bytes(prompt.total_bytes)
+                )
+            };
+            tray_windows::show_balloon(&title, &body);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (prompt, format_bytes(0));
     })
 }
 
@@ -226,9 +270,8 @@ fn spawn_background_services(
     initial_paths: Vec<PathBuf>,
     show_in_tray: bool,
     demo: bool,
-) -> mpsc::UnboundedReceiver<AppEvent> {
-    let (app_tx, app_rx) = mpsc::unbounded_channel::<AppEvent>();
-
+    app_tx: mpsc::UnboundedSender<AppEvent>,
+) {
     let batcher = {
         let _guard = runtime.enter();
         let obs_intent = Arc::clone(observable);
@@ -307,9 +350,7 @@ fn spawn_background_services(
         });
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = (show_in_tray, demo, orchestrator);
-
-    app_rx
+    let _ = (show_in_tray, demo, orchestrator, app_tx);
 }
 
 fn install_window_close_handler(
@@ -374,7 +415,10 @@ fn spawn_app_event_loop(
                     }
                 }
                 AppEvent::Quit => {
-                    rt.block_on(orchestrator.stop_discovery());
+                    rt.block_on(async {
+                        orchestrator.stop_discovery().await;
+                        orchestrator.stop_receiver().await;
+                    });
                     #[cfg(target_os = "windows")]
                     tray_windows::shutdown();
                     cx.update(|cx| cx.quit());
@@ -478,6 +522,7 @@ fn main() -> Result<()> {
         .build()?;
     let rt_handle = runtime.handle().clone();
 
+    let (app_tx, app_rx) = mpsc::unbounded_channel::<AppEvent>();
     let orchestrator = Orchestrator::new(
         build_adapter(demo),
         Arc::clone(&observable),
@@ -486,7 +531,8 @@ fn main() -> Result<()> {
         stores.remembered,
         stores.history,
         Some(build_completion_hook()),
-    );
+    )
+    .with_incoming_hook(build_incoming_hook(app_tx.clone()));
     runtime.block_on(orchestrator.start_background_tasks());
 
     let has_initial_paths = !parsed.paths.is_empty();
@@ -498,13 +544,14 @@ fn main() -> Result<()> {
     };
     let initial_appearance = stores.config.appearance;
     let initial_quick_send = parsed.quick_send_flag || has_initial_paths;
-    let app_rx = spawn_background_services(
+    spawn_background_services(
         &runtime,
         &orchestrator,
         &observable,
         parsed.paths,
         stores.config.show_in_tray,
         demo,
+        app_tx,
     );
 
     gpui_kit::application()

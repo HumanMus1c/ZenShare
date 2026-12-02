@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use zenshare_mta::archive::ExtractedFile;
 use zenshare_mta::{OemBrand, ProtocolKind, TransferPhase};
 
 /// Live sighting of a nearby peer emitted by a [`ProtocolAdapter`].
@@ -30,8 +31,10 @@ pub struct LivePeer {
 pub struct RadioCheck {
     pub bluetooth_available: bool,
     pub wifi_direct_available: bool,
+    pub ble_peripheral_supported: bool,
     pub bluetooth_detail: Option<String>,
     pub wifi_direct_detail: Option<String>,
+    pub ble_peripheral_detail: Option<String>,
 }
 
 /// Cooperative cancellation token for an in-flight transfer.
@@ -115,9 +118,86 @@ impl Drop for DiscoveryHandle {
     }
 }
 
+/// Configuration passed to [`ProtocolAdapter::start_receiver`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverConfig {
+    pub local_device_name: String,
+    pub prefer_5ghz: bool,
+    pub save_dir: PathBuf,
+    pub auto_accept: bool,
+}
+
+/// Interactive incoming transfer prompt emitted to the core orchestrator / UI.
+#[derive(Debug)]
+pub struct IncomingTransferOffer {
+    pub id: u64,
+    pub sender_name: String,
+    pub file_name: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub text_content: Option<String>,
+    pub cancel: TransferCancelToken,
+    pub decision_tx: oneshot::Sender<bool>,
+}
+
+/// Lifecycle events emitted by a running passive receiver.
+#[derive(Debug)]
+pub enum ReceiverEvent {
+    Offer(IncomingTransferOffer),
+    TransferStarted {
+        id: u64,
+        sender_name: String,
+        file_name: String,
+        file_count: usize,
+        total_bytes: u64,
+        cancel: TransferCancelToken,
+    },
+    Progress {
+        id: u64,
+        phase: TransferPhase,
+        bytes_received: u64,
+        total_bytes: u64,
+    },
+    TransferFinished {
+        id: u64,
+        sender_name: String,
+        saved_files: Vec<ExtractedFile>,
+        text_content: Option<String>,
+        total_bytes: u64,
+        result: Result<(), TransferError>,
+    },
+    ReceiverError(String),
+}
+
+/// Handle controlling a running passive receiver (stops advertising/server on drop).
+pub struct ReceiverHandle {
+    stop_tx: Option<oneshot::Sender<()>>,
+}
+
+impl ReceiverHandle {
+    #[must_use]
+    pub fn new(stop_tx: oneshot::Sender<()>) -> Self {
+        Self {
+            stop_tx: Some(stop_tx),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for ReceiverHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Pluggable discovery + send transport (MTA WinRT, Mock, future LAN/Huawei).
+/// Pluggable discovery + send + receive transport (MTA WinRT, Mock, future LAN/Huawei).
 pub trait ProtocolAdapter: Send + Sync {
     fn kind(&self) -> ProtocolKind;
 
@@ -137,4 +217,16 @@ pub trait ProtocolAdapter: Send + Sync {
         cancel: TransferCancelToken,
         events_tx: mpsc::UnboundedSender<TransferEvent>,
     ) -> BoxFuture<'_, Result<TransferOutcomeInfo, TransferError>>;
+
+    fn start_receiver(
+        &self,
+        _config: ReceiverConfig,
+        _events_tx: mpsc::UnboundedSender<ReceiverEvent>,
+    ) -> BoxFuture<'_, Result<ReceiverHandle, String>> {
+        Box::pin(async move { Err("此传输协议暂不支持接收文件".to_owned()) })
+    }
+
+    fn trigger_mock_incoming(&self) -> Result<(), String> {
+        Err("not in mock mode".to_owned())
+    }
 }

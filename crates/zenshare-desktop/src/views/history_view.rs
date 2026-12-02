@@ -6,7 +6,7 @@ use gpui_kit::{
     App, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px, rgb,
 };
-use zenshare_core::history::{TransferOutcome, TransferRecord};
+use zenshare_core::history::{TransferDirection, TransferOutcome, TransferRecord};
 use zenshare_core::model::format_bytes;
 
 use crate::i18n::brand_accent_rgb;
@@ -67,7 +67,14 @@ pub fn render(root: &ZenShareRoot, cx: &App) -> impl IntoElement {
 fn render_record(rec: &TransferRecord, cx: &App) -> impl IntoElement {
     let (status_text, status_color) = match &rec.outcome {
         TransferOutcome::Completed => ("已完成".to_owned(), Theme::success()),
-        TransferOutcome::Rejected => ("对方拒绝".to_owned(), Theme::warning()),
+        TransferOutcome::Rejected => (
+            if rec.direction == TransferDirection::Receive {
+                "已拒绝".to_owned()
+            } else {
+                "对方拒绝".to_owned()
+            },
+            Theme::warning(),
+        ),
         TransferOutcome::Cancelled => ("已取消".to_owned(), Theme::text_muted(cx)),
         TransferOutcome::Failed { message } => (format!("失败: {message}"), Theme::danger()),
     };
@@ -82,8 +89,12 @@ fn render_record(rec: &TransferRecord, cx: &App) -> impl IntoElement {
     } else {
         primary_file
     };
+    let dir_arrow = match rec.direction {
+        TransferDirection::Send => "→",
+        TransferDirection::Receive => "←",
+    };
     let sub = format!(
-        "→ {} ({}) · {}",
+        "{dir_arrow} {} ({}) · {}",
         rec.peer_name,
         rec.peer_brand.display_name(),
         format_bytes(rec.total_bytes)

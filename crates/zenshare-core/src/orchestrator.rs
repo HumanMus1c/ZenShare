@@ -1,25 +1,27 @@
 //! Application orchestrator owning device discovery, device memory, transfer queue, and history.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{debug, info, warn};
 use zenshare_mta::archive::collect_zip_inputs;
-use zenshare_mta::{RadioStatus, ScanHealth, TransferPhase};
+use zenshare_mta::{OemBrand, RadioStatus, ReceiveHealth, ScanHealth, TransferPhase};
 use zenshare_transport::{
-    DiscoveryHandle, LivePeer, ProtocolAdapter, RadioCheck, TransferCancelToken, TransferError,
-    TransferEvent,
+    DiscoveryHandle, LivePeer, ProtocolAdapter, RadioCheck, ReceiverConfig, ReceiverEvent,
+    ReceiverHandle, TransferCancelToken, TransferError, TransferEvent,
 };
 
 use crate::config::{Config, ConfigFile};
 use crate::device_memory::RememberedDeviceStore;
 use crate::device_merge::merge_peers;
 use crate::history::{TransferDirection, TransferHistoryStore, TransferOutcome, TransferRecord};
-use crate::model::{ActiveTransfer, ConfigCommandError, TransferCommandError};
+use crate::model::{
+    ActiveTransfer, ConfigCommandError, IncomingTransferPrompt, TransferCommandError,
+};
 use crate::observable::ObservableState;
 
 const PEER_STALE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -34,8 +36,10 @@ fn to_radio_status(check: RadioCheck) -> RadioStatus {
     RadioStatus {
         bluetooth_available: check.bluetooth_available,
         wifi_direct_available: check.wifi_direct_available,
+        ble_peripheral_supported: check.ble_peripheral_supported,
         bluetooth_detail: check.bluetooth_detail,
         wifi_direct_detail: check.wifi_direct_detail,
+        ble_peripheral_detail: check.ble_peripheral_detail,
     }
 }
 
@@ -109,6 +113,9 @@ fn spawn_progress_tracker(
 /// Callback invoked when a transfer reaches a terminal state (e.g. desktop toast notification).
 pub type TransferCompletionHook = Arc<dyn Fn(&ActiveTransfer) + Send + Sync>;
 
+/// Callback invoked when a nearby phone offers an incoming transfer requiring user action.
+pub type IncomingOfferHook = Arc<dyn Fn(&IncomingTransferPrompt) + Send + Sync>;
+
 struct InnerState {
     config: Config,
     config_file: ConfigFile,
@@ -116,7 +123,10 @@ struct InnerState {
     history: TransferHistoryStore,
     live_peers: HashMap<String, LivePeer>,
     discovery_handle: Option<DiscoveryHandle>,
+    receiver_handle: Option<ReceiverHandle>,
     running_transfer: Option<RunningTransfer>,
+    pending_offer: Option<(u64, oneshot::Sender<bool>)>,
+    incoming_cancel: Option<(u64, TransferCancelToken)>,
     next_transfer_id: AtomicU64,
 }
 
@@ -127,6 +137,7 @@ pub struct Orchestrator {
     observable: Arc<ObservableState>,
     inner: Arc<Mutex<InnerState>>,
     on_complete: Option<TransferCompletionHook>,
+    on_incoming: Option<IncomingOfferHook>,
 }
 
 impl Orchestrator {
@@ -150,22 +161,40 @@ impl Orchestrator {
                 history,
                 live_peers: HashMap::new(),
                 discovery_handle: None,
+                receiver_handle: None,
                 running_transfer: None,
+                pending_offer: None,
+                incoming_cancel: None,
                 next_transfer_id: AtomicU64::new(1),
             })),
             on_complete,
+            on_incoming: None,
         }
     }
 
-    /// Start periodic radio probing, stale-peer sweeping, and (if configured) auto-scanning.
+    #[must_use]
+    pub fn with_incoming_hook(mut self, hook: IncomingOfferHook) -> Self {
+        self.on_incoming = Some(hook);
+        self
+    }
+
+    /// Start periodic radio probing, stale-peer sweeping, and (if configured) auto-scanning & receiving.
     pub async fn start_background_tasks(&self) {
         let radio = to_radio_status(self.adapter.probe_radios().await);
-        let auto_scan = self.inner.lock().await.config.auto_scan_on_open;
+        let (auto_scan, receive_enabled) = {
+            let guard = self.inner.lock().await;
+            (guard.config.auto_scan_on_open, guard.config.receive_enabled)
+        };
         self.observable.set_scan_and_radio(ScanHealth::Idle, radio);
         self.publish_merged_peers().await;
 
         if auto_scan {
             self.set_scanning(true).await;
+        }
+        if receive_enabled {
+            self.set_receiving(true).await;
+        } else {
+            self.observable.set_receive_health(ReceiveHealth::Idle);
         }
 
         let this = self.clone();
@@ -176,6 +205,70 @@ impl Orchestrator {
                 this.sweep_stale_and_publish().await;
             }
         });
+    }
+
+    /// Start or restart passive BLE GATT receiving according to current config.
+    pub async fn set_receiving(&self, enabled: bool) {
+        let rx_cfg = {
+            let mut guard = self.inner.lock().await;
+            guard.receiver_handle = None;
+            guard.pending_offer = None;
+            if !enabled {
+                drop(guard);
+                self.observable.set_incoming_prompt(None);
+                self.observable.set_receive_health(ReceiveHealth::Idle);
+                return;
+            }
+            ReceiverConfig {
+                local_device_name: guard.config.device_name.clone(),
+                prefer_5ghz: guard.config.prefer_5ghz,
+                save_dir: guard.config.effective_save_dir(),
+                auto_accept: guard.config.auto_accept,
+            }
+        };
+
+        let save_dir = rx_cfg.save_dir.clone();
+        let (rx_tx, rx_ev) = mpsc::unbounded_channel::<ReceiverEvent>();
+        match self.adapter.start_receiver(rx_cfg, rx_tx).await {
+            Ok(handle) => {
+                self.inner.lock().await.receiver_handle = Some(handle);
+                self.observable.set_receive_health(ReceiveHealth::Listening);
+                let this = self.clone();
+                tokio::spawn(async move {
+                    this.process_receiver_events(rx_ev, save_dir).await;
+                });
+            }
+            Err(reason) => {
+                warn!(%reason, "[RECEIVE] Failed starting BLE GATT receiver");
+                self.observable
+                    .set_receive_health(ReceiveHealth::Unavailable { reason });
+            }
+        }
+    }
+
+    pub async fn stop_receiver(&self) {
+        self.set_receiving(false).await;
+    }
+
+    pub async fn respond_incoming_transfer(&self, id: u64, accept: bool) -> bool {
+        let tx_opt = {
+            let mut guard = self.inner.lock().await;
+            if guard
+                .pending_offer
+                .as_ref()
+                .is_some_and(|(oid, _)| *oid == id)
+            {
+                guard.pending_offer.take().map(|(_, tx)| tx)
+            } else {
+                None
+            }
+        };
+        self.observable.set_incoming_prompt(None);
+        tx_opt.is_some_and(|tx| tx.send(accept).is_ok())
+    }
+
+    pub fn trigger_mock_incoming(&self) -> Result<(), String> {
+        self.adapter.trigger_mock_incoming()
     }
 
     pub async fn stop_discovery(&self) {
@@ -331,6 +424,7 @@ impl Orchestrator {
 
         let initial = ActiveTransfer {
             id: transfer_id,
+            direction: TransferDirection::Send,
             peer_key: peer_key.clone(),
             peer_name: peer_display_name.clone(),
             phase: TransferPhase::Preparing,
@@ -339,6 +433,7 @@ impl Orchestrator {
             speed_bps: 0,
             file_count,
             primary_file_name: primary_file_name.clone(),
+            save_dir: None,
         };
         self.observable.set_active_transfer(Some(initial.clone()));
 
@@ -411,6 +506,7 @@ impl Orchestrator {
 
         let mut final_transfer = ev_task.await.unwrap_or_else(|_| ActiveTransfer {
             id: meta.transfer_id,
+            direction: TransferDirection::Send,
             peer_key: meta.peer_key.clone(),
             peer_name: meta.peer_display_name.clone(),
             phase: TransferPhase::Preparing,
@@ -419,6 +515,7 @@ impl Orchestrator {
             speed_bps: 0,
             file_count: meta.file_count,
             primary_file_name: meta.primary_file_name,
+            save_dir: None,
         });
 
         let outcome = match &result {
@@ -491,14 +588,19 @@ impl Orchestrator {
 
     pub async fn cancel_transfer(&self, transfer_id: u64) -> Result<(), TransferCommandError> {
         let guard = self.inner.lock().await;
-        let Some(running) = &guard.running_transfer else {
-            return Err(TransferCommandError::NoActiveTransfer { id: transfer_id });
-        };
-        if running.id != transfer_id {
-            return Err(TransferCommandError::NoActiveTransfer { id: transfer_id });
+        if let Some(running) = &guard.running_transfer
+            && running.id == transfer_id
+        {
+            running.cancel.cancel();
+            return Ok(());
         }
-        running.cancel.cancel();
-        Ok(())
+        if let Some((rx_id, cancel)) = &guard.incoming_cancel
+            && *rx_id == transfer_id
+        {
+            cancel.cancel();
+            return Ok(());
+        }
+        Err(TransferCommandError::NoActiveTransfer { id: transfer_id })
     }
 
     pub async fn update_remembered_device(
@@ -553,7 +655,7 @@ impl Orchestrator {
     }
 
     pub async fn apply_config(&self, config: Config) -> Result<(), ConfigCommandError> {
-        {
+        let restart_receiver = {
             let mut guard = self.inner.lock().await;
             guard
                 .config_file
@@ -561,10 +663,397 @@ impl Orchestrator {
                 .map_err(|e| ConfigCommandError::SaveFailed {
                     message: e.to_string(),
                 })?;
+            let prev = &guard.config;
+            let need_restart = prev.receive_enabled != config.receive_enabled
+                || (config.receive_enabled
+                    && (prev.device_name != config.device_name
+                        || prev.prefer_5ghz != config.prefer_5ghz
+                        || prev.save_dir != config.save_dir
+                        || prev.auto_accept != config.auto_accept));
             guard.config = config.clone();
+            need_restart
+        };
+        self.observable.set_config(config.clone());
+        if restart_receiver {
+            self.set_receiving(config.receive_enabled).await;
         }
-        self.observable.set_config(config);
         Ok(())
+    }
+
+    async fn process_receiver_events(
+        self,
+        mut rx_ev: mpsc::UnboundedReceiver<ReceiverEvent>,
+        save_dir: PathBuf,
+    ) {
+        let mut sessions: HashMap<u64, IncomingSessionMeta> = HashMap::new();
+        while let Some(ev) = rx_ev.recv().await {
+            match ev {
+                ReceiverEvent::Offer(offer) => {
+                    self.handle_rx_offer(offer, &save_dir, &mut sessions).await;
+                }
+                ReceiverEvent::TransferStarted {
+                    id,
+                    sender_name,
+                    file_name,
+                    file_count,
+                    total_bytes,
+                    cancel,
+                } => {
+                    self.handle_rx_started(
+                        id,
+                        sender_name,
+                        file_name,
+                        file_count,
+                        total_bytes,
+                        cancel,
+                        &save_dir,
+                        &mut sessions,
+                    )
+                    .await;
+                }
+                ReceiverEvent::Progress {
+                    id,
+                    phase,
+                    bytes_received,
+                    total_bytes,
+                } => {
+                    self.handle_rx_progress(id, phase, bytes_received, total_bytes, &mut sessions);
+                }
+                ReceiverEvent::TransferFinished {
+                    id,
+                    sender_name,
+                    saved_files,
+                    text_content,
+                    total_bytes,
+                    result,
+                } => {
+                    self.handle_rx_finished(
+                        id,
+                        sender_name,
+                        saved_files,
+                        text_content,
+                        total_bytes,
+                        result,
+                        &save_dir,
+                        &mut sessions,
+                    )
+                    .await;
+                }
+                ReceiverEvent::ReceiverError(reason) => {
+                    warn!(%reason, "[RECEIVE] Receiver reported error");
+                    self.observable
+                        .set_receive_health(ReceiveHealth::Unavailable { reason });
+                }
+            }
+        }
+    }
+
+    async fn handle_rx_offer(
+        &self,
+        offer: zenshare_transport::IncomingTransferOffer,
+        save_dir: &Path,
+        sessions: &mut HashMap<u64, IncomingSessionMeta>,
+    ) {
+        let prompt = IncomingTransferPrompt {
+            id: offer.id,
+            sender_name: offer.sender_name.clone(),
+            file_name: offer.file_name.clone(),
+            file_count: offer.file_count,
+            total_bytes: offer.total_bytes,
+            text_preview: offer.text_content.clone(),
+        };
+        let meta = sessions.entry(offer.id).or_insert_with(|| {
+            IncomingSessionMeta::new(
+                offer.id,
+                &offer.sender_name,
+                &offer.file_name,
+                offer.file_count,
+                offer.total_bytes,
+                TransferPhase::WaitingPeerAccept,
+                save_dir.to_path_buf(),
+            )
+        });
+        meta.update_details(
+            &offer.sender_name,
+            &offer.file_name,
+            offer.file_count,
+            offer.total_bytes,
+        );
+
+        {
+            let mut guard = self.inner.lock().await;
+            guard.incoming_cancel = Some((offer.id, offer.cancel));
+            guard.pending_offer = Some((offer.id, offer.decision_tx));
+        }
+        self.observable.set_incoming_prompt(Some(prompt.clone()));
+        if let Some(cb) = &self.on_incoming {
+            cb(&prompt);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ReceiverEvent::TransferStarted payload cleanly without extra wrapper structs"
+    )]
+    async fn handle_rx_started(
+        &self,
+        id: u64,
+        sender_name: String,
+        file_name: String,
+        file_count: usize,
+        total_bytes: u64,
+        cancel: TransferCancelToken,
+        save_dir: &Path,
+        sessions: &mut HashMap<u64, IncomingSessionMeta>,
+    ) {
+        {
+            let mut guard = self.inner.lock().await;
+            guard.incoming_cancel = Some((id, cancel));
+        }
+        self.observable.set_incoming_prompt(None);
+        let meta = sessions.entry(id).or_insert_with(|| {
+            IncomingSessionMeta::new(
+                id,
+                &sender_name,
+                &file_name,
+                file_count,
+                total_bytes,
+                TransferPhase::ConnectingWifi,
+                save_dir.to_path_buf(),
+            )
+        });
+        meta.update_details(&sender_name, &file_name, file_count, total_bytes);
+        self.observable
+            .set_active_transfer(Some(meta.active.clone()));
+    }
+
+    fn handle_rx_progress(
+        &self,
+        id: u64,
+        phase: TransferPhase,
+        bytes_received: u64,
+        total_bytes: u64,
+        sessions: &mut HashMap<u64, IncomingSessionMeta>,
+    ) {
+        let Some(meta) = sessions.get_mut(&id) else {
+            return;
+        };
+        let delta = bytes_received.saturating_sub(meta.active.bytes_sent);
+        meta.speed_window_bytes = meta.speed_window_bytes.saturating_add(delta);
+        let elapsed = meta.speed_window_start.elapsed();
+        if elapsed >= Duration::from_millis(250) {
+            let secs = elapsed.as_secs_f64();
+            if secs > 0.0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss,
+                    reason = "speed in bytes/sec fits in u64"
+                )]
+                let bps = (meta.speed_window_bytes as f64 / secs) as u64;
+                meta.active.speed_bps = bps;
+            }
+            meta.speed_window_start = Instant::now();
+            meta.speed_window_bytes = 0;
+        }
+        meta.active.phase = phase;
+        meta.active.bytes_sent = bytes_received;
+        if total_bytes > 0 {
+            meta.active.total_bytes = total_bytes;
+        }
+        self.observable
+            .set_active_transfer(Some(meta.active.clone()));
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ReceiverEvent::TransferFinished payload"
+    )]
+    async fn handle_rx_finished(
+        &self,
+        id: u64,
+        sender_name: String,
+        saved_files: Vec<zenshare_mta::archive::ExtractedFile>,
+        text_content: Option<String>,
+        total_bytes: u64,
+        result: Result<(), TransferError>,
+        save_dir: &Path,
+        sessions: &mut HashMap<u64, IncomingSessionMeta>,
+    ) {
+        let meta = sessions.remove(&id);
+        let started_unix = meta.as_ref().map_or_else(now_unix, |m| m.started_unix);
+        let mut final_transfer = meta.map_or_else(
+            || ActiveTransfer {
+                id,
+                direction: TransferDirection::Receive,
+                peer_key: format!("rx:{id}"),
+                peer_name: sender_name.clone(),
+                phase: TransferPhase::Transferring,
+                bytes_sent: 0,
+                total_bytes,
+                speed_bps: 0,
+                file_count: saved_files.len().max(1),
+                primary_file_name: saved_files
+                    .first()
+                    .map_or_else(|| "文件".to_owned(), |f| f.name.clone()),
+                save_dir: Some(save_dir.to_path_buf()),
+            },
+            |m| m.active,
+        );
+
+        let outcome = classify_rx_outcome(
+            &result,
+            &sender_name,
+            &saved_files,
+            text_content.as_ref(),
+            total_bytes,
+            &mut final_transfer,
+        );
+        let file_names: Vec<String> = if saved_files.is_empty() {
+            vec![final_transfer.primary_file_name.clone()]
+        } else {
+            saved_files.iter().take(5).map(|f| f.name.clone()).collect()
+        };
+
+        let history_snapshot = {
+            let mut guard = self.inner.lock().await;
+            if guard
+                .pending_offer
+                .as_ref()
+                .is_some_and(|(oid, _)| *oid == id)
+            {
+                guard.pending_offer = None;
+            }
+            if guard
+                .incoming_cancel
+                .as_ref()
+                .is_some_and(|(cid, _)| *cid == id)
+            {
+                guard.incoming_cancel = None;
+            }
+            guard.history.push(TransferRecord {
+                id,
+                direction: TransferDirection::Receive,
+                peer_key: final_transfer.peer_key.clone(),
+                peer_name: sender_name,
+                peer_brand: OemBrand::GenericMta,
+                file_names,
+                file_count: final_transfer.file_count,
+                total_bytes: final_transfer.total_bytes,
+                started_unix,
+                finished_unix: now_unix(),
+                outcome,
+            });
+            let _ = guard.history.save();
+            guard.history.records().to_vec()
+        };
+
+        self.observable.set_incoming_prompt(None);
+        self.observable
+            .set_active_transfer(Some(final_transfer.clone()));
+        self.observable.set_history(history_snapshot);
+        if let Some(cb) = &self.on_complete {
+            cb(&final_transfer);
+        }
+    }
+}
+
+struct IncomingSessionMeta {
+    started_unix: u64,
+    active: ActiveTransfer,
+    speed_window_start: Instant,
+    speed_window_bytes: u64,
+}
+
+impl IncomingSessionMeta {
+    fn new(
+        id: u64,
+        sender_name: &str,
+        file_name: &str,
+        file_count: usize,
+        total_bytes: u64,
+        phase: TransferPhase,
+        save_dir: PathBuf,
+    ) -> Self {
+        Self {
+            started_unix: now_unix(),
+            active: ActiveTransfer {
+                id,
+                direction: TransferDirection::Receive,
+                peer_key: format!("rx:{id}"),
+                peer_name: sender_name.to_owned(),
+                phase,
+                bytes_sent: 0,
+                total_bytes,
+                speed_bps: 0,
+                file_count,
+                primary_file_name: file_name.to_owned(),
+                save_dir: Some(save_dir),
+            },
+            speed_window_start: Instant::now(),
+            speed_window_bytes: 0,
+        }
+    }
+
+    fn update_details(
+        &mut self,
+        sender_name: &str,
+        file_name: &str,
+        file_count: usize,
+        total_bytes: u64,
+    ) {
+        sender_name.clone_into(&mut self.active.peer_name);
+        file_name.clone_into(&mut self.active.primary_file_name);
+        self.active.file_count = file_count;
+        self.active.total_bytes = total_bytes;
+    }
+}
+
+fn classify_rx_outcome(
+    result: &Result<(), TransferError>,
+    sender_name: &str,
+    saved_files: &[zenshare_mta::archive::ExtractedFile],
+    text_content: Option<&String>,
+    total_bytes: u64,
+    final_transfer: &mut ActiveTransfer,
+) -> TransferOutcome {
+    match result {
+        Ok(()) => {
+            final_transfer.phase = TransferPhase::Completed;
+            final_transfer.total_bytes = total_bytes.max(final_transfer.total_bytes);
+            final_transfer.bytes_sent = final_transfer.total_bytes;
+            if !saved_files.is_empty() {
+                final_transfer.file_count = saved_files.len();
+                final_transfer
+                    .primary_file_name
+                    .clone_from(&saved_files[0].name);
+            } else if text_content.is_some() {
+                "分享文本".clone_into(&mut final_transfer.primary_file_name);
+            }
+            info!(
+                sender = %sender_name,
+                files = saved_files.len(),
+                total_bytes,
+                "[RECEIVE] Transfer completed"
+            );
+            TransferOutcome::Completed
+        }
+        Err(TransferError::Rejected) => {
+            final_transfer.phase = TransferPhase::Rejected;
+            TransferOutcome::Rejected
+        }
+        Err(TransferError::Cancelled) => {
+            final_transfer.phase = TransferPhase::Cancelled;
+            TransferOutcome::Cancelled
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            warn!(sender = %sender_name, error = %msg, "[RECEIVE] Transfer failed");
+            final_transfer.phase = TransferPhase::Failed {
+                message: msg.clone(),
+            };
+            TransferOutcome::Failed { message: msg }
+        }
     }
 }
 
@@ -637,5 +1126,124 @@ mod tests {
                 .iter()
                 .any(|p| p.key == target && p.remembered && p.transfer_count == 1)
         );
+    }
+
+    #[tokio::test]
+    async fn mock_orchestrator_receives_and_accepts_incoming_transfer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let save_dir = dir.path().join("rx-out");
+        let (mut cfg, cfg_file) =
+            ConfigFile::load_or_default_at(dir.path().join("config.toml")).expect("cfg");
+        cfg.save_dir = Some(save_dir.clone());
+        cfg.auto_scan_on_open = false;
+        cfg.receive_enabled = true;
+        cfg.auto_accept = false;
+        let mem = RememberedDeviceStore::load_or_default_at(dir.path().join("devices.toml"))
+            .expect("mem");
+        let hist = TransferHistoryStore::load_or_default_at(dir.path().join("history.toml"))
+            .expect("hist");
+
+        let obs = Arc::new(ObservableState::new(
+            "0.1.0-mock".to_owned(),
+            cfg.clone(),
+            Vec::new(),
+        ));
+        let orch = Orchestrator::new(
+            Arc::new(MockMtaAdapter::new()),
+            Arc::clone(&obs),
+            cfg,
+            cfg_file,
+            mem,
+            hist,
+            None,
+        );
+        orch.start_background_tasks().await;
+        assert_eq!(obs.snapshot().status.receive, ReceiveHealth::Listening);
+
+        orch.trigger_mock_incoming().expect("trigger mock");
+
+        let mut prompt_id = None;
+        for _ in 0..30 {
+            if let Some(prompt) = obs.snapshot().incoming_prompt {
+                prompt_id = Some(prompt.id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let offer_id = prompt_id.expect("incoming prompt appeared");
+        assert!(orch.respond_incoming_transfer(offer_id, true).await);
+
+        for _ in 0..40 {
+            if let Some(active) = obs.snapshot().active_transfer
+                && active.phase == TransferPhase::Completed
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        let snap = obs.snapshot();
+        let active = snap.active_transfer.expect("active");
+        assert_eq!(active.direction, TransferDirection::Receive);
+        assert_eq!(active.phase, TransferPhase::Completed);
+        assert_eq!(snap.history.len(), 1);
+        assert_eq!(snap.history[0].direction, TransferDirection::Receive);
+        assert_eq!(snap.history[0].outcome, TransferOutcome::Completed);
+        assert!(save_dir.join("旅行照片.jpg").exists());
+    }
+
+    #[tokio::test]
+    async fn mock_orchestrator_rejects_incoming_transfer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let save_dir = dir.path().join("rx-rej");
+        let (mut cfg, cfg_file) =
+            ConfigFile::load_or_default_at(dir.path().join("config.toml")).expect("cfg");
+        cfg.save_dir = Some(save_dir.clone());
+        cfg.auto_scan_on_open = false;
+        cfg.receive_enabled = true;
+        cfg.auto_accept = false;
+        let mem = RememberedDeviceStore::load_or_default_at(dir.path().join("devices.toml"))
+            .expect("mem");
+        let hist = TransferHistoryStore::load_or_default_at(dir.path().join("history.toml"))
+            .expect("hist");
+
+        let obs = Arc::new(ObservableState::new(
+            "0.1.0-mock".to_owned(),
+            cfg.clone(),
+            Vec::new(),
+        ));
+        let orch = Orchestrator::new(
+            Arc::new(MockMtaAdapter::new()),
+            Arc::clone(&obs),
+            cfg,
+            cfg_file,
+            mem,
+            hist,
+            None,
+        );
+        orch.start_background_tasks().await;
+        orch.trigger_mock_incoming().expect("trigger mock");
+
+        let mut prompt_id = None;
+        for _ in 0..30 {
+            if let Some(prompt) = obs.snapshot().incoming_prompt {
+                prompt_id = Some(prompt.id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let offer_id = prompt_id.expect("incoming prompt");
+        assert!(orch.respond_incoming_transfer(offer_id, false).await);
+
+        for _ in 0..30 {
+            if !obs.snapshot().history.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let snap = obs.snapshot();
+        assert_eq!(snap.history[0].direction, TransferDirection::Receive);
+        assert_eq!(snap.history[0].outcome, TransferOutcome::Rejected);
+        assert!(!save_dir.exists());
     }
 }

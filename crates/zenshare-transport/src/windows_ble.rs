@@ -31,7 +31,7 @@ use zenshare_mta::models::{DeviceInfo, P2pInfo};
 
 use crate::adapter::{DiscoveryHandle, LivePeer, TransferError};
 
-fn uuid_to_guid(id: Uuid) -> GUID {
+pub(crate) fn uuid_to_guid(id: Uuid) -> GUID {
     GUID::from_u128(id.as_u128())
 }
 
@@ -39,7 +39,7 @@ fn guid_to_uuid(guid: GUID) -> Uuid {
     Uuid::from_u128(guid.to_u128())
 }
 
-fn read_ibuffer(buffer: &IBuffer) -> Result<Vec<u8>, String> {
+pub(crate) fn read_ibuffer(buffer: &IBuffer) -> Result<Vec<u8>, String> {
     let reader =
         DataReader::FromBuffer(buffer).map_err(|e| format!("DataReader::FromBuffer: {e}"))?;
     let len = reader
@@ -54,7 +54,7 @@ fn read_ibuffer(buffer: &IBuffer) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn write_ibuffer(data: &[u8]) -> Result<IBuffer, String> {
+pub(crate) fn write_ibuffer(data: &[u8]) -> Result<IBuffer, String> {
     let writer = DataWriter::new().map_err(|e| format!("DataWriter::new: {e}"))?;
     writer
         .WriteBytes(data)

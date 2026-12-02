@@ -3,11 +3,13 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use zenshare_mta::{OemBrand, PeerPresence, ProtocolKind, RadioStatus, ScanHealth, TransferPhase};
+use zenshare_mta::{
+    OemBrand, PeerPresence, ProtocolKind, RadioStatus, ReceiveHealth, ScanHealth, TransferPhase,
+};
 
 use crate::config::Config;
 use crate::device_source::MOCK_VERSION_SUFFIX;
-use crate::history::TransferRecord;
+use crate::history::{TransferDirection, TransferRecord};
 
 /// Merged live + remembered peer entry exposed to GUI and CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,10 +50,22 @@ pub struct PendingSendIntent {
     pub file_count: usize,
 }
 
+/// Pending incoming transfer confirmation prompt from a nearby phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingTransferPrompt {
+    pub id: u64,
+    pub sender_name: String,
+    pub file_name: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub text_preview: Option<String>,
+}
+
 /// Live transfer state displayed in the GUI card and CLI output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveTransfer {
     pub id: u64,
+    pub direction: TransferDirection,
     pub peer_key: String,
     pub peer_name: String,
     pub phase: TransferPhase,
@@ -60,6 +74,7 @@ pub struct ActiveTransfer {
     pub speed_bps: u64,
     pub file_count: usize,
     pub primary_file_name: String,
+    pub save_dir: Option<PathBuf>,
 }
 
 /// Application runtime health and configuration summary.
@@ -67,6 +82,7 @@ pub struct ActiveTransfer {
 pub struct AppStatus {
     pub app_version: String,
     pub scan: ScanHealth,
+    pub receive: ReceiveHealth,
     pub radio: RadioStatus,
     pub launch_at_login: bool,
     pub show_in_tray: bool,
@@ -85,6 +101,7 @@ pub struct AppSnapshot {
     pub status: AppStatus,
     pub peers: Vec<PeerRecord>,
     pub pending_intent: Option<PendingSendIntent>,
+    pub incoming_prompt: Option<IncomingTransferPrompt>,
     pub active_transfer: Option<ActiveTransfer>,
     pub history: Vec<TransferRecord>,
     pub config: Config,

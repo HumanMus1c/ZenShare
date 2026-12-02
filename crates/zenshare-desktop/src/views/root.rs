@@ -17,15 +17,16 @@ use gpui_kit::{
 };
 use zenshare_core::config::{Appearance, Config};
 use zenshare_core::context_menu::{self, ContextMenuStatus, FirewallRequestOutcome};
-use zenshare_core::history::TransferRecord;
+use zenshare_core::history::{TransferDirection, TransferRecord};
 use zenshare_core::model::{
-    ActiveTransfer, AppSnapshot, AppStatus, PeerRecord, PendingSendIntent, format_bytes,
+    ActiveTransfer, AppSnapshot, AppStatus, IncomingTransferPrompt, PeerRecord, PendingSendIntent,
+    format_bytes,
 };
 use zenshare_core::observable::ObservableState;
 use zenshare_core::orchestrator::Orchestrator;
-use zenshare_mta::{ScanHealth, TransferPhase};
+use zenshare_mta::{ReceiveHealth, ScanHealth, TransferPhase};
 
-use crate::i18n::phase_label;
+use crate::i18n::phase_label_for_direction;
 use crate::theme::Theme;
 use crate::views::{devices_view, history_view, settings_view};
 
@@ -52,6 +53,7 @@ pub struct ZenShareRoot {
     pub status: AppStatus,
     pub peers: Vec<PeerRecord>,
     pub pending_intent: Option<PendingSendIntent>,
+    pub incoming_prompt: Option<IncomingTransferPrompt>,
     pub local_selected_files: Vec<PathBuf>,
     pub local_selected_bytes: u64,
     pub active_transfer: Option<ActiveTransfer>,
@@ -115,6 +117,7 @@ impl ZenShareRoot {
             status: initial.status,
             peers: initial.peers,
             pending_intent: initial.pending_intent,
+            incoming_prompt: initial.incoming_prompt,
             local_selected_files: Vec::new(),
             local_selected_bytes: 0,
             active_transfer: initial.active_transfer,
@@ -172,13 +175,14 @@ impl ZenShareRoot {
         self.status = snap.status;
         self.peers = snap.peers;
         self.pending_intent = snap.pending_intent;
+        self.incoming_prompt = snap.incoming_prompt;
         self.active_transfer = snap.active_transfer;
         self.history = snap.history;
         self.config = snap.config;
         if self.config.appearance != prev_appearance {
             Theme::apply_appearance(self.config.appearance, None, cx);
         }
-        if self.pending_intent.is_some() {
+        if self.pending_intent.is_some() || self.incoming_prompt.is_some() {
             self.active_tab = NavTab::Devices;
         }
     }
@@ -394,6 +398,75 @@ impl ZenShareRoot {
         cx.notify();
     }
 
+    pub fn toggle_receiving(&mut self, cx: &mut Context<Self>) {
+        let next = !matches!(self.status.receive, ReceiveHealth::Listening);
+        self.update_config(|cfg| cfg.receive_enabled = next, false, cx);
+    }
+
+    pub fn respond_incoming(&mut self, offer_id: u64, accept: bool, cx: &mut Context<Self>) {
+        self.incoming_prompt = None;
+        let orch = self.orchestrator.clone();
+        self.rt.spawn(async move {
+            let _ = orch.respond_incoming_transfer(offer_id, accept).await;
+        });
+        cx.notify();
+    }
+
+    pub fn trigger_mock_incoming(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.orchestrator.trigger_mock_incoming() {
+            self.toast = Some(format!("触发模拟接收失败: {err}"));
+            cx.notify();
+        }
+    }
+
+    pub fn open_dir_in_explorer(
+        &mut self,
+        dir: &std::path::Path,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.toast = Some(format!("创建{label}目录失败: {err}"));
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer.exe").arg(dir).spawn();
+        #[cfg(not(target_os = "windows"))]
+        let res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "open_dir_in_explorer only implemented on Windows",
+        ));
+        if let Err(err) = res {
+            self.toast = Some(format!("打开{label}目录失败: {err}"));
+            cx.notify();
+        }
+    }
+
+    pub fn open_save_dir(&mut self, cx: &mut Context<Self>) {
+        let dir = self.config.effective_save_dir();
+        self.open_dir_in_explorer(&dir, "接收保存", cx);
+    }
+
+    pub fn pick_save_dir(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择接收文件保存目录".into()),
+        });
+        cx.spawn(async move |this, app| {
+            if let Ok(Ok(Some(picked))) = receiver.await
+                && let Some(dir) = picked.into_iter().next()
+            {
+                let _ = this.update(app, |view, cx| {
+                    view.update_config(|cfg| cfg.save_dir = Some(dir), true, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn toggle_pin_peer(
         &mut self,
         peer_key: String,
@@ -454,22 +527,7 @@ impl ZenShareRoot {
             cx.notify();
             return;
         };
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            self.toast = Some(format!("创建日志目录失败: {err}"));
-            cx.notify();
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        let res = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-        #[cfg(not(target_os = "windows"))]
-        let res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "open_log_dir only implemented on Windows",
-        ));
-        if let Err(err) = res {
-            self.toast = Some(format!("打开日志目录失败: {err}"));
-        }
-        cx.notify();
+        self.open_dir_in_explorer(&dir, "日志", cx);
     }
 
     pub fn update_config(
@@ -674,6 +732,10 @@ impl Render for ZenShareRoot {
                         .child(Tab::new().label("设置")),
                 ),
             );
+
+        if let Some(prompt) = &self.incoming_prompt {
+            root = root.child(Self::render_incoming_prompt_card(prompt, cx));
+        }
 
         if let Some(banner) = self.pending_banner() {
             root = root.child(Self::render_pending_banner(banner, cx));
@@ -887,6 +949,99 @@ impl ZenShareRoot {
             )
     }
 
+    fn render_incoming_prompt_card(
+        prompt: &IncomingTransferPrompt,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let offer_id = prompt.id;
+        let desc = if let Some(text) = &prompt.text_preview {
+            format!("文本分享：{text}")
+        } else if prompt.file_count > 1 {
+            format!(
+                "{} 等 {} 个文件 ({})",
+                prompt.file_name,
+                prompt.file_count,
+                format_bytes(prompt.total_bytes)
+            )
+        } else {
+            format!(
+                "{} ({})",
+                prompt.file_name,
+                format_bytes(prompt.total_bytes)
+            )
+        };
+
+        div()
+            .mx(px(16.0))
+            .mb(px(10.0))
+            .p(px(12.0))
+            .rounded_xl()
+            .bg(Theme::bg_card(cx))
+            .border_1()
+            .border_color(Theme::primary(cx))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Icon::new(IconName::Smartphone)
+                            .size(px(18.0))
+                            .text_color(Theme::primary(cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Theme::text_primary(cx))
+                                    .child(format!("{} 想要发送文件", prompt.sender_name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(Theme::text_muted(cx))
+                                    .child(desc),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("btn-reject-incoming")
+                            .outline()
+                            .small()
+                            .label("拒绝")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.respond_incoming(offer_id, false, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-accept-incoming")
+                            .primary()
+                            .small()
+                            .label("接收")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.respond_incoming(offer_id, true, cx);
+                            })),
+                    ),
+            )
+    }
+
     fn render_active_transfer(active: &ActiveTransfer, cx: &mut Context<Self>) -> impl IntoElement {
         #[expect(
             clippy::cast_precision_loss,
@@ -906,13 +1061,24 @@ impl ZenShareRoot {
         };
         let detail = format!(
             "{} · {} / {}{}",
-            phase_label(&active.phase),
+            phase_label_for_direction(&active.phase, active.direction),
             format_bytes(active.bytes_sent),
             format_bytes(active.total_bytes),
             speed_text
         );
         let transfer_id = active.id;
         let is_terminal = active.phase.is_terminal();
+        let heading = match active.direction {
+            TransferDirection::Send => format!("发送至 {}", active.peer_name),
+            TransferDirection::Receive => format!("接收自 {}", active.peer_name),
+        };
+        let completed_save_dir = if active.direction == TransferDirection::Receive
+            && active.phase == TransferPhase::Completed
+        {
+            active.save_dir.clone()
+        } else {
+            None
+        };
 
         div()
             .mx(px(16.0))
@@ -943,7 +1109,7 @@ impl ZenShareRoot {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Theme::text_primary(cx))
-                                    .child(format!("发送至 {}", active.peer_name)),
+                                    .child(heading),
                             )
                             .child(
                                 div()
@@ -961,6 +1127,17 @@ impl ZenShareRoot {
                                 .label("取消")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.cancel_active_transfer(transfer_id, cx);
+                                })),
+                        )
+                    })
+                    .when_some(completed_save_dir, |el, dir| {
+                        el.child(
+                            Button::new("btn-open-received-dir")
+                                .outline()
+                                .small()
+                                .label("打开目录")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_dir_in_explorer(&dir, "接收保存", cx);
                                 })),
                         )
                     }),

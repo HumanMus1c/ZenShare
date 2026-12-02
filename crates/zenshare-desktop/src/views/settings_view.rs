@@ -31,6 +31,7 @@ pub fn render(
         .flex_col()
         .gap(px(12.0))
         .child(general_group(root, cx))
+        .child(receive_group(root, cx))
         .child(context_menu_group(root, cx))
         .child(network_firewall_group(root, cx))
         .child(diagnostics_group(root, cx))
@@ -97,6 +98,91 @@ fn general_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl In
                 })),
             cx,
         ))
+}
+
+fn receive_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
+    let save_dir_text = root.config.effective_save_dir().display().to_string();
+    GroupBox::new()
+        .id("group-receive")
+        .outline()
+        .title("接收来自手机的文件")
+        .child(switch_row(
+            "允许手机发现并发送到此电脑",
+            "通过标准 MTA BLE GATT 广播向小米 / OPPO / vivo 等手机开放接收",
+            Switch::new("sw-receive-enabled")
+                .checked(root.config.receive_enabled)
+                .on_change(cx.listener(|this, next, _, cx| {
+                    let v = *next;
+                    this.update_config(|cfg| cfg.receive_enabled = v, true, cx);
+                })),
+            cx,
+        ))
+        .child(switch_row(
+            "自动接收（跳过弹窗确认）",
+            "开启后，手机发起发送时将自动保存至下方目录，无需手动点击确认",
+            Switch::new("sw-auto-accept")
+                .checked(root.config.auto_accept)
+                .on_change(cx.listener(|this, next, _, cx| {
+                    let v = *next;
+                    this.update_config(|cfg| cfg.auto_accept = v, true, cx);
+                })),
+            cx,
+        ))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Theme::text_primary(cx))
+                                .child("文件保存目录"),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(Theme::text_muted(cx))
+                                .child(save_dir_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("btn-pick-save-dir")
+                                .outline()
+                                .small()
+                                .label("更改目录")
+                                .on_click(cx.listener(|_this, _, _, cx| {
+                                    ZenShareRoot::pick_save_dir(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("btn-open-save-dir")
+                                .outline()
+                                .small()
+                                .label("打开")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_save_dir(cx);
+                                })),
+                        ),
+                ),
+        )
 }
 
 fn context_menu_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {

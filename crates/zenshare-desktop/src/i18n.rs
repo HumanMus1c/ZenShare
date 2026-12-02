@@ -1,5 +1,6 @@
 //! Embedded brand assets, accent colors, and locale helpers (`zh-CN` / `en`).
 
+use zenshare_core::history::TransferDirection;
 use zenshare_mta::{OemBrand, TransferPhase};
 
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/windows/app-icon.png");
@@ -32,6 +33,7 @@ pub fn phase_label(phase: &TransferPhase) -> String {
         TransferPhase::Preparing => rust_i18n::t!("transfer.preparing").into_owned(),
         TransferPhase::GattHandshake => rust_i18n::t!("transfer.gatt").into_owned(),
         TransferPhase::StartingWifiDirect => rust_i18n::t!("transfer.wfd_start").into_owned(),
+        TransferPhase::ConnectingWifi => rust_i18n::t!("transfer.connecting_wifi").into_owned(),
         TransferPhase::WaitingPeerConnect => rust_i18n::t!("transfer.wfd_wait").into_owned(),
         TransferPhase::WaitingPeerAccept => rust_i18n::t!("transfer.accept_wait").into_owned(),
         TransferPhase::Transferring => rust_i18n::t!("transfer.sending").into_owned(),
@@ -42,6 +44,22 @@ pub fn phase_label(phase: &TransferPhase) -> String {
             format!("{}: {message}", rust_i18n::t!("transfer.failed"))
         }
     }
+}
+
+/// Localized label for a transfer phase adjusted for send vs receive direction.
+#[must_use]
+pub fn phase_label_for_direction(phase: &TransferPhase, direction: TransferDirection) -> String {
+    if direction == TransferDirection::Receive {
+        return match phase {
+            TransferPhase::WaitingPeerAccept => {
+                rust_i18n::t!("transfer.waiting_accept").into_owned()
+            }
+            TransferPhase::Transferring => rust_i18n::t!("transfer.receiving").into_owned(),
+            TransferPhase::Completed => rust_i18n::t!("transfer.received").into_owned(),
+            other => phase_label(other),
+        };
+    }
+    phase_label(phase)
 }
 
 /// Activate locale globally.

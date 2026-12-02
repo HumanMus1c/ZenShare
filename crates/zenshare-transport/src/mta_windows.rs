@@ -2,28 +2,34 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 use zenshare_mta::archive::collect_zip_inputs;
-use zenshare_mta::models::{generate_random_psk, generate_random_ssid, generate_sender_id};
+use zenshare_mta::models::{
+    P2pInfo, generate_random_psk, generate_random_ssid, generate_sender_id,
+};
 use zenshare_mta::{ProtocolKind, TransferPhase};
 
 use crate::adapter::{
-    BoxFuture, DiscoveryHandle, LivePeer, ProtocolAdapter, RadioCheck, TransferCancelToken,
-    TransferError, TransferEvent, TransferOutcomeInfo,
+    BoxFuture, DiscoveryHandle, IncomingTransferOffer, LivePeer, ProtocolAdapter, RadioCheck,
+    ReceiverConfig, ReceiverEvent, ReceiverHandle, TransferCancelToken, TransferError,
+    TransferEvent, TransferOutcomeInfo,
 };
+use crate::http_receiver::run_mta_receive_session;
 use crate::http_sender::MtaSenderServer;
 use crate::windows_ble::{
     gatt_exchange_p2p_credentials, probe_bluetooth_radio, start_ble_discovery,
 };
+use crate::windows_ble_peripheral::{probe_bluetooth_peripheral, start_ble_receiver};
 use crate::windows_wfd::{
     HostWifiDirectInfo, WifiAdapterSnapshot, WinRtWifiDirectAp, list_wifi_adapters,
     probe_wifi_direct_radio, query_arp_entries_for_adapter, query_recent_wlan_autoconfig_events,
     wait_for_active_adapter_diff,
 };
+use crate::windows_wifi_sta::WifiStaSession;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -332,13 +338,18 @@ impl ProtocolAdapter for MtaWindowsAdapter {
 
     fn probe_radios(&self) -> BoxFuture<'_, RadioCheck> {
         Box::pin(async move {
-            let ((bt_ok, bt_detail), (wfd_ok, wfd_detail)) =
-                tokio::join!(probe_bluetooth_radio(), probe_wifi_direct_radio());
+            let ((bt_ok, bt_detail), (wfd_ok, wfd_detail), (periph_ok, periph_detail)) = tokio::join!(
+                probe_bluetooth_radio(),
+                probe_wifi_direct_radio(),
+                probe_bluetooth_peripheral(),
+            );
             RadioCheck {
                 bluetooth_available: bt_ok,
                 wifi_direct_available: wfd_ok,
+                ble_peripheral_supported: periph_ok,
                 bluetooth_detail: bt_detail,
                 wifi_direct_detail: wfd_detail,
+                ble_peripheral_detail: periph_detail,
             }
         })
     }
@@ -366,6 +377,239 @@ impl ProtocolAdapter for MtaWindowsAdapter {
             cancel,
             events_tx,
         ))
+    }
+
+    fn start_receiver(
+        &self,
+        config: ReceiverConfig,
+        events_tx: mpsc::UnboundedSender<ReceiverEvent>,
+    ) -> BoxFuture<'_, Result<ReceiverHandle, String>> {
+        Box::pin(async move {
+            let local_mac = tokio::task::spawn_blocking(|| {
+                list_wifi_adapters()
+                    .into_iter()
+                    .find(|a| !a.is_wfd_virtual && a.mac.is_some())
+                    .and_then(|a| a.mac)
+                    .unwrap_or_else(|| "02:00:00:00:00:00".to_owned())
+            })
+            .await
+            .unwrap_or_else(|_| "02:00:00:00:00:00".to_owned());
+
+            let busy = Arc::new(AtomicBool::new(false));
+            let (p2p_tx, mut p2p_rx) = mpsc::unbounded_channel::<P2pInfo>();
+            let guard = start_ble_receiver(
+                config.local_device_name.clone(),
+                config.prefer_5ghz,
+                local_mac,
+                Arc::clone(&busy),
+                p2p_tx,
+            )
+            .await?;
+
+            let (stop_tx, mut stop_rx) = oneshot::channel();
+            let next_id = Arc::new(AtomicU64::new(1));
+            tokio::spawn(async move {
+                let _ble_guard = guard;
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        maybe_p2p = p2p_rx.recv() => {
+                            let Some(p2p) = maybe_p2p else {
+                                break;
+                            };
+                            if busy.swap(true, Ordering::AcqRel) {
+                                warn!(ssid = %p2p.ssid, "[BLE-RX] Receiver busy; ignoring overlapping P2pInfo");
+                                continue;
+                            }
+                            let transfer_id = next_id.fetch_add(1, Ordering::AcqRel);
+                            let cfg_clone = config.clone();
+                            let tx_clone = events_tx.clone();
+                            let busy_clone = Arc::clone(&busy);
+                            tokio::spawn(async move {
+                                run_windows_incoming_session(
+                                    transfer_id,
+                                    p2p,
+                                    cfg_clone,
+                                    tx_clone,
+                                ).await;
+                                busy_clone.store(false, Ordering::Release);
+                            });
+                        }
+                    }
+                }
+            });
+
+            Ok(ReceiverHandle::new(stop_tx))
+        })
+    }
+}
+
+fn spawn_rx_progress_forwarder(
+    id: u64,
+    mut ev_rx: mpsc::UnboundedReceiver<TransferEvent>,
+    fwd_tx: mpsc::UnboundedSender<ReceiverEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_phase = TransferPhase::ConnectingWifi;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                TransferEvent::Phase(phase) => {
+                    last_phase = phase.clone();
+                    let _ = fwd_tx.send(ReceiverEvent::Progress {
+                        id,
+                        phase,
+                        bytes_received: 0,
+                        total_bytes: 0,
+                    });
+                }
+                TransferEvent::Progress {
+                    bytes_sent,
+                    total_bytes,
+                } => {
+                    let _ = fwd_tx.send(ReceiverEvent::Progress {
+                        id,
+                        phase: last_phase.clone(),
+                        bytes_received: bytes_sent,
+                        total_bytes,
+                    });
+                }
+            }
+        }
+    })
+}
+
+async fn connect_sta_for_incoming(
+    id: u64,
+    p2p: &P2pInfo,
+    peer_label: &str,
+    cancel: &TransferCancelToken,
+    events_tx: &mpsc::UnboundedSender<ReceiverEvent>,
+) -> Option<WifiStaSession> {
+    let ssid = p2p.ssid.clone();
+    let psk = p2p.psk.clone();
+    let cancel_sta = cancel.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        WifiStaSession::connect_blocking(&ssid, &psk, || cancel_sta.is_cancelled())
+    })
+    .await
+    .map_err(|e| TransferError::WifiDirect(format!("Wi-Fi STA 连接任务异常: {e}")))
+    .and_then(|r| r);
+
+    match res {
+        Ok(sta) => Some(sta),
+        Err(err) => {
+            let _ = events_tx.send(ReceiverEvent::TransferFinished {
+                id,
+                sender_name: peer_label.to_owned(),
+                saved_files: Vec::new(),
+                text_content: None,
+                total_bytes: 0,
+                result: Err(err),
+            });
+            None
+        }
+    }
+}
+
+async fn run_windows_incoming_session(
+    id: u64,
+    p2p: P2pInfo,
+    config: ReceiverConfig,
+    events_tx: mpsc::UnboundedSender<ReceiverEvent>,
+) {
+    let cancel = TransferCancelToken::new();
+    let peer_label = format!("MTA ({})", p2p.id.as_deref().unwrap_or("peer"));
+    let _ = events_tx.send(ReceiverEvent::TransferStarted {
+        id,
+        sender_name: peer_label.clone(),
+        file_name: "准备接收…".to_owned(),
+        file_count: 1,
+        total_bytes: 0,
+        cancel: cancel.clone(),
+    });
+    let _ = events_tx.send(ReceiverEvent::Progress {
+        id,
+        phase: TransferPhase::ConnectingWifi,
+        bytes_received: 0,
+        total_bytes: 0,
+    });
+
+    let Some(sta) = connect_sta_for_incoming(id, &p2p, &peer_label, &cancel, &events_tx).await
+    else {
+        return;
+    };
+
+    let host = sta.gateway_ip.to_string();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<TransferEvent>();
+    let forwarder = spawn_rx_progress_forwarder(id, ev_rx, events_tx.clone());
+
+    let auto_accept = config.auto_accept;
+    let cancel_offer = cancel.clone();
+    let offer_events_tx = events_tx.clone();
+    let session_res = run_mta_receive_session(
+        &host,
+        p2p.port,
+        config.save_dir,
+        false,
+        cancel,
+        ev_tx,
+        move |offer| async move {
+            if auto_accept {
+                let _ = offer_events_tx.send(ReceiverEvent::TransferStarted {
+                    id,
+                    sender_name: offer.sender_name,
+                    file_name: offer.file_name,
+                    file_count: offer.file_count,
+                    total_bytes: offer.total_bytes,
+                    cancel: cancel_offer,
+                });
+                return true;
+            }
+            let (decision_tx, decision_rx) = oneshot::channel();
+            if offer_events_tx
+                .send(ReceiverEvent::Offer(IncomingTransferOffer {
+                    id,
+                    sender_name: offer.sender_name,
+                    file_name: offer.file_name,
+                    file_count: offer.file_count,
+                    total_bytes: offer.total_bytes,
+                    text_content: offer.text_content,
+                    cancel: cancel_offer,
+                    decision_tx,
+                }))
+                .is_err()
+            {
+                return false;
+            }
+            decision_rx.await.unwrap_or(false)
+        },
+    )
+    .await;
+
+    drop(sta);
+    let _ = forwarder.await;
+
+    match session_res {
+        Ok(done) => {
+            let _ = events_tx.send(ReceiverEvent::TransferFinished {
+                id,
+                sender_name: done.sender_name,
+                saved_files: done.saved_files,
+                text_content: done.text_content,
+                total_bytes: done.total_bytes,
+                result: Ok(()),
+            });
+        }
+        Err(err) => {
+            let _ = events_tx.send(ReceiverEvent::TransferFinished {
+                id,
+                sender_name: peer_label,
+                saved_files: Vec::new(),
+                text_content: None,
+                total_bytes: 0,
+                result: Err(err),
+            });
+        }
     }
 }
 

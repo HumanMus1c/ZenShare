@@ -5,9 +5,9 @@
 //! `crc32fast` pre-pass per file and emit exact Local File Headers upfront with zero
 //! temporary ZIP file on disk.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crc32fast::Hasher;
 use thiserror::Error;
@@ -37,6 +37,14 @@ pub struct ZipInputFile {
     pub size: u64,
 }
 
+/// One file unpacked from an MTA transfer archive onto local storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+}
+
 #[derive(Debug, Error)]
 pub enum ArchiveError {
     #[error("no files selected to send")]
@@ -51,6 +59,10 @@ pub enum ArchiveError {
     },
     #[error("ZIP stream write error: {0}")]
     StreamIo(#[from] std::io::Error),
+    #[error("ZIP archive error: {0}")]
+    Zip(String),
+    #[error("invalid archive entry: {0}")]
+    InvalidArchive(String),
     #[error("entry filename too long for ZIP format: {0}")]
     FilenameTooLong(String),
     #[error("file {path} changed size while streaming (expected {expected}, read {actual})")]
@@ -519,6 +531,181 @@ fn write_eocd<W: Write>(
     Ok(())
 }
 
+fn sanitize_component(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn safe_relative_entry_path(raw_name: &str) -> PathBuf {
+    let normalized = raw_name.replace('\\', "/");
+    let stripped = match normalized.split_once('/') {
+        Some((head, rest)) if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => normalized.as_str(),
+    };
+
+    let mut rel = PathBuf::new();
+    for seg in stripped.split('/') {
+        if let Some(clean) = sanitize_component(seg) {
+            for comp in Path::new(&clean).components() {
+                if let Component::Normal(part) = comp {
+                    rel.push(part);
+                }
+            }
+        }
+    }
+
+    if rel.as_os_str().is_empty() {
+        rel.push("file");
+    }
+    rel
+}
+
+fn create_unique_file(dest: &Path) -> Result<(PathBuf, File), ArchiveError> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| ArchiveError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    match OpenOptions::new().write(true).create_new(true).open(dest) {
+        Ok(f) => return Ok((dest.to_path_buf(), f)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(source) => {
+            return Err(ArchiveError::Io {
+                path: dest.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    let parent = dest.parent().unwrap_or_else(|| Path::new(""));
+    let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = dest.extension().and_then(|s| s.to_str());
+
+    for n in 1u32..=10_000 {
+        let filename = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let candidate = parent.join(filename);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(source) => {
+                return Err(ArchiveError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    Err(ArchiveError::InvalidArchive(format!(
+        "too many filename collisions for {}",
+        dest.display()
+    )))
+}
+
+/// Extract an MTA ZIP archive from `zip_path` into `save_dir` safely, stripping traversal/prefix
+/// segments and avoiding overwrites via numeric suffixes (`name (1).ext`).
+pub fn extract_mta_zip_archive(
+    zip_path: &Path,
+    save_dir: &Path,
+    mut on_progress: impl FnMut(u64),
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Vec<ExtractedFile>, ArchiveError> {
+    let zip_file = File::open(zip_path).map_err(|source| ArchiveError::Io {
+        path: zip_path.to_path_buf(),
+        source,
+    })?;
+    let mut archive =
+        zip::ZipArchive::new(zip_file).map_err(|e| ArchiveError::Zip(e.to_string()))?;
+
+    std::fs::create_dir_all(save_dir).map_err(|source| ArchiveError::Io {
+        path: save_dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut extracted = Vec::new();
+    let mut extracted_total = 0u64;
+    let mut buffer = vec![0u8; 256 * 1024];
+
+    for idx in 0..archive.len() {
+        if is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| ArchiveError::Zip(e.to_string()))?;
+        if entry.is_dir() {
+            continue;
+        }
+
+        let rel_path = safe_relative_entry_path(entry.name());
+        let desired_path = save_dir.join(&rel_path);
+        let (final_path, mut out_file) = create_unique_file(&desired_path)?;
+
+        let mut file_bytes = 0u64;
+        loop {
+            if is_cancelled() {
+                drop(out_file);
+                let _ = std::fs::remove_file(&final_path);
+                return Err(ArchiveError::Cancelled);
+            }
+            let n = entry.read(&mut buffer).map_err(|source| ArchiveError::Io {
+                path: final_path.clone(),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            out_file
+                .write_all(&buffer[..n])
+                .map_err(|source| ArchiveError::Io {
+                    path: final_path.clone(),
+                    source,
+                })?;
+            file_bytes = file_bytes.saturating_add(n as u64);
+            extracted_total = extracted_total.saturating_add(n as u64);
+            on_progress(extracted_total);
+        }
+        out_file.flush().map_err(|source| ArchiveError::Io {
+            path: final_path.clone(),
+            source,
+        })?;
+
+        let display_name = final_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        extracted.push(ExtractedFile {
+            path: final_path,
+            name: display_name,
+            size: file_bytes,
+        });
+    }
+
+    Ok(extracted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,5 +773,66 @@ mod tests {
             std::io::Read::read_to_end(&mut e1, &mut buf).expect("read");
             assert_eq!(buf, b"jpeg-bytes");
         }
+    }
+
+    #[test]
+    fn extracts_stored_and_deflated_archives_safely_with_collision_suffix() {
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip_path = dir.path().join("incoming.zip");
+        let out_dir = dir.path().join("saved");
+        std::fs::create_dir_all(&out_dir).expect("mkdir");
+        std::fs::write(out_dir.join("photo.jpg"), b"existing").expect("pre-seed");
+
+        {
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zw = zip::ZipWriter::new(file);
+
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("0/photo.jpg", deflated).expect("start 0");
+            zw.write_all(b"new-photo-data").expect("write 0");
+
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("1/../../evil:bad?.txt", stored)
+                .expect("start 1");
+            zw.write_all(b"safe-inside-save-dir").expect("write 1");
+
+            zw.start_file("2/相册/中文图片.png", deflated)
+                .expect("start 2");
+            zw.write_all(b"png-payload").expect("write 2");
+            zw.finish().expect("finish zip");
+        }
+
+        let mut last_progress = 0;
+        let files = extract_mta_zip_archive(&zip_path, &out_dir, |p| last_progress = p, || false)
+            .expect("extract");
+        assert_eq!(files.len(), 3);
+        assert!(last_progress > 0);
+
+        // Existing photo.jpg untouched; incoming becomes "photo (1).jpg"
+        assert_eq!(
+            std::fs::read(out_dir.join("photo.jpg")).expect("read orig"),
+            b"existing"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("photo (1).jpg")).expect("read dedup"),
+            b"new-photo-data"
+        );
+
+        // Traversal entry stays strictly inside out_dir with sanitized name
+        let evil_safe = out_dir.join("evil_bad_.txt");
+        assert_eq!(
+            std::fs::read(&evil_safe).expect("read sanitized"),
+            b"safe-inside-save-dir"
+        );
+
+        // Nested Chinese path preserved
+        assert_eq!(
+            std::fs::read(out_dir.join("相册").join("中文图片.png")).expect("read cjk"),
+            b"png-payload"
+        );
     }
 }

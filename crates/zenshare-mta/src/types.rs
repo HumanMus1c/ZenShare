@@ -10,13 +10,23 @@ pub enum ScanHealth {
     Unavailable { reason: String },
 }
 
+/// Passive BLE peripheral receiver state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiveHealth {
+    Idle,
+    Listening,
+    Unavailable { reason: String },
+}
+
 /// Host wireless hardware availability for MTA.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RadioStatus {
     pub bluetooth_available: bool,
     pub wifi_direct_available: bool,
+    pub ble_peripheral_supported: bool,
     pub bluetooth_detail: Option<String>,
     pub wifi_direct_detail: Option<String>,
+    pub ble_peripheral_detail: Option<String>,
 }
 
 /// Transport protocol family for a discovered or remembered peer.
@@ -41,6 +51,7 @@ pub enum TransferPhase {
     Preparing,
     GattHandshake,
     StartingWifiDirect,
+    ConnectingWifi,
     WaitingPeerConnect,
     WaitingPeerAccept,
     Transferring,

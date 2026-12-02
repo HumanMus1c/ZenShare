@@ -39,6 +39,59 @@ pub struct MtaPeerSighting {
     pub seen_at: Instant,
 }
 
+/// Build the 16-bit brand + 5GHz discovery UUID (`0x01XX` when 5GHz supported, else `0x00XX`).
+#[must_use]
+pub const fn build_brand_adv_uuid16(supports_5ghz: bool, brand_id: u8) -> u16 {
+    let high = if supports_5ghz { 0x0100u16 } else { 0x0000u16 };
+    high | (brand_id as u16)
+}
+
+/// Expand a 16-bit BLE UUID into the standard 128-bit Bluetooth SIG base UUID.
+#[must_use]
+pub const fn bluetooth_base_uuid128(uuid16: u16) -> Uuid {
+    Uuid::from_fields(
+        uuid16 as u32,
+        0x0000,
+        0x1000,
+        &[0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb],
+    )
+}
+
+/// Build the 6-byte service data section attached to the `0x01XX`/`0x00XX` brand UUID.
+#[must_use]
+pub const fn build_brand_service_data(random_prefix: [u8; 6]) -> [u8; 6] {
+    random_prefix
+}
+
+/// Build the 27-byte `0xFFFF` MTA scan-response payload carrying sender ID, truncated UTF-8 name, and 5GHz flag.
+#[must_use]
+pub fn build_scan_response_data(
+    sender_id: u16,
+    device_name: &str,
+    supports_5ghz: bool,
+) -> [u8; 27] {
+    let mut out = [0u8; 27];
+    let id_bytes = sender_id.to_be_bytes();
+    out[8] = id_bytes[0];
+    out[9] = id_bytes[1];
+
+    let trimmed = device_name.trim();
+    let name_bytes = trimmed.as_bytes();
+    if name_bytes.len() <= 16 {
+        out[10..10 + name_bytes.len()].copy_from_slice(name_bytes);
+    } else {
+        let mut end = 15;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        out[10..10 + end].copy_from_slice(&name_bytes[..end]);
+        out[10 + end] = b'\t';
+    }
+
+    out[26] = u8::from(supports_5ghz);
+    out
+}
+
 /// Format a 48-bit Bluetooth address into canonical lowercase colon-separated MAC form.
 #[must_use]
 pub fn format_ble_mac(addr: u64) -> String {
@@ -323,5 +376,58 @@ mod tests {
         let (uuid16, payload) = parse_service_data_16(&raw).expect("valid");
         assert_eq!(uuid16, 0xFFFF);
         assert_eq!(payload, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn builds_and_roundtrips_brand_and_scan_response_payloads() {
+        let uuid16 = build_brand_adv_uuid16(true, 0xFF);
+        assert_eq!(uuid16, 0x01FF);
+        assert_eq!(
+            bluetooth_base_uuid128(uuid16),
+            Uuid::from_u128(0x0000_01ff_0000_1000_8000_0080_5f9b_34fb)
+        );
+        let brand_data = build_brand_service_data([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let parsed_brand = parse_brand_service_data(uuid16, &brand_data).expect("brand");
+        assert!(parsed_brand.supports_5ghz);
+        assert_eq!(parsed_brand.brand_id, 0xFF);
+        assert_eq!(parsed_brand.brand, OemBrand::GenericMta);
+
+        let sr_short = build_scan_response_data(0x8a2f, "HumanMusic", false);
+        let parsed_short = parse_scan_response_data(&sr_short).expect("short sr");
+        assert_eq!(parsed_short.sender_id, "8a2f");
+        assert_eq!(parsed_short.name, "HumanMusic");
+        assert!(!parsed_short.supports_5ghz);
+
+        // Multi-byte UTF-8 truncation at <=15 bytes + '\t' marker
+        let sr_cjk = build_scan_response_data(0x1020, "我的超级无敌工作站电脑", true);
+        let parsed_cjk = parse_scan_response_data(&sr_cjk).expect("cjk sr");
+        assert_eq!(parsed_cjk.sender_id, "1020");
+        assert!(parsed_cjk.name.ends_with('…'));
+        assert!(parsed_cjk.supports_5ghz);
+
+        // Feed split advertisements into BleSightingAccumulator
+        let mut acc = BleSightingAccumulator::new();
+        let t0 = Instant::now();
+        let p1 = RawBleFrame {
+            ble_address: 0xAABB_CCDD_EEFF,
+            rssi: -45,
+            local_name: None,
+            service_uuids: &[ADV_SERVICE_UUID],
+            service_data_16: &[(uuid16, &brand_data)],
+        };
+        assert!(acc.ingest(&p1, t0).is_none());
+        let p2 = RawBleFrame {
+            ble_address: 0xAABB_CCDD_EEFF,
+            rssi: -44,
+            local_name: None,
+            service_uuids: &[],
+            service_data_16: &[(SCAN_RESPONSE_SERVICE_DATA_UUID16, &sr_cjk)],
+        };
+        let sighting = acc
+            .ingest(&p2, t0 + Duration::from_millis(10))
+            .expect("merged");
+        assert_eq!(sighting.sender_id, "1020");
+        assert!(sighting.supports_5ghz);
+        assert_eq!(sighting.brand, OemBrand::GenericMta);
     }
 }

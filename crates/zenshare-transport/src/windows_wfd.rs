@@ -17,13 +17,11 @@ use tracing::{info, warn};
 use windows::Devices::WiFiDirect::{
     WiFiDirectAdvertisement, WiFiDirectAdvertisementListenStateDiscoverability,
     WiFiDirectAdvertisementPublisher, WiFiDirectAdvertisementPublisherStatus,
-    WiFiDirectAdvertisementPublisherStatusChangedEventArgs, WiFiDirectConfigurationMethod,
-    WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice,
-    WiFiDirectInformationElement, WiFiDirectLegacySettings,
+    WiFiDirectAdvertisementPublisherStatusChangedEventArgs, WiFiDirectConnectionListener,
+    WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice, WiFiDirectLegacySettings,
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Security::Credentials::PasswordCredential;
-use windows::Storage::Streams::{DataWriter, IBuffer};
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_INCLUDE_PREFIX, GetAdaptersAddresses, GetIpNetTable, IP_ADAPTER_ADDRESSES_LH,
@@ -48,92 +46,6 @@ pub struct WifiAdapterSnapshot {
     pub is_wfd_virtual: bool,
 }
 
-const WFA_P2P_OUI: [u8; 3] = [0x50, 0x6F, 0x9A];
-const WFA_P2P_OUI_TYPE: u8 = 0x09;
-
-/// Parse a colon- or hyphen-separated 6-byte MAC address string.
-#[must_use]
-pub fn parse_mac_bytes(mac: &str) -> Option<[u8; 6]> {
-    let mut out = [0u8; 6];
-    let parts: Vec<&str> = mac.split([':', '-']).collect();
-    if parts.len() != 6 {
-        return None;
-    }
-    for (dst, part) in out.iter_mut().zip(parts) {
-        if part.len() != 2 {
-            return None;
-        }
-        *dst = u8::from_str_radix(part, 16).ok()?;
-    }
-    Some(out)
-}
-
-/// Build the payload bytes (after 3-byte OUI `50-6F-9A` + 1-byte type `0x09`) for a Wi-Fi Direct
-/// Group Owner P2P Information Element (Wi-Fi P2P Spec §4.2.1).
-#[must_use]
-pub fn build_p2p_go_ie_value(p2p_device_mac: Option<[u8; 6]>) -> Vec<u8> {
-    // Attribute 2: P2P Capability (2 bytes len LO/HI = 0x02,0x00; DevCap=0x25, GroupCap=0x09 = GO|Intra-BSS).
-    let mut out = vec![0x02, 0x02, 0x00, 0x25, 0x09];
-    if let Some(mac) = p2p_device_mac {
-        // Attribute 3: P2P Device ID (len=6).
-        out.extend_from_slice(&[0x03, 0x06, 0x00]);
-        out.extend_from_slice(&mac);
-    }
-    out
-}
-
-fn bytes_to_ibuffer(data: &[u8]) -> Result<IBuffer, String> {
-    let writer = DataWriter::new().map_err(|e| format!("DataWriter::new: {e}"))?;
-    writer
-        .WriteBytes(data)
-        .map_err(|e| format!("WriteBytes: {e}"))?;
-    writer
-        .DetachBuffer()
-        .map_err(|e| format!("DetachBuffer: {e}"))
-}
-
-fn attach_p2p_go_ie(
-    adv: &WiFiDirectAdvertisement,
-    device_mac: Option<[u8; 6]>,
-) -> Result<bool, String> {
-    if std::env::var("ZENSHARE_WFD_P2P_IE").is_ok_and(|v| v == "0") {
-        return Ok(false);
-    }
-    if let Ok(methods) = adv.SupportedConfigurationMethods() {
-        let count = methods.Size().unwrap_or(0);
-        let has_pbc = (0..count)
-            .any(|i| methods.GetAt(i).ok() == Some(WiFiDirectConfigurationMethod::PushButton));
-        if !has_pbc && let Err(err) = methods.Append(WiFiDirectConfigurationMethod::PushButton) {
-            warn!(error = %err, "[WIFI] Failed to append PushButton configuration method");
-        }
-    }
-
-    let ie = WiFiDirectInformationElement::new()
-        .map_err(|e| format!("WiFiDirectInformationElement::new: {e}"))?;
-    ie.SetOui(&bytes_to_ibuffer(&WFA_P2P_OUI)?)
-        .map_err(|e| format!("SetOui: {e}"))?;
-    ie.SetOuiType(WFA_P2P_OUI_TYPE)
-        .map_err(|e| format!("SetOuiType: {e}"))?;
-    let val = build_p2p_go_ie_value(device_mac);
-    ie.SetValue(&bytes_to_ibuffer(&val)?)
-        .map_err(|e| format!("SetValue: {e}"))?;
-    adv.InformationElements()
-        .map_err(|e| format!("InformationElements: {e}"))?
-        .Append(&ie)
-        .map_err(|e| format!("InformationElements::Append: {e}"))?;
-    Ok(true)
-}
-
-fn select_prestart_p2p_device_mac() -> Option<[u8; 6]> {
-    let adapters = list_wifi_adapters();
-    adapters
-        .iter()
-        .filter(|a| a.is_wfd_virtual && a.mac.is_some())
-        .min_by_key(|a| u8::from(a.desc.to_ascii_lowercase().contains("#6")))
-        .and_then(|a| a.mac.as_deref())
-        .and_then(parse_mac_bytes)
-}
-
 /// Active WinRT Wi-Fi Direct Legacy SoftAP session. Stops automatically on [`Drop`].
 pub struct WinRtWifiDirectAp {
     publisher: WiFiDirectAdvertisementPublisher,
@@ -143,7 +55,6 @@ pub struct WinRtWifiDirectAp {
     accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>>,
     active_ssid: String,
     active_psk: String,
-    p2p_ie_attached: bool,
 }
 
 fn create_connection_listener(
@@ -206,35 +117,6 @@ fn create_connection_listener(
 
 impl WinRtWifiDirectAp {
     pub async fn start(ssid: &str, passphrase: &str) -> Result<Self, TransferError> {
-        let device_mac = tokio::task::spawn_blocking(select_prestart_p2p_device_mac)
-            .await
-            .ok()
-            .flatten();
-        match Self::start_once(ssid, passphrase, true, device_mac).await {
-            Ok(ap) => Ok(ap),
-            Err(err) => {
-                // Retry without custom P2P IE only when no external conflict was diagnosed.
-                let conflict = tokio::task::spawn_blocking(detect_wfd_conflict)
-                    .await
-                    .unwrap_or_default();
-                if conflict.summary.is_some() {
-                    return Err(err);
-                }
-                warn!(
-                    %err,
-                    "[WIFI] Wi-Fi Direct start with custom P2P IE failed without host conflict; retrying without P2P IE"
-                );
-                Self::start_once(ssid, passphrase, false, device_mac).await
-            }
-        }
-    }
-
-    async fn start_once(
-        ssid: &str,
-        passphrase: &str,
-        inject_p2p_ie: bool,
-        device_mac: Option<[u8; 6]>,
-    ) -> Result<Self, TransferError> {
         let accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>> = Arc::new(Mutex::new(Vec::new()));
         let (listener, conn_token) = create_connection_listener(&accepted_peers);
 
@@ -246,7 +128,7 @@ impl WinRtWifiDirectAp {
         adv.SetIsAutonomousGroupOwnerEnabled(true)
             .map_err(|e| TransferError::WifiDirect(format!("启用 Autonomous GO 失败: {e}")))?;
         adv.SetListenStateDiscoverability(
-            WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
+            WiFiDirectAdvertisementListenStateDiscoverability::Normal,
         )
         .map_err(|e| TransferError::WifiDirect(format!("设置可发现性失败: {e}")))?;
 
@@ -267,25 +149,6 @@ impl WinRtWifiDirectAp {
         legacy
             .SetSsid(&HSTRING::from(ssid))
             .map_err(|e| TransferError::WifiDirect(format!("设置 SSID 失败: {e}")))?;
-
-        let p2p_ie_attached = if inject_p2p_ie {
-            match attach_p2p_go_ie(&adv, device_mac) {
-                Ok(attached) => {
-                    info!(
-                        p2p_ie_attached = attached,
-                        ?device_mac,
-                        "[WIFI] Attached Wi-Fi Direct P2P IE (50-6F-9A-09)"
-                    );
-                    attached
-                }
-                Err(err) => {
-                    warn!(error = %err, "[WIFI] Failed to attach custom Wi-Fi Direct P2P IE; continuing without it");
-                    false
-                }
-            }
-        } else {
-            false
-        };
 
         let notify = Arc::new(Notify::new());
         let notify_cb = Arc::clone(&notify);
@@ -324,7 +187,6 @@ impl WinRtWifiDirectAp {
             accepted_peers,
             active_ssid: ssid.to_owned(),
             active_psk: passphrase.to_owned(),
-            p2p_ie_attached,
         };
         ap.wait_until_started(ssid, passphrase, &adv, &legacy, &notify)
             .await?;
@@ -411,12 +273,6 @@ impl WinRtWifiDirectAp {
     #[must_use]
     pub fn active_credentials(&self) -> (&str, &str) {
         (&self.active_ssid, &self.active_psk)
-    }
-
-    /// Whether a Wi-Fi Alliance P2P Information Element (`50-6F-9A-09`) was attached.
-    #[must_use]
-    pub const fn p2p_ie_attached(&self) -> bool {
-        self.p2p_ie_attached
     }
 
     #[must_use]
@@ -1335,32 +1191,5 @@ mod tests {
         )
         .expect("generic conflict");
         assert!(other.contains("Microsoft Wi-Fi Direct Virtual Adapter #2"));
-    }
-
-    #[test]
-    fn parses_colon_and_dash_mac_addresses() {
-        assert_eq!(
-            parse_mac_bytes("b0:a4:60:33:6d:dd"),
-            Some([0xb0, 0xa4, 0x60, 0x33, 0x6d, 0xdd])
-        );
-        assert_eq!(
-            parse_mac_bytes("B2-A4-60-33-6D-DC"),
-            Some([0xb2, 0xa4, 0x60, 0x33, 0x6d, 0xdc])
-        );
-        assert_eq!(parse_mac_bytes("invalid"), None);
-    }
-
-    #[test]
-    fn builds_spec_compliant_p2p_go_ie_with_capability_and_device_id() {
-        let with_mac = build_p2p_go_ie_value(Some([0xb0, 0xa4, 0x60, 0x33, 0x6d, 0xdd]));
-        assert_eq!(
-            with_mac,
-            vec![
-                0x02, 0x02, 0x00, 0x25, 0x09, // P2P Capability (GO | Intra-BSS)
-                0x03, 0x06, 0x00, 0xb0, 0xa4, 0x60, 0x33, 0x6d, 0xdd, // P2P Device ID
-            ]
-        );
-        let without_mac = build_p2p_go_ie_value(None);
-        assert_eq!(without_mac, vec![0x02, 0x02, 0x00, 0x25, 0x09]);
     }
 }
