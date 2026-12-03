@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use tokio::sync::mpsc;
-use zenshare_core::config::{ConfigFile, LogLevel};
+use zenshare_core::config::{Config, ConfigFile, LogLevel};
 use zenshare_core::context_menu::{
     FirewallRequestOutcome, check_firewall_public_allowed, install_classic_and_sendto,
     install_win11_sparse, query_firewall_allowed, query_status, request_firewall_allow,
@@ -176,12 +176,26 @@ async fn main() -> ExitCode {
         1 => LogLevel::Debug,
         _ => LogLevel::Trace,
     };
-    zenshare_core::logging::init_stderr_with_level(default_level);
+    let is_operational = matches!(
+        cli.command,
+        Commands::Send { direct: true, .. }
+            | Commands::Receive { .. }
+            | Commands::Scan { .. }
+            | Commands::WfdProbe { .. }
+    );
+    if is_operational {
+        let cfg = ConfigFile::load_or_default().map_or_else(|_| Config::default(), |(c, _)| c);
+        let log_dir = cfg.effective_log_dir();
+        let _ = zenshare_core::logging::init_app_file_in(&log_dir, "zenshare.log", default_level);
+    } else {
+        zenshare_core::logging::init_stderr_with_level(default_level);
+    }
     let source = DeviceSource::requested(cli.mock);
 
     match run(cli.command, source).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            tracing::error!(error = %err, "zenshare-cli command failed");
             eprintln!("Error: {err:#}");
             ExitCode::FAILURE
         }
@@ -229,8 +243,12 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     let radio = adapter.probe_radios().await;
     let cm = query_status();
     let running = wake_pipe::probe_running();
+    let loaded_cfg = ConfigFile::load_or_default().ok().map(|(cfg, _)| cfg);
     let cfg_dir = paths::config_dir().ok();
-    let st_dir = paths::state_dir().ok();
+    let st_dir = loaded_cfg
+        .as_ref()
+        .map(Config::effective_log_dir)
+        .or_else(|| Some(paths::effective_log_dir(None)));
     let log_path = st_dir.as_ref().map(|d| d.join("zenshare.log"));
 
     #[cfg(target_os = "windows")]
@@ -270,8 +288,9 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     ) = (None, Vec::new(), Vec::new(), None);
 
     let firewall_public_allowed = check_firewall_public_allowed(cm.app_exe_path.as_deref());
-    let config_log_level = ConfigFile::load_or_default()
-        .map_or(LogLevel::Debug, |(cfg, _)| cfg.log_level)
+    let config_log_level = loaded_cfg
+        .as_ref()
+        .map_or(LogLevel::Debug, |cfg| cfg.log_level)
         .as_str()
         .to_owned();
 

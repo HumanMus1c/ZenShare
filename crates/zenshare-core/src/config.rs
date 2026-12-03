@@ -102,6 +102,7 @@ pub struct Config {
     pub receive_enabled: bool,
     pub auto_accept: bool,
     pub save_dir: Option<PathBuf>,
+    pub log_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -118,6 +119,7 @@ impl Default for Config {
             receive_enabled: true,
             auto_accept: false,
             save_dir: None,
+            log_dir: None,
         }
     }
 }
@@ -131,6 +133,12 @@ impl Config {
             .filter(|p| !p.as_os_str().is_empty())
             .or_else(|| paths::default_downloads_dir().ok())
             .unwrap_or_else(|| std::env::temp_dir().join("ZenShare"))
+    }
+
+    /// Resolve the effective directory for `zenshare.log` (`ZENSHARE_LOG_DIR` → `log_dir` → `state_dir()`).
+    #[must_use]
+    pub fn effective_log_dir(&self) -> PathBuf {
+        paths::effective_log_dir(self.log_dir.as_deref())
     }
 }
 
@@ -245,6 +253,7 @@ mod tests {
         cfg.device_name = "ThinkPad X1".to_owned();
         cfg.appearance = Appearance::Dark;
         cfg.prefer_5ghz = false;
+        cfg.log_dir = Some(dir.path().join("logs"));
         handle.save(&cfg).expect("save");
 
         let (loaded, _) = ConfigFile::load_or_default_at(&path).expect("reload");

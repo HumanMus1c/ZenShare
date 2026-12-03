@@ -15,6 +15,7 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window, div, img, px,
     rgb,
 };
+use tracing::{debug, info, warn};
 use zenshare_core::config::{Appearance, Config};
 use zenshare_core::context_menu::{self, ContextMenuStatus, FirewallRequestOutcome};
 use zenshare_core::history::{TransferDirection, TransferRecord};
@@ -162,6 +163,7 @@ impl ZenShareRoot {
     }
 
     pub fn on_external_wake(&mut self, quick_send: bool, cx: &mut Context<Self>) {
+        info!(quick_send, "[UI] External wake applied to main window");
         self.active_tab = NavTab::Devices;
         self.firewall_allowed = context_menu::query_firewall_allowed();
         if quick_send {
@@ -234,6 +236,12 @@ impl ZenShareRoot {
                     .iter()
                     .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
                     .sum();
+                info!(
+                    file_count = picked.len(),
+                    total_bytes = total,
+                    ?picked,
+                    "[UI] Selected local files"
+                );
                 let _ = this.update(app, |view, cx| {
                     view.local_selected_files = picked;
                     view.local_selected_bytes = total;
@@ -246,6 +254,7 @@ impl ZenShareRoot {
     }
 
     pub fn clear_pending_files(&mut self, cx: &mut Context<Self>) {
+        debug!("[UI] Cleared pending files selection");
         self.local_selected_files.clear();
         self.local_selected_bytes = 0;
         if self.pending_intent.is_some() {
@@ -267,6 +276,7 @@ impl ZenShareRoot {
         };
 
         if let Some(files) = existing_files {
+            info!(peer_key = %peer_key, file_count = files.len(), "[UI] Triggered send with preselected files");
             self.local_selected_bytes = 0;
             self.toast = None;
             self.dispatch_send(peer_key, files, cx);
@@ -284,6 +294,7 @@ impl ZenShareRoot {
             if let Ok(Ok(Some(picked))) = receiver.await
                 && !picked.is_empty()
             {
+                info!(peer_key = %peer_key, file_count = picked.len(), "[UI] Triggered send after file prompt");
                 let _ = this.update(app, |view, cx| {
                     view.local_selected_bytes = 0;
                     view.toast = None;
@@ -303,6 +314,7 @@ impl ZenShareRoot {
         {
             self.firewall_allowed = context_menu::query_firewall_allowed();
             if !self.firewall_allowed {
+                info!(peer_key = %peer_key, "[UI] Firewall public rule missing; prompting UAC before send");
                 self.firewall_auto_prompted = true;
                 self.firewall_busy = true;
                 self.toast =
@@ -325,19 +337,23 @@ impl ZenShareRoot {
                                 FirewallRequestOutcome::Granted
                                 | FirewallRequestOutcome::AlreadyAllowed,
                             )) => {
+                                info!("[UI] Pre-send firewall allow succeeded");
                                 view.toast = Some("防火墙已放行，正在开始传输…".to_owned());
                             }
                             Ok(Ok(FirewallRequestOutcome::CancelledByUser)) => {
+                                warn!("[UI] User cancelled pre-send firewall UAC prompt");
                                 view.toast = Some(
                                     "已跳过防火墙授权，将继续尝试发送（若连接超时请点击「申请放行」）"
                                         .to_owned(),
                                 );
                             }
                             Ok(Err(err)) => {
+                                warn!(error = %err, "[UI] Pre-send firewall allow failed");
                                 view.toast =
                                     Some(format!("防火墙放行失败，将继续尝试发送: {err}"));
                             }
                             Err(_) => {
+                                warn!("[UI] Pre-send firewall allow task aborted unexpectedly");
                                 view.toast = Some("防火墙授权后台任务意外中止".to_owned());
                             }
                         }
@@ -353,24 +369,34 @@ impl ZenShareRoot {
     }
 
     fn dispatch_send_now(&self, peer_key: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        info!(peer_key = %peer_key, file_count = paths.len(), ?paths, "[UI] Dispatching send_files");
+        let peer_key_log = peer_key.clone();
         let orch = self.orchestrator.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.rt.spawn(async move {
             let res = orch.send_files(peer_key, paths).await;
             let _ = tx.send(res);
         });
-        cx.spawn(async move |this, app| {
-            if let Ok(Err(err)) = rx.await {
+        cx.spawn(async move |this, app| match rx.await {
+            Ok(Ok(id)) => {
+                info!(transfer_id = id, peer_key = %peer_key_log, "[UI] Send dispatched");
+            }
+            Ok(Err(err)) => {
+                warn!(peer_key = %peer_key_log, error = %err, "[UI] Send command failed");
                 let _ = this.update(app, |view, cx| {
                     view.toast = Some(err.to_string());
                     cx.notify();
                 });
+            }
+            Err(_) => {
+                warn!(peer_key = %peer_key_log, "[UI] Send command channel dropped unexpectedly");
             }
         })
         .detach();
     }
 
     pub fn cancel_active_transfer(&mut self, transfer_id: u64, cx: &mut Context<Self>) {
+        info!(transfer_id, "[UI] Requested cancel_active_transfer");
         let orch = self.orchestrator.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.rt.spawn(async move {
@@ -379,6 +405,7 @@ impl ZenShareRoot {
         });
         cx.spawn(async move |this, app| {
             if let Ok(Err(err)) = rx.await {
+                warn!(transfer_id, error = %err, "[UI] cancel_active_transfer failed");
                 let _ = this.update(app, |view, cx| {
                     view.toast = Some(err.to_string());
                     cx.notify();
@@ -391,6 +418,7 @@ impl ZenShareRoot {
 
     pub fn toggle_scanning(&mut self, cx: &mut Context<Self>) {
         let next = !matches!(self.status.scan, ScanHealth::Scanning);
+        info!(next, "[UI] Toggled scanning");
         let orch = self.orchestrator.clone();
         self.rt.spawn(async move {
             orch.set_scanning(next).await;
@@ -400,10 +428,12 @@ impl ZenShareRoot {
 
     pub fn toggle_receiving(&mut self, cx: &mut Context<Self>) {
         let next = !matches!(self.status.receive, ReceiveHealth::Listening);
+        info!(next, "[UI] Toggled receiving");
         self.update_config(|cfg| cfg.receive_enabled = next, false, cx);
     }
 
     pub fn respond_incoming(&mut self, offer_id: u64, accept: bool, cx: &mut Context<Self>) {
+        info!(offer_id, accept, "[UI] Responded to incoming offer prompt");
         self.incoming_prompt = None;
         let orch = self.orchestrator.clone();
         self.rt.spawn(async move {
@@ -413,7 +443,9 @@ impl ZenShareRoot {
     }
 
     pub fn trigger_mock_incoming(&mut self, cx: &mut Context<Self>) {
+        info!("[UI] Triggered mock incoming transfer");
         if let Err(err) = self.orchestrator.trigger_mock_incoming() {
+            warn!(error = %err, "[UI] trigger_mock_incoming failed");
             self.toast = Some(format!("触发模拟接收失败: {err}"));
             cx.notify();
         }
@@ -426,6 +458,7 @@ impl ZenShareRoot {
         cx: &mut Context<Self>,
     ) {
         if let Err(err) = std::fs::create_dir_all(dir) {
+            warn!(dir = %dir.display(), label, error = %err, "[UI] Failed creating directory");
             self.toast = Some(format!("创建{label}目录失败: {err}"));
             cx.notify();
             return;
@@ -438,6 +471,7 @@ impl ZenShareRoot {
             "open_dir_in_explorer only implemented on Windows",
         ));
         if let Err(err) = res {
+            warn!(dir = %dir.display(), label, error = %err, "[UI] Failed opening directory in Explorer");
             self.toast = Some(format!("打开{label}目录失败: {err}"));
             cx.notify();
         }
@@ -459,6 +493,7 @@ impl ZenShareRoot {
             if let Ok(Ok(Some(picked))) = receiver.await
                 && let Some(dir) = picked.into_iter().next()
             {
+                info!(save_dir = %dir.display(), "[UI] Picked new save directory");
                 let _ = this.update(app, |view, cx| {
                     view.update_config(|cfg| cfg.save_dir = Some(dir), true, cx);
                 });
@@ -522,12 +557,56 @@ impl ZenShareRoot {
     }
 
     pub fn open_log_dir(&mut self, cx: &mut Context<Self>) {
-        let Ok(dir) = zenshare_core::paths::state_dir() else {
-            self.toast = Some("无法定位日志目录".to_owned());
+        let dir = zenshare_core::logging::active_log_dir()
+            .unwrap_or_else(|| self.config.effective_log_dir());
+        info!(dir = %dir.display(), "[UI] Opening log directory");
+        self.open_dir_in_explorer(&dir, "日志", cx);
+    }
+
+    pub fn pick_log_dir(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择日志文件保存目录".into()),
+        });
+        cx.spawn(async move |this, app| {
+            if let Ok(Ok(Some(picked))) = receiver.await
+                && let Some(dir) = picked.into_iter().next()
+            {
+                let _ = this.update(app, |view, cx| {
+                    view.set_log_dir(Some(dir), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn reset_log_dir(&mut self, cx: &mut Context<Self>) {
+        self.set_log_dir(None, cx);
+    }
+
+    pub fn set_log_dir(&mut self, next_dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        if zenshare_core::paths::log_dir_env_override().is_some() {
+            warn!("[UI] Ignored log_dir change because ZENSHARE_LOG_DIR is set");
+            self.toast =
+                Some("当前受环境变量 ZENSHARE_LOG_DIR 指定，无法在设置中更改目录".to_owned());
             cx.notify();
             return;
-        };
-        self.open_dir_in_explorer(&dir, "日志", cx);
+        }
+        let target_dir = zenshare_core::paths::effective_log_dir(next_dir.as_deref());
+        match zenshare_core::logging::switch_log_dir(&target_dir) {
+            Ok(new_path) => {
+                self.update_config(|cfg| cfg.log_dir = next_dir, false, cx);
+                self.toast = Some(format!("日志已切换并立即写入：{}", new_path.display()));
+                cx.notify();
+            }
+            Err(err) => {
+                warn!(dir = %target_dir.display(), error = %err, "[UI] Failed switching log directory");
+                self.toast = Some(format!("切换日志目录失败: {err}"));
+                cx.notify();
+            }
+        }
     }
 
     pub fn update_config(
@@ -568,6 +647,7 @@ impl ZenShareRoot {
                             }
                         }
                         Err(err) => {
+                            warn!(error = %err, "[UI] Failed saving config");
                             view.toast = Some(format!("保存配置失败: {err}"));
                         }
                     }
@@ -580,6 +660,7 @@ impl ZenShareRoot {
     }
 
     pub fn toggle_classic_context_menu(&mut self, cx: &mut Context<Self>) {
+        let installing = !self.context_menu.classic_menu_installed;
         let res = if self.context_menu.classic_menu_installed {
             context_menu::uninstall_classic_and_sendto()
         } else {
@@ -587,6 +668,7 @@ impl ZenShareRoot {
         };
         match res {
             Ok(st) => {
+                info!(installing, "[UI] Updated classic context menu registration");
                 self.context_menu = st;
                 self.toast = Some(if self.context_menu.classic_menu_installed {
                     "已注册右键菜单与「发送到」快捷方式".to_owned()
@@ -595,6 +677,7 @@ impl ZenShareRoot {
                 });
             }
             Err(err) => {
+                warn!(installing, error = %err, "[UI] Classic context menu toggle failed");
                 self.toast = Some(format!("右键菜单操作失败: {err}"));
             }
         }
@@ -606,6 +689,10 @@ impl ZenShareRoot {
             return;
         }
         let currently_registered = self.context_menu.win11_sparse_registered;
+        info!(
+            unregister = currently_registered,
+            "[UI] Toggling Win11 sparse context menu"
+        );
         self.win11_menu_busy = true;
         self.toast = None;
         cx.notify();
@@ -626,6 +713,10 @@ impl ZenShareRoot {
                 view.win11_menu_busy = false;
                 match res {
                     Ok(Ok(st)) => {
+                        info!(
+                            registered = st.win11_sparse_registered,
+                            "[UI] Updated Win11 context menu"
+                        );
                         view.context_menu = st;
                         view.toast = Some(if view.context_menu.win11_sparse_registered {
                             "已注册 Windows 11 原生一级右键菜单".to_owned()
@@ -634,10 +725,12 @@ impl ZenShareRoot {
                         });
                     }
                     Ok(Err(err)) => {
+                        warn!(error = %err, "[UI] Win11 context menu toggle failed");
                         view.context_menu = context_menu::query_status();
                         view.toast = Some(format!("Win11 右键菜单操作失败: {err}"));
                     }
                     Err(_) => {
+                        warn!("[UI] Win11 context menu task aborted unexpectedly");
                         view.context_menu = context_menu::query_status();
                         view.toast = Some("Win11 右键菜单后台任务意外中止".to_owned());
                     }
@@ -652,6 +745,10 @@ impl ZenShareRoot {
         if self.firewall_busy {
             return;
         }
+        info!(
+            force_reapply,
+            "[UI] Requested Windows Firewall inbound allow"
+        );
         self.firewall_busy = true;
         self.toast = None;
         cx.notify();
@@ -669,23 +766,28 @@ impl ZenShareRoot {
                 view.firewall_allowed = context_menu::query_firewall_allowed();
                 match res {
                     Ok(Ok(FirewallRequestOutcome::Granted)) => {
+                        info!("[UI] Windows Firewall inbound allow granted");
                         view.toast = Some(
                             "已为当前路径添加 Windows 防火墙（专用 + 公用网络）入站放行规则"
                                 .to_owned(),
                         );
                     }
                     Ok(Ok(FirewallRequestOutcome::AlreadyAllowed)) => {
+                        info!("[UI] Windows Firewall inbound rule already present");
                         view.toast =
                             Some("当前路径的 Windows 防火墙公用网络规则已处于放行状态".to_owned());
                     }
                     Ok(Ok(FirewallRequestOutcome::CancelledByUser)) => {
+                        warn!("[UI] User cancelled firewall UAC prompt");
                         view.toast =
                             Some("已取消管理员权限授权（UAC），未修改防火墙规则".to_owned());
                     }
                     Ok(Err(err)) => {
+                        warn!(error = %err, "[UI] Firewall allow failed");
                         view.toast = Some(format!("申请防火墙放行失败: {err}"));
                     }
                     Err(_) => {
+                        warn!("[UI] Firewall task aborted unexpectedly");
                         view.toast = Some("防火墙配置后台任务意外中止".to_owned());
                     }
                 }

@@ -28,7 +28,7 @@ use gpui_kit::{
     WeakEntity, WindowBounds, WindowOptions, WindowingRequest, px, size,
 };
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use zenshare_core::config::{Config, ConfigFile, LogLevel};
 use zenshare_core::device_memory::RememberedDeviceStore;
 use zenshare_core::device_source::{DeviceSource, MOCK_VERSION_SUFFIX};
@@ -66,11 +66,14 @@ fn app_version(demo: bool) -> String {
     }
 }
 
-fn load_stores() -> Result<LoadedStores> {
+fn load_stores() -> Result<(LoadedStores, Vec<String>)> {
+    let mut warnings = Vec::new();
     let (config, config_file) = match ConfigFile::load_or_default() {
         Ok(pair) => pair,
         Err(e) => {
-            warn!(error = %e, "could not load config.toml; using temp fallback");
+            warnings.push(format!(
+                "could not load config.toml ({e}); using temp fallback"
+            ));
             let (_, f) = ConfigFile::load_or_default_at(
                 std::env::temp_dir().join("zenshare-fallback-config.toml"),
             )?;
@@ -81,7 +84,7 @@ fn load_stores() -> Result<LoadedStores> {
     let remembered = match RememberedDeviceStore::load_or_default() {
         Ok(store) => store,
         Err(e) => {
-            warn!(error = %e, "could not load devices.toml; starting empty");
+            warnings.push(format!("could not load devices.toml ({e}); starting empty"));
             RememberedDeviceStore::load_or_default_at(
                 std::env::temp_dir().join("zenshare-fallback-devices.toml"),
             )?
@@ -91,19 +94,22 @@ fn load_stores() -> Result<LoadedStores> {
     let history = match TransferHistoryStore::load_or_default() {
         Ok(store) => store,
         Err(e) => {
-            warn!(error = %e, "could not load history.toml; starting empty");
+            warnings.push(format!("could not load history.toml ({e}); starting empty"));
             TransferHistoryStore::load_or_default_at(
                 std::env::temp_dir().join("zenshare-fallback-history.toml"),
             )?
         }
     };
 
-    Ok(LoadedStores {
-        config,
-        config_file,
-        remembered,
-        history,
-    })
+    Ok((
+        LoadedStores {
+            config,
+            config_file,
+            remembered,
+            history,
+        },
+        warnings,
+    ))
 }
 
 fn build_completion_hook() -> TransferCompletionHook {
@@ -306,12 +312,15 @@ fn spawn_background_services(
             while let Some(cmd) = wake_rx.recv().await {
                 match cmd {
                     WakeCommand::Show => {
+                        info!("[WAKE] Received Show command");
                         let _ = app_tx_wake.send(AppEvent::OpenWindow { quick_send: false });
                     }
                     WakeCommand::Send { paths } => {
+                        info!(count = paths.len(), ?paths, "[WAKE] Received Send command");
                         batcher_wake.enqueue(paths).await;
                     }
                     WakeCommand::Quit => {
+                        info!("[WAKE] Received Quit command");
                         let _ = app_tx_wake.send(AppEvent::Quit);
                         break;
                     }
@@ -336,12 +345,15 @@ fn spawn_background_services(
             while let Some(action) = tray_rx.recv().await {
                 match action {
                     tray_windows::TrayAction::ShowGui => {
+                        info!("[TRAY] Open GUI requested");
                         let _ = app_tx.send(AppEvent::OpenWindow { quick_send: false });
                     }
                     tray_windows::TrayAction::ToggleScan(enable) => {
+                        info!(enable, "[TRAY] Toggle scan requested");
                         orch_tray.set_scanning(enable).await;
                     }
                     tray_windows::TrayAction::Quit => {
+                        info!("[TRAY] Quit requested");
                         let _ = app_tx.send(AppEvent::Quit);
                         break;
                     }
@@ -363,6 +375,7 @@ fn install_window_close_handler(
         if !cx.windows().is_empty() {
             return;
         }
+        debug!("[WINDOW] Main window closed; scheduling Headless transition");
         *active_root_close.borrow_mut() = None;
         if detach_scheduled.get() {
             return;
@@ -378,6 +391,7 @@ fn install_window_close_handler(
             cx.update(|cx| {
                 flag.set(false);
                 if cx.windows().is_empty() && cx.graphical_environment().is_some() {
+                    debug!("[WINDOW] Switching windowing mode to Headless");
                     cx.request_windowing(WindowingRequest::Headless).detach();
                 }
             });
@@ -400,6 +414,7 @@ fn spawn_app_event_loop(
         while let Some(ev) = app_rx.recv().await {
             match ev {
                 AppEvent::OpenWindow { quick_send } => {
+                    info!(quick_send, "[WINDOW] Opening or focusing main window");
                     if let Err(err) = ensure_window_open_or_focus(
                         &orchestrator,
                         &observable,
@@ -415,6 +430,7 @@ fn spawn_app_event_loop(
                     }
                 }
                 AppEvent::Quit => {
+                    info!("[APP] Shutting down background services and quitting");
                     rt.block_on(async {
                         orchestrator.stop_discovery().await;
                         orchestrator.stop_receiver().await;
@@ -481,6 +497,21 @@ fn log_startup_banner(
     );
 }
 
+fn init_desktop_logging(
+    demo: bool,
+    background: bool,
+    stores: &LoadedStores,
+    store_warnings: Vec<String>,
+) {
+    let log_dir = stores.config.effective_log_dir();
+    let log_info =
+        zenshare_core::logging::init_app_file_in(&log_dir, "zenshare.log", stores.config.log_level);
+    for msg in store_warnings {
+        warn!("{msg}");
+    }
+    log_startup_banner(demo, background, &log_info, stores.config.log_level);
+}
+
 fn main() -> Result<()> {
     let parsed = parse_args();
 
@@ -495,17 +526,9 @@ fn main() -> Result<()> {
         Err(e) => return Err(anyhow::Error::from(e)),
     };
 
-    let log_info = zenshare_core::logging::init_app_file("zenshare.log", LogLevel::Debug);
-
     let demo = DeviceSource::requested(parsed.mock_flag).is_mock();
-    let stores = load_stores()?;
-    zenshare_core::logging::apply_level(stores.config.log_level);
-    log_startup_banner(
-        demo,
-        parsed.background_flag,
-        &log_info,
-        stores.config.log_level,
-    );
+    let (stores, store_warnings) = load_stores()?;
+    init_desktop_logging(demo, parsed.background_flag, &stores, store_warnings);
     i18n::set_locale(stores.config.language.as_deref());
     #[cfg(target_os = "windows")]
     if !demo {

@@ -330,18 +330,90 @@ fn diagnostics_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> imp
                 .child(Tab::new().label("Trace")),
             cx,
         ))
-        .child(control_row(
-            "运行日志文件",
-            "定位 zenshare.log 所在目录以便反馈与排障（单文件上限 5 MB，自动轮转保留 5 份）",
-            Button::new("btn-open-log-dir")
+        .child(log_file_row(root, cx))
+}
+
+fn log_file_row(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
+    let env_override = zenshare_core::paths::log_dir_env_override().is_some();
+    let active_log_path = zenshare_core::logging::active_log_path()
+        .unwrap_or_else(|| root.config.effective_log_dir().join("zenshare.log"));
+    let log_path_text = if env_override {
+        format!(
+            "{}（由环境变量 ZENSHARE_LOG_DIR 指定）",
+            active_log_path.display()
+        )
+    } else {
+        format!(
+            "{}（单文件上限 5 MB，自动轮转保留 5 份）",
+            active_log_path.display()
+        )
+    };
+
+    let mut log_actions = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .flex_shrink_0()
+        .child(
+            Button::new("btn-pick-log-dir")
                 .outline()
                 .small()
-                .label("打开目录")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_log_dir(cx);
+                .disabled(env_override)
+                .label("更改目录")
+                .on_click(cx.listener(|_this, _, _, cx| {
+                    ZenShareRoot::pick_log_dir(cx);
                 })),
-            cx,
-        ))
+        );
+    if root.config.log_dir.is_some() && !env_override {
+        log_actions = log_actions.child(
+            Button::new("btn-reset-log-dir")
+                .outline()
+                .small()
+                .label("恢复默认")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.reset_log_dir(cx);
+                })),
+        );
+    }
+    log_actions = log_actions.child(
+        Button::new("btn-open-log-dir")
+            .outline()
+            .small()
+            .label("打开目录")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_log_dir(cx);
+            })),
+    );
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Theme::text_primary(cx))
+                        .child("运行日志文件"),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(Theme::text_muted(cx))
+                        .child(log_path_text),
+                ),
+        )
+        .child(log_actions)
 }
 
 fn protocol_group(root: &ZenShareRoot, cx: &App) -> impl IntoElement {

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use zenshare_mta::archive::collect_zip_inputs;
 use zenshare_mta::{OemBrand, RadioStatus, ReceiveHealth, ScanHealth, TransferPhase};
 use zenshare_transport::{
@@ -217,6 +217,7 @@ impl Orchestrator {
                 drop(guard);
                 self.observable.set_incoming_prompt(None);
                 self.observable.set_receive_health(ReceiveHealth::Idle);
+                info!("[RECEIVE] Stopped BLE GATT receiver");
                 return;
             }
             ReceiverConfig {
@@ -233,6 +234,7 @@ impl Orchestrator {
             Ok(handle) => {
                 self.inner.lock().await.receiver_handle = Some(handle);
                 self.observable.set_receive_health(ReceiveHealth::Listening);
+                info!(save_dir = %save_dir.display(), "[RECEIVE] Started BLE GATT receiver");
                 let this = self.clone();
                 tokio::spawn(async move {
                     this.process_receiver_events(rx_ev, save_dir).await;
@@ -264,7 +266,12 @@ impl Orchestrator {
             }
         };
         self.observable.set_incoming_prompt(None);
-        tx_opt.is_some_and(|tx| tx.send(accept).is_ok())
+        let delivered = tx_opt.is_some_and(|tx| tx.send(accept).is_ok());
+        info!(
+            id,
+            accept, delivered, "[RECEIVE] Responded to incoming offer"
+        );
+        delivered
     }
 
     pub fn trigger_mock_incoming(&self) -> Result<(), String> {
@@ -273,7 +280,9 @@ impl Orchestrator {
 
     pub async fn stop_discovery(&self) {
         let mut guard = self.inner.lock().await;
-        guard.discovery_handle = None;
+        if guard.discovery_handle.take().is_some() {
+            info!("[SCAN] Stopped discovery");
+        }
     }
 
     pub async fn set_scanning(&self, enabled: bool) {
@@ -283,6 +292,7 @@ impl Orchestrator {
             guard.discovery_handle = None;
             drop(guard);
             self.observable.set_scan_and_radio(ScanHealth::Idle, radio);
+            info!("[SCAN] Discovery stopped");
             return;
         }
         if guard.discovery_handle.is_some() {
@@ -299,6 +309,7 @@ impl Orchestrator {
                 self.inner.lock().await.discovery_handle = Some(handle);
                 self.observable
                     .set_scan_and_radio(ScanHealth::Scanning, radio);
+                info!("[SCAN] Discovery started");
 
                 let this = self.clone();
                 tokio::spawn(async move {
@@ -383,10 +394,11 @@ impl Orchestrator {
         peer_key: String,
         paths: Vec<PathBuf>,
     ) -> Result<u64, TransferCommandError> {
-        let (_, specs) =
-            collect_zip_inputs(&paths).map_err(|e| TransferCommandError::InvalidFiles {
-                message: e.to_string(),
-            })?;
+        let (_, specs) = collect_zip_inputs(&paths).map_err(|e| {
+            let message = e.to_string();
+            warn!(peer_key = %peer_key, error = %message, "[TRANSFER] Invalid input files for send");
+            TransferCommandError::InvalidFiles { message }
+        })?;
         let total_bytes: u64 = specs.iter().map(|s| s.size).sum();
         let file_count = specs.len();
         let primary_file_name = specs.first().map_or_else(String::new, |s| s.name.clone());
@@ -395,9 +407,11 @@ impl Orchestrator {
         let (transfer_id, local_device_name, prefer_5ghz, peer, cancel, peer_display_name) = {
             let mut guard = self.inner.lock().await;
             if guard.running_transfer.is_some() {
+                warn!(peer_key = %peer_key, "[TRANSFER] Rejected send_files because another transfer is active");
                 return Err(TransferCommandError::Busy);
             }
             let Some(peer) = guard.live_peers.get(&peer_key).cloned() else {
+                warn!(peer_key = %peer_key, "[TRANSFER] Rejected send_files because peer is offline or unknown");
                 return Err(TransferCommandError::UnknownPeer { key: peer_key });
             };
             let peer_display = guard
@@ -514,34 +528,11 @@ impl Orchestrator {
             total_bytes: meta.total_bytes,
             speed_bps: 0,
             file_count: meta.file_count,
-            primary_file_name: meta.primary_file_name,
+            primary_file_name: meta.primary_file_name.clone(),
             save_dir: None,
         });
 
-        let outcome = match &result {
-            Ok(info) => {
-                final_transfer.phase = TransferPhase::Completed;
-                final_transfer.bytes_sent = final_transfer.total_bytes;
-                info!(peer = %meta.peer.name, bytes = info.bytes_sent, "Transfer completed");
-                TransferOutcome::Completed
-            }
-            Err(TransferError::Rejected) => {
-                final_transfer.phase = TransferPhase::Rejected;
-                TransferOutcome::Rejected
-            }
-            Err(TransferError::Cancelled) => {
-                final_transfer.phase = TransferPhase::Cancelled;
-                TransferOutcome::Cancelled
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                warn!(peer = %meta.peer.name, error = %msg, "Transfer failed");
-                final_transfer.phase = TransferPhase::Failed {
-                    message: msg.clone(),
-                };
-                TransferOutcome::Failed { message: msg }
-            }
-        };
+        let outcome = classify_tx_outcome(&result, &meta, &mut final_transfer);
 
         let finished_unix = now_unix();
         let history_snapshot = {
@@ -591,15 +582,26 @@ impl Orchestrator {
         if let Some(running) = &guard.running_transfer
             && running.id == transfer_id
         {
+            info!(
+                transfer_id,
+                direction = "send",
+                "[TRANSFER] Cancelling active transfer"
+            );
             running.cancel.cancel();
             return Ok(());
         }
         if let Some((rx_id, cancel)) = &guard.incoming_cancel
             && *rx_id == transfer_id
         {
+            info!(
+                transfer_id,
+                direction = "receive",
+                "[TRANSFER] Cancelling incoming transfer"
+            );
             cancel.cancel();
             return Ok(());
         }
+        warn!(transfer_id, "[TRANSFER] No active transfer found to cancel");
         Err(TransferCommandError::NoActiveTransfer { id: transfer_id })
     }
 
@@ -622,16 +624,19 @@ impl Orchestrator {
                         now_unix(),
                     );
                 } else {
+                    warn!(peer_key = %peer_key, "[DEVICE] Cannot pin/rename unknown offline peer");
                     return Err(ConfigCommandError::UnknownPeer { key: peer_key });
                 }
             }
-            guard.remembered.set_alias_and_pin(&peer_key, alias, pinned);
             guard
                 .remembered
-                .save()
-                .map_err(|e| ConfigCommandError::SaveFailed {
-                    message: e.to_string(),
-                })?;
+                .set_alias_and_pin(&peer_key, alias.clone(), pinned);
+            guard.remembered.save().map_err(|e| {
+                let message = e.to_string();
+                warn!(peer_key = %peer_key, error = %message, "[DEVICE] Failed saving device memory");
+                ConfigCommandError::SaveFailed { message }
+            })?;
+            info!(peer_key = %peer_key, ?alias, pinned, "[DEVICE] Updated remembered device");
         }
         self.publish_merged_peers().await;
         Ok(())
@@ -641,14 +646,15 @@ impl Orchestrator {
         {
             let mut guard = self.inner.lock().await;
             if !guard.remembered.forget(&peer_key) {
+                warn!(peer_key = %peer_key, "[DEVICE] Cannot forget unknown device");
                 return Err(ConfigCommandError::UnknownPeer { key: peer_key });
             }
-            guard
-                .remembered
-                .save()
-                .map_err(|e| ConfigCommandError::SaveFailed {
-                    message: e.to_string(),
-                })?;
+            guard.remembered.save().map_err(|e| {
+                let message = e.to_string();
+                warn!(peer_key = %peer_key, error = %message, "[DEVICE] Failed saving after forget");
+                ConfigCommandError::SaveFailed { message }
+            })?;
+            info!(peer_key = %peer_key, "[DEVICE] Forgot remembered device");
         }
         self.publish_merged_peers().await;
         Ok(())
@@ -657,12 +663,11 @@ impl Orchestrator {
     pub async fn apply_config(&self, config: Config) -> Result<(), ConfigCommandError> {
         let restart_receiver = {
             let mut guard = self.inner.lock().await;
-            guard
-                .config_file
-                .save(&config)
-                .map_err(|e| ConfigCommandError::SaveFailed {
-                    message: e.to_string(),
-                })?;
+            guard.config_file.save(&config).map_err(|e| {
+                let message = e.to_string();
+                warn!(error = %message, "[CONFIG] Failed saving config.toml");
+                ConfigCommandError::SaveFailed { message }
+            })?;
             let prev = &guard.config;
             let need_restart = prev.receive_enabled != config.receive_enabled
                 || (config.receive_enabled
@@ -671,6 +676,14 @@ impl Orchestrator {
                         || prev.save_dir != config.save_dir
                         || prev.auto_accept != config.auto_accept));
             guard.config = config.clone();
+            info!(
+                device_name = %config.device_name,
+                log_level = config.log_level.as_str(),
+                log_dir = ?config.log_dir,
+                save_dir = ?config.save_dir,
+                receive_enabled = config.receive_enabled,
+                "[CONFIG] Saved config.toml"
+            );
             need_restart
         };
         self.observable.set_config(config.clone());
@@ -1009,6 +1022,61 @@ impl IncomingSessionMeta {
     }
 }
 
+fn classify_tx_outcome(
+    result: &Result<zenshare_transport::TransferOutcomeInfo, TransferError>,
+    meta: &TransferRecordMeta,
+    final_transfer: &mut ActiveTransfer,
+) -> TransferOutcome {
+    match result {
+        Ok(info) => {
+            final_transfer.phase = TransferPhase::Completed;
+            final_transfer.bytes_sent = final_transfer.total_bytes;
+            info!(
+                transfer_id = meta.transfer_id,
+                peer = %meta.peer.name,
+                peer_key = %meta.peer.key,
+                bytes = info.bytes_sent,
+                "[TRANSFER] Transfer completed"
+            );
+            TransferOutcome::Completed
+        }
+        Err(TransferError::Rejected) => {
+            warn!(
+                transfer_id = meta.transfer_id,
+                peer = %meta.peer.name,
+                peer_key = %meta.peer.key,
+                "[TRANSFER] Recipient rejected transfer"
+            );
+            final_transfer.phase = TransferPhase::Rejected;
+            TransferOutcome::Rejected
+        }
+        Err(TransferError::Cancelled) => {
+            info!(
+                transfer_id = meta.transfer_id,
+                peer = %meta.peer.name,
+                peer_key = %meta.peer.key,
+                "[TRANSFER] Transfer cancelled"
+            );
+            final_transfer.phase = TransferPhase::Cancelled;
+            TransferOutcome::Cancelled
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            error!(
+                transfer_id = meta.transfer_id,
+                peer = %meta.peer.name,
+                peer_key = %meta.peer.key,
+                error = %msg,
+                "[TRANSFER] Transfer failed"
+            );
+            final_transfer.phase = TransferPhase::Failed {
+                message: msg.clone(),
+            };
+            TransferOutcome::Failed { message: msg }
+        }
+    }
+}
+
 fn classify_rx_outcome(
     result: &Result<(), TransferError>,
     sender_name: &str,
@@ -1039,16 +1107,18 @@ fn classify_rx_outcome(
             TransferOutcome::Completed
         }
         Err(TransferError::Rejected) => {
+            warn!(sender = %sender_name, "[RECEIVE] Transfer rejected");
             final_transfer.phase = TransferPhase::Rejected;
             TransferOutcome::Rejected
         }
         Err(TransferError::Cancelled) => {
+            info!(sender = %sender_name, "[RECEIVE] Transfer cancelled");
             final_transfer.phase = TransferPhase::Cancelled;
             TransferOutcome::Cancelled
         }
         Err(err) => {
             let msg = err.to_string();
-            warn!(sender = %sender_name, error = %msg, "[RECEIVE] Transfer failed");
+            error!(sender = %sender_name, error = %msg, "[RECEIVE] Transfer failed");
             final_transfer.phase = TransferPhase::Failed {
                 message: msg.clone(),
             };
