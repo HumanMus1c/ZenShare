@@ -187,10 +187,16 @@ fn handle_p2p_write_request(
         if let Some(raw) = value {
             match decode_and_decrypt_p2p(&raw, security) {
                 Ok(p2p) => {
+                    let psk_len = p2p.psk.len();
+                    let psk_printable =
+                        !p2p.psk.is_empty() && p2p.psk.bytes().all(|b| b.is_ascii_graphic());
                     info!(
                         id = p2p.id.as_deref().unwrap_or("-"),
                         ssid = %p2p.ssid,
                         port = p2p.port,
+                        psk_len,
+                        psk_printable,
+                        mac = %p2p.mac,
                         "[BLE-RX] Received decrypted sender P2pInfo via CHAR_P2P"
                     );
                     let _ = p2p_tx.send(p2p);
