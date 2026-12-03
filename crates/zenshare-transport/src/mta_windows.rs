@@ -134,8 +134,13 @@ async fn diagnose_ws_timeout(
             port
         ));
     }
+    if wfd_ap.should_omit_ssid_psk() {
+        return TransferError::Timeout(format!(
+            "{msg}（35s 内未检测到对端接入 P2P MAC {local_mac}，首次配对请在手机端打开「WLAN 直连」页面保持可发现；若手机弹出 8 位 WPS PIN 码，请通过配对流程完成验证）"
+        ));
+    }
     TransferError::Timeout(format!(
-        "{msg}（35s 内未检测到对端接入热点 {ssid} / MAC {local_mac}，请确认对端未处于锁屏且本机未开启 Windows 移动热点）"
+        "{msg}（35s 内未检测到对端接入热点 {ssid} / MAC {local_mac}，请确认对端未处于锁屏且本机未开启 Windows 移动热点；若小米/澎湃 OS 手机拒绝无 P2P IE 的热点，可尝试设置 ZENSHARE_WFD_MODE=p2p-mac）"
     ))
 }
 
