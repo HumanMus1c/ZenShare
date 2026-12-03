@@ -122,3 +122,46 @@ pub fn build_mta_client_config() -> Arc<ClientConfig> {
         .with_no_client_auth();
     Arc::new(cfg)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn ephemeral_server_accepts_tls12_client() {
+        let server_cfg = build_ephemeral_server_config(&[]).expect("build server config");
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr: SocketAddr = listener.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let tls = acceptor.accept(tcp).await.expect("server tls accept");
+            tls.get_ref().1.protocol_version()
+        });
+
+        let client_cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyMtaServerCert))
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let server_name = ServerName::try_from("localhost").expect("server name");
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .expect("client tls connect");
+        let client_proto = tls.get_ref().1.protocol_version();
+        let server_proto = server_task.await.expect("server join");
+
+        assert_eq!(client_proto, Some(rustls::ProtocolVersion::TLSv1_2));
+        assert_eq!(server_proto, Some(rustls::ProtocolVersion::TLSv1_2));
+    }
+}
