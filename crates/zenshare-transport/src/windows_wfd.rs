@@ -15,8 +15,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 use windows::Devices::Enumeration::{
-    DevicePairingKinds, DevicePairingProtectionLevel, DevicePairingRequestedEventArgs,
-    DevicePairingResultStatus,
+    DeviceInformation, DevicePairingKinds, DevicePairingProtectionLevel,
+    DevicePairingRequestedEventArgs, DevicePairingResultStatus,
 };
 use windows::Devices::WiFiDirect::{
     WiFiDirectAdvertisement, WiFiDirectAdvertisementListenStateDiscoverability,
@@ -24,6 +24,7 @@ use windows::Devices::WiFiDirect::{
     WiFiDirectAdvertisementPublisherStatusChangedEventArgs, WiFiDirectConfigurationMethod,
     WiFiDirectConnectionListener, WiFiDirectConnectionParameters,
     WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice, WiFiDirectLegacySettings,
+    WiFiDirectPairingProcedure,
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Security::Credentials::PasswordCredential;
@@ -82,6 +83,49 @@ pub fn wfd_start_mode_from_env() -> WfdStartMode {
     }
 }
 
+fn pbc_only_from_env() -> bool {
+    std::env::var("ZENSHARE_WFD_CONFIG_METHODS")
+        .ok()
+        .is_some_and(|val| val.trim().eq_ignore_ascii_case("pbc"))
+}
+
+fn supported_config_methods(pbc_only: bool) -> &'static [WiFiDirectConfigurationMethod] {
+    if pbc_only {
+        &[WiFiDirectConfigurationMethod::PushButton]
+    } else {
+        &[
+            WiFiDirectConfigurationMethod::PushButton,
+            WiFiDirectConfigurationMethod::DisplayPin,
+            WiFiDirectConfigurationMethod::ProvidePin,
+        ]
+    }
+}
+
+fn wait_for_wfd_pin_from_env() -> Option<String> {
+    if let Ok(pin) = std::env::var("ZENSHARE_WFD_PIN") {
+        let trimmed = pin.trim().to_owned();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let pin_file = std::env::var("ZENSHARE_WFD_PIN_FILE").ok()?;
+    let pin_file = pin_file.trim();
+    if pin_file.is_empty() {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if let Ok(contents) = std::fs::read_to_string(pin_file) {
+            let trimmed = contents.trim().to_owned();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
+}
+
 /// Snapshot of a Windows Wi-Fi / Wireless / Wi-Fi Direct network adapter.
 #[derive(Debug, Clone)]
 pub struct WifiAdapterSnapshot {
@@ -102,17 +146,145 @@ pub struct WinRtWifiDirectAp {
     listener: Option<WiFiDirectConnectionListener>,
     conn_token: Option<i64>,
     accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    paired_devices: Arc<Mutex<Vec<DeviceInformation>>>,
     mode: WfdStartMode,
     active_ssid: String,
     active_psk: String,
 }
 
+fn pair_p2p_device_custom(dev_info: &DeviceInformation, pbc_only: bool) -> bool {
+    let Ok(pairing) = dev_info.Pairing() else {
+        warn!("[WIFI] DeviceInformation.Pairing unavailable for P2P custom pairing");
+        return false;
+    };
+    let Ok(custom) = pairing.Custom() else {
+        warn!("[WIFI] DeviceInformationPairing.Custom unavailable");
+        return false;
+    };
+    let Ok(params) = WiFiDirectConnectionParameters::new() else {
+        warn!("[WIFI] WiFiDirectConnectionParameters::new failed");
+        return false;
+    };
+    if let Err(err) = params.SetGroupOwnerIntent(14) {
+        warn!(error = %err, "[WIFI] SetGroupOwnerIntent(14) failed");
+    }
+    if let Err(err) = params.SetPreferredPairingProcedure(WiFiDirectPairingProcedure::Invitation) {
+        warn!(error = %err, "[WIFI] SetPreferredPairingProcedure(Invitation) failed");
+    }
+    if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
+        for &method in supported_config_methods(pbc_only) {
+            if let Err(err) = methods.Append(method) {
+                warn!(?method, error = %err, "[WIFI] Failed to append PreferenceOrderedConfigurationMethod");
+            }
+        }
+    }
+    let pairing_token = custom
+        .PairingRequested(&TypedEventHandler::new(
+            |_sender, args: windows_core::Ref<'_, DevicePairingRequestedEventArgs>| {
+                if let Some(args) = args.as_ref() {
+                    let deferral = args.GetDeferral().ok();
+                    let kind = args.PairingKind().ok();
+                    let pin = args.Pin().ok().map(|s| s.to_string_lossy());
+                    info!(?kind, ?pin, "[WIFI] CustomPairing PairingRequested");
+                    match kind {
+                        Some(DevicePairingKinds::ConfirmOnly | DevicePairingKinds::DisplayPin) => {
+                            if let Err(err) = args.Accept() {
+                                warn!(error = %err, "[WIFI] CustomPairing Accept failed");
+                            }
+                        }
+                        Some(DevicePairingKinds::ProvidePin) => {
+                            if let Some(supplied_pin) = wait_for_wfd_pin_from_env() {
+                                info!(
+                                    pin_len = supplied_pin.len(),
+                                    "[WIFI] Accepting ProvidePin with supplied PIN"
+                                );
+                                if let Err(err) = args.AcceptWithPin(&HSTRING::from(supplied_pin)) {
+                                    warn!(error = %err, "[WIFI] CustomPairing AcceptWithPin failed");
+                                }
+                            } else {
+                                warn!(
+                                    "[WIFI] Peer requested ProvidePin and no ZENSHARE_WFD_PIN / ZENSHARE_WFD_PIN_FILE was supplied"
+                                );
+                            }
+                        }
+                        other => {
+                            warn!(?other, "[WIFI] Unhandled PairingKind in CustomPairing");
+                        }
+                    }
+                    if let Some(d) = deferral {
+                        let _ = d.Complete();
+                    }
+                }
+                Ok(())
+            },
+        ))
+        .ok();
+
+    let kinds = if pbc_only {
+        DevicePairingKinds::ConfirmOnly
+    } else {
+        DevicePairingKinds::ConfirmOnly
+            | DevicePairingKinds::DisplayPin
+            | DevicePairingKinds::ProvidePin
+    };
+    let paired = match custom
+        .PairWithProtectionLevelAndSettingsAsync(
+            kinds,
+            DevicePairingProtectionLevel::Default,
+            &params,
+        )
+        .and_then(|op| op.join())
+    {
+        Ok(res) => {
+            let status = res.Status().ok();
+            info!(?status, "[WIFI] CustomPairing result");
+            let ok = matches!(
+                status,
+                Some(DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired)
+            );
+            if !ok {
+                warn!(?status, "[WIFI] CustomPairing did not reach Paired status");
+            }
+            ok
+        }
+        Err(err) => {
+            warn!(error = %err, "[WIFI] CustomPairing PairWithProtectionLevelAndSettingsAsync failed");
+            false
+        }
+    };
+    if let Some(tok) = pairing_token {
+        let _ = custom.RemovePairingRequested(tok);
+    }
+    paired
+}
+
+fn open_and_record_wfd_device(
+    dev_id: &HSTRING,
+    peers_clone: &Arc<Mutex<Vec<WiFiDirectDevice>>>,
+) -> Result<(), windows_core::Error> {
+    let wfd_dev = WiFiDirectDevice::FromIdAsync(dev_id).and_then(|op| op.join())?;
+    let conn_status = wfd_dev.ConnectionStatus().ok();
+    let adapter_snapshot = query_wifi_direct_adapter();
+    info!(
+        ?conn_status,
+        p2p_mac = ?adapter_snapshot.p2p_mac,
+        ipv4s = ?adapter_snapshot.ipv4_addrs,
+        "[WIFI] Accepted Wi-Fi Direct P2P peer connection"
+    );
+    if let Ok(mut guard) = peers_clone.lock() {
+        guard.push(wfd_dev);
+    }
+    Ok(())
+}
+
 fn handle_incoming_connection_request(
     dev_id: HSTRING,
     dev_name: String,
-    dev_info: &windows::Devices::Enumeration::DeviceInformation,
+    dev_info: &DeviceInformation,
     legacy_enabled: bool,
+    pbc_only: bool,
     peers_clone: &Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    paired_clone: &Arc<Mutex<Vec<DeviceInformation>>>,
 ) {
     let pairing = dev_info.Pairing().ok();
     let is_paired = pairing
@@ -125,118 +297,56 @@ fn handle_incoming_connection_request(
         device_id = %id_str,
         is_paired,
         legacy_enabled,
+        pbc_only,
         "[WIFI] Handling Wi-Fi Direct P2P connection request"
     );
 
-    if !is_paired && !legacy_enabled {
-        let Some(pairing) = pairing else {
-            warn!("[WIFI] DeviceInformation.Pairing unavailable for P2P custom pairing");
-            return;
-        };
-        let Ok(custom) = pairing.Custom() else {
-            warn!("[WIFI] DeviceInformationPairing.Custom unavailable");
-            return;
-        };
-        let Ok(params) = WiFiDirectConnectionParameters::new() else {
-            warn!("[WIFI] WiFiDirectConnectionParameters::new failed");
-            return;
-        };
-        if let Err(err) = params.SetGroupOwnerIntent(15) {
-            warn!(error = %err, "[WIFI] SetGroupOwnerIntent(15) failed");
-        }
-        if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
-            for method in [
-                WiFiDirectConfigurationMethod::PushButton,
-                WiFiDirectConfigurationMethod::DisplayPin,
-                WiFiDirectConfigurationMethod::ProvidePin,
-            ] {
-                if let Err(err) = methods.Append(method) {
-                    warn!(?method, error = %err, "[WIFI] Failed to append PreferenceOrderedConfigurationMethod");
+    if is_paired {
+        match open_and_record_wfd_device(&dev_id, peers_clone) {
+            Ok(()) => {
+                if let Ok(mut guard) = paired_clone.lock() {
+                    guard.push(dev_info.clone());
                 }
-            }
-        }
-        let pairing_token = custom
-            .PairingRequested(&TypedEventHandler::new(
-                |_sender, args: windows_core::Ref<'_, DevicePairingRequestedEventArgs>| {
-                    if let Some(args) = args.as_ref() {
-                        let deferral = args.GetDeferral().ok();
-                        let kind = args.PairingKind().ok();
-                        let pin = args.Pin().ok().map(|s| s.to_string_lossy());
-                        info!(?kind, ?pin, "[WIFI] CustomPairing PairingRequested");
-                        match kind {
-                            Some(
-                                DevicePairingKinds::ConfirmOnly | DevicePairingKinds::DisplayPin,
-                            ) => {
-                                if let Err(err) = args.Accept() {
-                                    warn!(error = %err, "[WIFI] CustomPairing Accept failed");
-                                }
-                            }
-                            Some(DevicePairingKinds::ProvidePin) => {
-                                warn!("[WIFI] Peer requested ProvidePin (PIN entry on Windows required)");
-                            }
-                            other => {
-                                warn!(?other, "[WIFI] Unhandled PairingKind in CustomPairing");
-                            }
-                        }
-                        if let Some(d) = deferral {
-                            let _ = d.Complete();
-                        }
-                    }
-                    Ok(())
-                },
-            ))
-            .ok();
-
-        let kinds = DevicePairingKinds::ConfirmOnly
-            | DevicePairingKinds::DisplayPin
-            | DevicePairingKinds::ProvidePin;
-        match custom
-            .PairWithProtectionLevelAndSettingsAsync(
-                kinds,
-                DevicePairingProtectionLevel::Default,
-                &params,
-            )
-            .and_then(|op| op.join())
-        {
-            Ok(res) => {
-                let status = res.Status().ok();
-                info!(?status, "[WIFI] CustomPairing result");
-                if status != Some(DevicePairingResultStatus::Paired) {
-                    warn!(?status, "[WIFI] CustomPairing did not reach Paired status");
-                }
+                return;
             }
             Err(err) => {
-                warn!(error = %err, "[WIFI] CustomPairing PairWithProtectionLevelAndSettingsAsync failed");
+                warn!(
+                    error = %err,
+                    "[WIFI] Already-paired WiFiDirectDevice::FromIdAsync failed; unpairing and re-pairing"
+                );
+                if let Some(p) = pairing
+                    && let Ok(res) = p.UnpairAsync().and_then(|op| op.join())
+                {
+                    let status = res.Status().ok();
+                    info!(?status, "[WIFI] Stale P2P unpair result");
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                let refreshed = DeviceInformation::CreateFromIdAsync(&dev_id)
+                    .and_then(|op| op.join())
+                    .unwrap_or_else(|_| dev_info.clone());
+                let paired_ok = pair_p2p_device_custom(&refreshed, pbc_only);
+                if paired_ok && let Ok(mut guard) = paired_clone.lock() {
+                    guard.push(refreshed);
+                }
             }
         }
-        if let Some(tok) = pairing_token {
-            let _ = custom.RemovePairingRequested(tok);
+    } else if !legacy_enabled {
+        let paired_ok = pair_p2p_device_custom(dev_info, pbc_only);
+        if paired_ok && let Ok(mut guard) = paired_clone.lock() {
+            guard.push(dev_info.clone());
         }
     }
 
-    match WiFiDirectDevice::FromIdAsync(&dev_id).and_then(|op| op.join()) {
-        Ok(wfd_dev) => {
-            let conn_status = wfd_dev.ConnectionStatus().ok();
-            let adapter_snapshot = query_wifi_direct_adapter();
-            info!(
-                ?conn_status,
-                p2p_mac = ?adapter_snapshot.p2p_mac,
-                ipv4s = ?adapter_snapshot.ipv4_addrs,
-                "[WIFI] Accepted Wi-Fi Direct P2P peer connection"
-            );
-            if let Ok(mut guard) = peers_clone.lock() {
-                guard.push(wfd_dev);
-            }
-        }
-        Err(err) => {
-            warn!(error = %err, "[WIFI] WiFiDirectDevice::FromIdAsync failed");
-        }
+    if let Err(err) = open_and_record_wfd_device(&dev_id, peers_clone) {
+        warn!(error = %err, "[WIFI] WiFiDirectDevice::FromIdAsync failed");
     }
 }
 
 fn create_connection_listener(
     accepted_peers: &Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    paired_devices: &Arc<Mutex<Vec<DeviceInformation>>>,
     legacy_enabled: bool,
+    pbc_only: bool,
 ) -> (Option<WiFiDirectConnectionListener>, Option<i64>) {
     let listener = match WiFiDirectConnectionListener::new() {
         Ok(l) => l,
@@ -246,6 +356,7 @@ fn create_connection_listener(
         }
     };
     let peers_ref = Arc::clone(accepted_peers);
+    let paired_ref = Arc::clone(paired_devices);
     match listener.ConnectionRequested(&TypedEventHandler::new(
         move |_sender: windows_core::Ref<'_, WiFiDirectConnectionListener>,
               args: windows_core::Ref<'_, WiFiDirectConnectionRequestedEventArgs>| {
@@ -258,6 +369,7 @@ fn create_connection_listener(
                     .Name()
                     .map_or_else(|_| "<unknown>".to_owned(), |s| s.to_string_lossy());
                 let peers_clone = Arc::clone(&peers_ref);
+                let paired_clone = Arc::clone(&paired_ref);
                 let dev_info_owned = dev_info.clone();
                 std::thread::spawn(move || {
                     handle_incoming_connection_request(
@@ -265,7 +377,9 @@ fn create_connection_listener(
                         dev_name,
                         &dev_info_owned,
                         legacy_enabled,
+                        pbc_only,
                         &peers_clone,
+                        &paired_clone,
                     );
                 });
             }
@@ -292,8 +406,15 @@ impl WinRtWifiDirectAp {
         mode: WfdStartMode,
     ) -> Result<Self, TransferError> {
         let legacy_enabled = mode.is_legacy_enabled();
+        let pbc_only = pbc_only_from_env();
         let accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>> = Arc::new(Mutex::new(Vec::new()));
-        let (listener, conn_token) = create_connection_listener(&accepted_peers, legacy_enabled);
+        let paired_devices: Arc<Mutex<Vec<DeviceInformation>>> = Arc::new(Mutex::new(Vec::new()));
+        let (listener, conn_token) = create_connection_listener(
+            &accepted_peers,
+            &paired_devices,
+            legacy_enabled,
+            pbc_only,
+        );
 
         let publisher = WiFiDirectAdvertisementPublisher::new()
             .map_err(|e| TransferError::WifiDirect(format!("创建 Wi-Fi Direct 广播器失败: {e}")))?;
@@ -309,11 +430,7 @@ impl WinRtWifiDirectAp {
 
         match adv.SupportedConfigurationMethods() {
             Ok(methods) => {
-                for method in [
-                    WiFiDirectConfigurationMethod::PushButton,
-                    WiFiDirectConfigurationMethod::DisplayPin,
-                    WiFiDirectConfigurationMethod::ProvidePin,
-                ] {
+                for &method in supported_config_methods(pbc_only) {
                     if let Err(err) = methods.Append(method) {
                         warn!(?method, error = %err, "[WIFI] Failed to append configuration method");
                     }
@@ -384,6 +501,7 @@ impl WinRtWifiDirectAp {
             listener,
             conn_token,
             accepted_peers,
+            paired_devices,
             mode,
             active_ssid: init_ssid,
             active_psk: init_psk,
@@ -522,6 +640,23 @@ impl Drop for WinRtWifiDirectAp {
         }
         if let Ok(mut guard) = self.accepted_peers.lock() {
             guard.clear();
+        }
+        if let Ok(mut guard) = self.paired_devices.lock() {
+            for dev in guard.drain(..) {
+                if let Ok(pairing) = dev.Pairing()
+                    && let Ok(op) = pairing.UnpairAsync()
+                {
+                    match op.join() {
+                        Ok(res) => {
+                            let status = res.Status().ok();
+                            info!(?status, "[WIFI] Unpaired WFD peer on teardown");
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "[WIFI] WFD peer unpair failed on teardown");
+                        }
+                    }
+                }
+            }
         }
         let _ = self.publisher.RemoveStatusChanged(self.status_token);
         let _ = self.publisher.Stop();
