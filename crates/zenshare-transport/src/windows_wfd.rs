@@ -14,12 +14,16 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 use tracing::{info, warn};
+use windows::Devices::Enumeration::{
+    DevicePairingKinds, DevicePairingProtectionLevel, DevicePairingRequestedEventArgs,
+    DevicePairingResultStatus,
+};
 use windows::Devices::WiFiDirect::{
     WiFiDirectAdvertisement, WiFiDirectAdvertisementListenStateDiscoverability,
     WiFiDirectAdvertisementPublisher, WiFiDirectAdvertisementPublisherStatus,
     WiFiDirectAdvertisementPublisherStatusChangedEventArgs, WiFiDirectConfigurationMethod,
-    WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice,
-    WiFiDirectInformationElement, WiFiDirectLegacySettings,
+    WiFiDirectConnectionListener, WiFiDirectConnectionParameters,
+    WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice, WiFiDirectLegacySettings,
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Security::Credentials::PasswordCredential;
@@ -33,39 +37,49 @@ use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows_core::HSTRING;
 
 use crate::adapter::TransferError;
-use crate::windows_ble::write_ibuffer;
 
-/// Parse a colon-separated MAC string (`"b0:a4:60:33:6d:dd"`) into 6 octets.
-fn parse_mac_bytes(mac: &str) -> Option<[u8; 6]> {
-    let mut octets = [0u8; 6];
-    let mut parts = mac.trim().split(':');
-    for slot in &mut octets {
-        let part = parts.next()?;
-        if part.len() != 2 {
-            return None;
-        }
-        *slot = u8::from_str_radix(part, 16).ok()?;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(octets)
+/// Connection/advertising mode for [`WinRtWifiDirectAp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WfdStartMode {
+    /// Autonomous GO + Legacy SoftAP with caller-supplied custom SSID/PSK.
+    LegacyCustom,
+    /// Autonomous GO + Legacy SoftAP using Windows auto-generated SSID/PSK.
+    LegacyDefault,
+    /// Autonomous GO without Legacy SoftAP (peer connects by P2P device MAC).
+    P2pMacAutoGo,
+    /// Non-autonomous Wi-Fi Direct negotiation without Legacy SoftAP.
+    P2pMacNegotiate,
 }
 
-/// Build the payload bytes for a WFA P2P Vendor-Specific IE (`OUI = 50:6F:9A`, `OuiType = 0x09`)
-/// so Android `wpa_supplicant` recognizes Legacy SoftAP beacons as a Wi-Fi Direct Group Owner.
-#[must_use]
-fn build_wfa_p2p_ie_value(p2p_device_mac: Option<&str>) -> Vec<u8> {
-    // WFA P2P Spec §4.2.1 Table 68:
-    // Attribute 2 (P2P Capability): id=0x02, len=0x0002 (LE), dev_capab=0x25, group_capab=0x01 (GO).
-    let mut bytes = Vec::with_capacity(14);
-    bytes.extend_from_slice(&[0x02, 0x02, 0x00, 0x25, 0x01]);
-    if let Some(mac) = p2p_device_mac.and_then(parse_mac_bytes) {
-        // Attribute 3 (P2P Device ID): id=0x03, len=0x0006 (LE), 6-byte device address.
-        bytes.extend_from_slice(&[0x03, 0x06, 0x00]);
-        bytes.extend_from_slice(&mac);
+impl WfdStartMode {
+    #[must_use]
+    pub const fn is_legacy_enabled(self) -> bool {
+        matches!(self, Self::LegacyCustom | Self::LegacyDefault)
     }
-    bytes
+
+    #[must_use]
+    pub const fn is_autonomous_go(self) -> bool {
+        matches!(
+            self,
+            Self::LegacyCustom | Self::LegacyDefault | Self::P2pMacAutoGo
+        )
+    }
+
+    #[must_use]
+    pub const fn should_omit_ssid_psk(self) -> bool {
+        matches!(self, Self::P2pMacAutoGo | Self::P2pMacNegotiate)
+    }
+}
+
+/// Resolve temporary live-diagnostic WFD mode from `ZENSHARE_WFD_MODE`.
+#[must_use]
+pub fn wfd_start_mode_from_env() -> WfdStartMode {
+    match std::env::var("ZENSHARE_WFD_MODE").ok().as_deref() {
+        Some("legacy-default") => WfdStartMode::LegacyDefault,
+        Some("p2p-mac") => WfdStartMode::P2pMacAutoGo,
+        Some("p2p-mac-nego") => WfdStartMode::P2pMacNegotiate,
+        _ => WfdStartMode::LegacyCustom,
+    }
 }
 
 /// Snapshot of a Windows Wi-Fi / Wireless / Wi-Fi Direct network adapter.
@@ -81,24 +95,153 @@ pub struct WifiAdapterSnapshot {
     pub is_wfd_virtual: bool,
 }
 
-/// Active WinRT Wi-Fi Direct Legacy SoftAP session. Stops automatically on [`Drop`].
+/// Active WinRT Wi-Fi Direct session. Stops automatically on [`Drop`].
 pub struct WinRtWifiDirectAp {
     publisher: WiFiDirectAdvertisementPublisher,
     status_token: i64,
     listener: Option<WiFiDirectConnectionListener>,
     conn_token: Option<i64>,
     accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    mode: WfdStartMode,
     active_ssid: String,
     active_psk: String,
 }
 
+fn handle_incoming_connection_request(
+    dev_id: HSTRING,
+    dev_name: String,
+    dev_info: &windows::Devices::Enumeration::DeviceInformation,
+    legacy_enabled: bool,
+    peers_clone: &Arc<Mutex<Vec<WiFiDirectDevice>>>,
+) {
+    let pairing = dev_info.Pairing().ok();
+    let is_paired = pairing
+        .as_ref()
+        .and_then(|p| p.IsPaired().ok())
+        .unwrap_or(false);
+    let id_str = dev_id.to_string_lossy();
+    info!(
+        device_name = %dev_name,
+        device_id = %id_str,
+        is_paired,
+        legacy_enabled,
+        "[WIFI] Handling Wi-Fi Direct P2P connection request"
+    );
+
+    if !is_paired && !legacy_enabled {
+        let Some(pairing) = pairing else {
+            warn!("[WIFI] DeviceInformation.Pairing unavailable for P2P custom pairing");
+            return;
+        };
+        let Ok(custom) = pairing.Custom() else {
+            warn!("[WIFI] DeviceInformationPairing.Custom unavailable");
+            return;
+        };
+        let Ok(params) = WiFiDirectConnectionParameters::new() else {
+            warn!("[WIFI] WiFiDirectConnectionParameters::new failed");
+            return;
+        };
+        if let Err(err) = params.SetGroupOwnerIntent(15) {
+            warn!(error = %err, "[WIFI] SetGroupOwnerIntent(15) failed");
+        }
+        if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
+            for method in [
+                WiFiDirectConfigurationMethod::PushButton,
+                WiFiDirectConfigurationMethod::DisplayPin,
+                WiFiDirectConfigurationMethod::ProvidePin,
+            ] {
+                if let Err(err) = methods.Append(method) {
+                    warn!(?method, error = %err, "[WIFI] Failed to append PreferenceOrderedConfigurationMethod");
+                }
+            }
+        }
+        let pairing_token = custom
+            .PairingRequested(&TypedEventHandler::new(
+                |_sender, args: windows_core::Ref<'_, DevicePairingRequestedEventArgs>| {
+                    if let Some(args) = args.as_ref() {
+                        let deferral = args.GetDeferral().ok();
+                        let kind = args.PairingKind().ok();
+                        let pin = args.Pin().ok().map(|s| s.to_string_lossy());
+                        info!(?kind, ?pin, "[WIFI] CustomPairing PairingRequested");
+                        match kind {
+                            Some(
+                                DevicePairingKinds::ConfirmOnly | DevicePairingKinds::DisplayPin,
+                            ) => {
+                                if let Err(err) = args.Accept() {
+                                    warn!(error = %err, "[WIFI] CustomPairing Accept failed");
+                                }
+                            }
+                            Some(DevicePairingKinds::ProvidePin) => {
+                                warn!("[WIFI] Peer requested ProvidePin (PIN entry on Windows required)");
+                            }
+                            other => {
+                                warn!(?other, "[WIFI] Unhandled PairingKind in CustomPairing");
+                            }
+                        }
+                        if let Some(d) = deferral {
+                            let _ = d.Complete();
+                        }
+                    }
+                    Ok(())
+                },
+            ))
+            .ok();
+
+        let kinds = DevicePairingKinds::ConfirmOnly
+            | DevicePairingKinds::DisplayPin
+            | DevicePairingKinds::ProvidePin;
+        match custom
+            .PairWithProtectionLevelAndSettingsAsync(
+                kinds,
+                DevicePairingProtectionLevel::Default,
+                &params,
+            )
+            .and_then(|op| op.join())
+        {
+            Ok(res) => {
+                let status = res.Status().ok();
+                info!(?status, "[WIFI] CustomPairing result");
+                if status != Some(DevicePairingResultStatus::Paired) {
+                    warn!(?status, "[WIFI] CustomPairing did not reach Paired status");
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "[WIFI] CustomPairing PairWithProtectionLevelAndSettingsAsync failed");
+            }
+        }
+        if let Some(tok) = pairing_token {
+            let _ = custom.RemovePairingRequested(tok);
+        }
+    }
+
+    match WiFiDirectDevice::FromIdAsync(&dev_id).and_then(|op| op.join()) {
+        Ok(wfd_dev) => {
+            let conn_status = wfd_dev.ConnectionStatus().ok();
+            let adapter_snapshot = query_wifi_direct_adapter();
+            info!(
+                ?conn_status,
+                p2p_mac = ?adapter_snapshot.p2p_mac,
+                ipv4s = ?adapter_snapshot.ipv4_addrs,
+                "[WIFI] Accepted Wi-Fi Direct P2P peer connection"
+            );
+            if let Ok(mut guard) = peers_clone.lock() {
+                guard.push(wfd_dev);
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "[WIFI] WiFiDirectDevice::FromIdAsync failed");
+        }
+    }
+}
+
 fn create_connection_listener(
     accepted_peers: &Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    legacy_enabled: bool,
 ) -> (Option<WiFiDirectConnectionListener>, Option<i64>) {
     let listener = match WiFiDirectConnectionListener::new() {
         Ok(l) => l,
         Err(err) => {
-            warn!(error = %err, "[WIFI] Could not create WiFiDirectConnectionListener; continuing with Legacy SoftAP only");
+            warn!(error = %err, "[WIFI] Could not create WiFiDirectConnectionListener; continuing");
             return (None, None);
         }
     };
@@ -109,119 +252,56 @@ fn create_connection_listener(
             if let Some(args) = args.as_ref()
                 && let Ok(req) = args.GetConnectionRequest()
                 && let Ok(dev_info) = req.DeviceInformation()
+                && let Ok(dev_id) = dev_info.Id()
             {
-                let dev_id = dev_info.Id().ok();
                 let dev_name = dev_info
                     .Name()
                     .map_or_else(|_| "<unknown>".to_owned(), |s| s.to_string_lossy());
-                let id_str = dev_id
-                    .as_ref()
-                    .map_or_else(String::new, HSTRING::to_string_lossy);
-                info!(
-                    device_name = %dev_name,
-                    device_id = %id_str,
-                    "[WIFI] Wi-Fi Direct P2P connection requested"
-                );
-                if let Some(id) = dev_id {
-                    let peers_clone = Arc::clone(&peers_ref);
-                    std::thread::spawn(move || {
-                        match WiFiDirectDevice::FromIdAsync(&id).and_then(|op| op.join()) {
-                            Ok(wfd_dev) => {
-                                info!("[WIFI] Accepted Wi-Fi Direct P2P peer connection");
-                                if let Ok(mut guard) = peers_clone.lock() {
-                                    guard.push(wfd_dev);
-                                }
-                            }
-                            Err(err) => {
-                                warn!(error = %err, "[WIFI] WiFiDirectDevice::FromIdAsync failed");
-                            }
-                        }
-                    });
-                }
+                let peers_clone = Arc::clone(&peers_ref);
+                let dev_info_owned = dev_info.clone();
+                std::thread::spawn(move || {
+                    handle_incoming_connection_request(
+                        dev_id,
+                        dev_name,
+                        &dev_info_owned,
+                        legacy_enabled,
+                        &peers_clone,
+                    );
+                });
             }
             Ok(())
         },
     )) {
         Ok(token) => (Some(listener), Some(token)),
         Err(err) => {
-            warn!(error = %err, "[WIFI] Could not attach WiFiDirectConnectionListener; continuing with Legacy SoftAP only");
+            warn!(error = %err, "[WIFI] Could not attach WiFiDirectConnectionListener; continuing");
             (None, None)
         }
     }
 }
 
-/// Attach a WFA Wi-Fi Direct P2P IE (`50:6F:9A:09`) to `adv.InformationElements()`.
-fn attach_wfa_p2p_ie(
-    adv: &WiFiDirectAdvertisement,
-    p2p_device_mac: Option<&str>,
-) -> Result<(), String> {
-    let ie = WiFiDirectInformationElement::new()
-        .map_err(|e| format!("WiFiDirectInformationElement::new: {e}"))?;
-    let oui_buf = write_ibuffer(&[0x50, 0x6F, 0x9A])?;
-    ie.SetOui(&oui_buf).map_err(|e| format!("SetOui: {e}"))?;
-    ie.SetOuiType(0x09)
-        .map_err(|e| format!("SetOuiType: {e}"))?;
-    let payload = build_wfa_p2p_ie_value(p2p_device_mac);
-    let value_buf = write_ibuffer(&payload)?;
-    ie.SetValue(&value_buf)
-        .map_err(|e| format!("SetValue: {e}"))?;
-    let list = adv
-        .InformationElements()
-        .map_err(|e| format!("InformationElements: {e}"))?;
-    list.Append(&ie).map_err(|e| format!("Append IE: {e}"))?;
-    let ie_count = list.Size().ok();
-    info!(
-        ?ie_count,
-        ?p2p_device_mac,
-        payload_len = payload.len(),
-        "[WIFI] Attached WFA P2P Information Element (50:6F:9A:09)"
-    );
-    Ok(())
-}
-
 impl WinRtWifiDirectAp {
     pub async fn start(ssid: &str, passphrase: &str) -> Result<Self, TransferError> {
-        let info = tokio::task::spawn_blocking(query_wifi_direct_adapter)
-            .await
-            .unwrap_or_default();
-        let p2p_device_mac = info.p2p_device_mac.or(info.p2p_mac);
-
-        match Self::start_publisher_attempt(ssid, passphrase, p2p_device_mac.as_deref(), true).await
-        {
-            Ok(ap) => Ok(ap),
-            Err(first_err) => {
-                let conflict = tokio::task::spawn_blocking(detect_wfd_conflict)
-                    .await
-                    .unwrap_or_default();
-                if conflict.mobile_hotspot_running || conflict.cast_srv_running {
-                    return Err(first_err);
-                }
-                warn!(
-                    error = %first_err,
-                    "[WIFI] WinRT Wi-Fi Direct publisher aborted with WFA P2P IE attached (no Mobile Hotspot / CastSrv conflict); retrying without custom P2P IE"
-                );
-                Self::start_publisher_attempt(ssid, passphrase, p2p_device_mac.as_deref(), false)
-                    .await
-            }
-        }
+        let mode = wfd_start_mode_from_env();
+        Self::start_with_mode(ssid, passphrase, mode).await
     }
 
-    async fn start_publisher_attempt(
+    pub async fn start_with_mode(
         ssid: &str,
         passphrase: &str,
-        p2p_device_mac: Option<&str>,
-        attach_p2p_ie: bool,
+        mode: WfdStartMode,
     ) -> Result<Self, TransferError> {
+        let legacy_enabled = mode.is_legacy_enabled();
         let accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>> = Arc::new(Mutex::new(Vec::new()));
-        let (listener, conn_token) = create_connection_listener(&accepted_peers);
+        let (listener, conn_token) = create_connection_listener(&accepted_peers, legacy_enabled);
 
         let publisher = WiFiDirectAdvertisementPublisher::new()
             .map_err(|e| TransferError::WifiDirect(format!("创建 Wi-Fi Direct 广播器失败: {e}")))?;
         let adv = publisher
             .Advertisement()
             .map_err(|e| TransferError::WifiDirect(format!("获取 Wi-Fi Direct 配置失败: {e}")))?;
-        adv.SetIsAutonomousGroupOwnerEnabled(true)
-            .map_err(|e| TransferError::WifiDirect(format!("启用 Autonomous GO 失败: {e}")))?;
+        adv.SetIsAutonomousGroupOwnerEnabled(mode.is_autonomous_go())
+            .map_err(|e| TransferError::WifiDirect(format!("设置 Autonomous GO 失败: {e}")))?;
         adv.SetListenStateDiscoverability(
             WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
         )
@@ -229,8 +309,14 @@ impl WinRtWifiDirectAp {
 
         match adv.SupportedConfigurationMethods() {
             Ok(methods) => {
-                if let Err(err) = methods.Append(WiFiDirectConfigurationMethod::PushButton) {
-                    warn!(error = %err, "[WIFI] Failed to append PushButton configuration method");
+                for method in [
+                    WiFiDirectConfigurationMethod::PushButton,
+                    WiFiDirectConfigurationMethod::DisplayPin,
+                    WiFiDirectConfigurationMethod::ProvidePin,
+                ] {
+                    if let Err(err) = methods.Append(method) {
+                        warn!(?method, error = %err, "[WIFI] Failed to append configuration method");
+                    }
                 }
             }
             Err(err) => {
@@ -242,22 +328,20 @@ impl WinRtWifiDirectAp {
             .LegacySettings()
             .map_err(|e| TransferError::WifiDirect(format!("获取 LegacySettings 失败: {e}")))?;
         legacy
-            .SetIsEnabled(true)
-            .map_err(|e| TransferError::WifiDirect(format!("启用 Legacy SoftAP 失败: {e}")))?;
+            .SetIsEnabled(legacy_enabled)
+            .map_err(|e| TransferError::WifiDirect(format!("设置 Legacy SoftAP 状态失败: {e}")))?;
 
-        let cred = PasswordCredential::new()
-            .map_err(|e| TransferError::WifiDirect(format!("创建凭据失败: {e}")))?;
-        cred.SetPassword(&HSTRING::from(passphrase))
-            .map_err(|e| TransferError::WifiDirect(format!("设置密码失败: {e}")))?;
-        legacy
-            .SetPassphrase(&cred)
-            .map_err(|e| TransferError::WifiDirect(format!("绑定 Wi-Fi 密码失败: {e}")))?;
-        legacy
-            .SetSsid(&HSTRING::from(ssid))
-            .map_err(|e| TransferError::WifiDirect(format!("设置 SSID 失败: {e}")))?;
-
-        if attach_p2p_ie && let Err(err) = attach_wfa_p2p_ie(&adv, p2p_device_mac) {
-            warn!(error = %err, "[WIFI] Failed to attach WFA P2P IE");
+        if mode == WfdStartMode::LegacyCustom {
+            let cred = PasswordCredential::new()
+                .map_err(|e| TransferError::WifiDirect(format!("创建凭据失败: {e}")))?;
+            cred.SetPassword(&HSTRING::from(passphrase))
+                .map_err(|e| TransferError::WifiDirect(format!("设置密码失败: {e}")))?;
+            legacy
+                .SetPassphrase(&cred)
+                .map_err(|e| TransferError::WifiDirect(format!("绑定 Wi-Fi 密码失败: {e}")))?;
+            legacy
+                .SetSsid(&HSTRING::from(ssid))
+                .map_err(|e| TransferError::WifiDirect(format!("设置 SSID 失败: {e}")))?;
         }
 
         let notify = Arc::new(Notify::new());
@@ -287,16 +371,22 @@ impl WinRtWifiDirectAp {
 
         publisher
             .Start()
-            .map_err(|e| TransferError::WifiDirect(format!("启动 Wi-Fi Direct 热点失败: {e}")))?;
+            .map_err(|e| TransferError::WifiDirect(format!("启动 Wi-Fi Direct 广播失败: {e}")))?;
 
+        let (init_ssid, init_psk) = if legacy_enabled {
+            (ssid.to_owned(), passphrase.to_owned())
+        } else {
+            (String::new(), String::new())
+        };
         let mut ap = Self {
             publisher,
             status_token,
             listener,
             conn_token,
             accepted_peers,
-            active_ssid: ssid.to_owned(),
-            active_psk: passphrase.to_owned(),
+            mode,
+            active_ssid: init_ssid,
+            active_psk: init_psk,
         };
         ap.wait_until_started(ssid, passphrase, &adv, &legacy, &notify)
             .await?;
@@ -313,6 +403,7 @@ impl WinRtWifiDirectAp {
     ) -> Result<(), TransferError> {
         // Wait up to 4 seconds for Started state (or detect Aborted e.g. Mobile Hotspot conflict).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let legacy_enabled = self.mode.is_legacy_enabled();
         loop {
             let status = self
                 .publisher
@@ -320,37 +411,45 @@ impl WinRtWifiDirectAp {
                 .unwrap_or(WiFiDirectAdvertisementPublisherStatus::Created);
             match status {
                 WiFiDirectAdvertisementPublisherStatus::Started => {
-                    let actual_ssid = legacy
-                        .Ssid()
-                        .ok()
-                        .map(|s| s.to_string_lossy())
-                        .filter(|s| !s.is_empty());
-                    let actual_psk = legacy
-                        .Passphrase()
-                        .and_then(|c| c.Password())
-                        .ok()
-                        .map(|s| s.to_string_lossy())
-                        .filter(|s| !s.is_empty());
-                    if let Some(s) = &actual_ssid {
-                        self.active_ssid.clone_from(s);
-                    }
-                    if let Some(p) = &actual_psk {
-                        self.active_psk.clone_from(p);
-                    }
+                    let (actual_ssid, actual_psk) = if legacy_enabled {
+                        let s = legacy
+                            .Ssid()
+                            .ok()
+                            .map(|v| v.to_string_lossy())
+                            .filter(|v| !v.is_empty());
+                        let p = legacy
+                            .Passphrase()
+                            .and_then(|c| c.Password())
+                            .ok()
+                            .map(|v| v.to_string_lossy())
+                            .filter(|v| !v.is_empty());
+                        if let Some(val) = &s {
+                            self.active_ssid.clone_from(val);
+                        }
+                        if let Some(val) = &p {
+                            self.active_psk.clone_from(val);
+                        }
+                        (s, p)
+                    } else {
+                        self.active_ssid.clear();
+                        self.active_psk.clear();
+                        (None, None)
+                    };
                     let actual_psk_len = actual_psk.as_ref().map(String::len);
                     let actual_psk_matches = actual_psk.as_deref() == Some(passphrase);
                     let is_go = adv.IsAutonomousGroupOwnerEnabled().ok();
                     let disc = adv.ListenStateDiscoverability().ok();
                     let ie_count = adv.InformationElements().and_then(|v| v.Size()).ok();
                     info!(
-                        ssid,
+                        mode = ?self.mode,
+                        requested_ssid = ssid,
                         ?actual_ssid,
                         ?actual_psk_len,
                         actual_psk_matches,
                         ?is_go,
                         ?disc,
                         ?ie_count,
-                        "[WIFI] WinRT Wi-Fi Direct Autonomous GO started"
+                        "[WIFI] WinRT Wi-Fi Direct publisher started"
                     );
                     return Ok(());
                 }
@@ -379,6 +478,18 @@ impl WinRtWifiDirectAp {
             }
             let _ = tokio::time::timeout(Duration::from_millis(400), notify.notified()).await;
         }
+    }
+
+    /// Return the active [`WfdStartMode`] for this Wi-Fi Direct session.
+    #[must_use]
+    pub const fn mode(&self) -> WfdStartMode {
+        self.mode
+    }
+
+    /// Whether GATT `P2pInfo` should omit SSID/PSK so the receiver connects by P2P MAC.
+    #[must_use]
+    pub const fn should_omit_ssid_psk(&self) -> bool {
+        self.mode.should_omit_ssid_psk()
     }
 
     /// Return the actual OS-confirmed `(ssid, passphrase)` for the running SoftAP.
@@ -1270,24 +1381,6 @@ mod tests {
         assert_eq!(
             parsed[0],
             "id=8001 time=2026-12-02T16:21:05.119Z InterfaceDescription=Microsoft Wi-Fi Direct Virtual Adapter #6 ProfileName=WFD_GROUP_OWNER_PROFILE SSID=DIRECT-ZZ-P2PIE3 AuthenticationAlgorithm=WPA2-Personal CipherAlgorithm=AES-CCMP NonBroadcast=false"
-        );
-    }
-
-    #[test]
-    fn builds_wfa_p2p_ie_value_with_and_without_mac() {
-        assert_eq!(
-            build_wfa_p2p_ie_value(Some("b0:a4:60:33:6d:dd")),
-            vec![
-                0x02, 0x02, 0x00, 0x25, 0x01, 0x03, 0x06, 0x00, 0xb0, 0xa4, 0x60, 0x33, 0x6d, 0xdd,
-            ]
-        );
-        assert_eq!(
-            build_wfa_p2p_ie_value(None),
-            vec![0x02, 0x02, 0x00, 0x25, 0x01]
-        );
-        assert_eq!(
-            build_wfa_p2p_ie_value(Some("invalid-mac")),
-            vec![0x02, 0x02, 0x00, 0x25, 0x01]
         );
     }
 

@@ -242,12 +242,19 @@ async fn run_send_files(
     let psk = generate_random_psk();
     let sender_id = generate_sender_id();
     let (wfd_ap, adapter_info) = start_wfd_and_wait_adapter(&ssid, &psk).await?;
-    let (actual_ssid, actual_psk) = wfd_ap.active_credentials();
-    let actual_ssid = actual_ssid.to_owned();
-    let actual_psk = actual_psk.to_owned();
+    let wfd_mode = wfd_ap.mode();
+    let omit_ssid_psk = wfd_ap.should_omit_ssid_psk();
+    let (actual_ssid, actual_psk) = if omit_ssid_psk {
+        (String::new(), String::new())
+    } else {
+        let (s, p) = wfd_ap.active_credentials();
+        (s.to_owned(), p.to_owned())
+    };
 
     let (mac_mode, local_mac) = select_local_mac(&adapter_info);
     info!(
+        ?wfd_mode,
+        omit_ssid_psk,
         ssid = %actual_ssid,
         adapter = ?adapter_info.adapter_desc,
         if_index = ?adapter_info.if_index,
@@ -257,7 +264,7 @@ async fn run_send_files(
         p2p_device_mac = ?adapter_info.p2p_device_mac,
         ipv4s = ?adapter_info.ipv4_addrs,
         is_up = adapter_info.is_up,
-        "[WIFI] Wi-Fi Direct Autonomous GO network interface ready"
+        "[WIFI] Wi-Fi Direct network interface ready"
     );
 
     let (server, outcome_rx) = MtaSenderServer::bind(
