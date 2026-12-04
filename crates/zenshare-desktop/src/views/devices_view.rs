@@ -82,6 +82,15 @@ pub fn render(
         cx,
     ));
 
+    if !root.status.is_mock() && !online.iter().any(|p| p.protocol == ProtocolKind::LanDirect) {
+        content = content.child(warning_banner(
+            "提示：Windows → 手机发送请走局域网通道（手机连同一 Wi-Fi 并打开 LocalSend，本列表会自动出现带 LAN 标签的设备）；下方 BLE 设备仅建议用于「手机 → 电脑」原生互传接收。"
+                .to_owned(),
+            None,
+            cx,
+        ));
+    }
+
     if online.is_empty() {
         content = content.child(render_empty_state(&root.status.scan, cx));
     } else {
@@ -340,7 +349,11 @@ fn peer_meta_line(peer: &PeerRecord) -> String {
             .rssi
             .map_or_else(|| "离线".to_owned(), |r| format!("{r} dBm"));
         let band_text = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
-        format!("{brand_label} · {band_text} · {rssi_text}")
+        if is_online {
+            format!("{brand_label} · {band_text} · {rssi_text} · 建议用 LAN 发送")
+        } else {
+            format!("{brand_label} · {band_text} · {rssi_text}")
+        }
     };
     if peer.transfer_count > 0 {
         let _ = write!(meta, " · 已传 {} 次", peer.transfer_count);
@@ -462,12 +475,15 @@ fn render_peer_actions(
     cx: &mut Context<ZenShareRoot>,
 ) -> impl IntoElement + use<> {
     let is_online = peer.presence == PeerPresence::Online;
+    let is_lan = peer.protocol == ProtocolKind::LanDirect;
     let peer_key_pin = peer.key.clone();
     let peer_alias_pin = peer.alias.clone();
     let currently_pinned = peer.pinned;
     let peer_key_forget = peer.key.clone();
     let peer_key_send = peer.key.clone();
-    let send_label = if pending.is_some() {
+    let send_label = if !is_lan {
+        "兼容直发"
+    } else if pending.is_some() {
         "立即发送"
     } else {
         "选文件发送"
@@ -524,16 +540,20 @@ fn render_peer_actions(
     }
 
     if is_online {
-        actions = actions.child(
-            Button::new(SharedString::from(format!("send-{}", peer.key)))
-                .primary()
-                .small()
-                .disabled(transfer_busy)
-                .label(send_label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.send_to_peer(peer_key_send.clone(), cx);
-                })),
-        );
+        let mut send_btn = Button::new(SharedString::from(format!("send-{}", peer.key)))
+            .small()
+            .disabled(transfer_busy)
+            .label(send_label);
+        if is_lan {
+            send_btn = send_btn.primary();
+        } else {
+            send_btn = send_btn
+                .outline()
+                .tooltip("Windows 系统限制 Wi-Fi Direct 热点无法直连小米/安卓；PC→手机请优先使用带 LAN 标签的设备");
+        }
+        actions = actions.child(send_btn.on_click(cx.listener(move |this, _, _, cx| {
+            this.send_to_peer(peer_key_send.clone(), cx);
+        })));
     }
 
     actions

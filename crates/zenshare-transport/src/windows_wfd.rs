@@ -1122,7 +1122,27 @@ fn is_rfc1918_private(ip: Ipv4Addr) -> bool {
         || (octets[0] == 192 && octets[1] == 168)
 }
 
-/// Enumerate active non-virtual IPv4 LAN addresses on this Windows host, preferring RFC1918 addresses first.
+fn is_virtual_lan_adapter(desc_lower: &str) -> bool {
+    const VIRTUAL_KEYWORDS: &[&str] = &[
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "vmware",
+        "virtualbox",
+        "wintun",
+        "tap-",
+        "tun",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "mihomo",
+        "clash",
+        "sing-box",
+    ];
+    VIRTUAL_KEYWORDS.iter().any(|kw| desc_lower.contains(kw))
+}
+
+/// Enumerate active non-virtual IPv4 LAN addresses on this Windows host, preferring physical RFC1918 LAN interfaces first.
 #[must_use]
 pub fn list_lan_ipv4s() -> Vec<Ipv4Addr> {
     let mut size: u32 = 16 * 1024;
@@ -1155,7 +1175,7 @@ pub fn list_lan_ipv4s() -> Vec<Ipv4Addr> {
         return Vec::new();
     }
 
-    let mut out = Vec::new();
+    let mut candidates: Vec<(bool, bool, Ipv4Addr)> = Vec::new();
     let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     while !ptr.is_null() {
         // SAFETY: linked list nodes live inside `buf` for the duration of this call.
@@ -1163,6 +1183,7 @@ pub fn list_lan_ipv4s() -> Vec<Ipv4Addr> {
         if node.OperStatus == IfOperStatusUp {
             let desc_lower = pwstr_to_string(node.Description.0).to_ascii_lowercase();
             if !desc_lower.contains("wi-fi direct virtual adapter") {
+                let is_virtual = is_virtual_lan_adapter(&desc_lower);
                 let mut uni = node.FirstUnicastAddress;
                 while !uni.is_null() {
                     // SAFETY: unicast address list lives inside `buf`.
@@ -1181,9 +1202,9 @@ pub fn list_lan_ipv4s() -> Vec<Ipv4Addr> {
                             if !ip.is_loopback()
                                 && !ip.is_link_local()
                                 && !ip.is_unspecified()
-                                && !out.contains(&ip)
+                                && !candidates.iter().any(|(_, _, existing)| *existing == ip)
                             {
-                                out.push(ip);
+                                candidates.push((is_virtual, !is_rfc1918_private(ip), ip));
                             }
                         }
                     }
@@ -1194,8 +1215,9 @@ pub fn list_lan_ipv4s() -> Vec<Ipv4Addr> {
         ptr = node.Next;
     }
 
-    out.sort_by_key(|ip| (!is_rfc1918_private(*ip), ip.octets()));
-    out
+    candidates
+        .sort_by_key(|(is_virtual, not_rfc1918, ip)| (*is_virtual, *not_rfc1918, ip.octets()));
+    candidates.into_iter().map(|(_, _, ip)| ip).collect()
 }
 
 /// Query `GetAdaptersAddresses` for the best `Microsoft Wi-Fi Direct Virtual Adapter` candidate
@@ -1818,5 +1840,16 @@ mod tests {
         // Attr 13 header: id=0x0D, len_le = 21 + 8 = 29
         assert_eq!(&val[14..17], &[0x0D, 29, 0x00]);
         assert_eq!(val.len(), 14 + 3 + 29);
+    }
+
+    #[test]
+    fn classifies_virtual_lan_adapters_below_physical_nics() {
+        assert!(is_virtual_lan_adapter("hyper-v virtual ethernet adapter"));
+        assert!(is_virtual_lan_adapter("wintun userspace tunnel"));
+        assert!(is_virtual_lan_adapter("clash-verge tun adapter"));
+        assert!(!is_virtual_lan_adapter(
+            "realtek pcie gbe family controller"
+        ));
+        assert!(!is_virtual_lan_adapter("intel(r) wi-fi 6e ax211 160mhz"));
     }
 }

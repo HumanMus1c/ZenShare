@@ -532,14 +532,44 @@ fn open_multicast_socket() -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(std_udp)
 }
 
-async fn send_multicast_announce(udp: &UdpSocket, shared: &Arc<LanShared>) {
+async fn send_multicast_on_interface(
+    iface_ip: Ipv4Addr,
+    payload: &[u8],
+    target: SocketAddrV4,
+) -> std::io::Result<usize> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_nonblocking(true)?;
+    sock.set_multicast_if_v4(&iface_ip)?;
+    sock.set_multicast_ttl_v4(4)?;
+    sock.bind(&SocketAddrV4::new(iface_ip, 0).into())?;
+    let std_udp: std::net::UdpSocket = sock.into();
+    let async_udp = UdpSocket::from_std(std_udp)?;
+    async_udp.send_to(payload, target).await
+}
+
+async fn send_multicast_announce(udp: &UdpSocket, shared: &Arc<LanShared>, log_ifaces: bool) {
     let info = shared.build_local_info(Some(true));
     let Ok(payload) = serde_json::to_vec(&info) else {
         return;
     };
     let target = SocketAddrV4::new(LOCALSEND_MULTICAST_ADDR, LOCALSEND_DEFAULT_PORT);
-    if let Err(err) = udp.send_to(&payload, target).await {
-        debug!(error = %err, "[LAN] Multicast announce send failed");
+    let ifaces = list_host_lan_ipv4s();
+    let mut sent_any = false;
+    for iface_ip in ifaces {
+        match send_multicast_on_interface(iface_ip, &payload, target).await {
+            Ok(_) => {
+                sent_any = true;
+                if log_ifaces {
+                    debug!(iface = %iface_ip, port = info.port, "[LAN] Sent multicast announce on interface");
+                }
+            }
+            Err(err) => {
+                debug!(iface = %iface_ip, error = %err, "[LAN] Interface multicast announce failed");
+            }
+        }
+    }
+    if !sent_any && let Err(err) = udp.send_to(&payload, target).await {
+        debug!(error = %err, "[LAN] Fallback multicast announce send failed");
     }
 }
 
@@ -548,7 +578,7 @@ async fn run_multicast_discovery_loop(
     udp: UdpSocket,
     mut stop_rx: oneshot::Receiver<()>,
 ) {
-    send_multicast_announce(&udp, &shared).await;
+    send_multicast_announce(&udp, &shared, true).await;
     let mut ticker = tokio::time::interval(MULTICAST_ANNOUNCE_INTERVAL);
     ticker.tick().await;
     let mut buf = vec![0u8; 8192];
@@ -556,8 +586,8 @@ async fn run_multicast_discovery_loop(
     loop {
         tokio::select! {
             _ = &mut stop_rx => break,
-            _ = ticker.tick() => send_multicast_announce(&udp, &shared).await,
-            () = shared.announce_notify.notified() => send_multicast_announce(&udp, &shared).await,
+            _ = ticker.tick() => send_multicast_announce(&udp, &shared, false).await,
+            () = shared.announce_notify.notified() => send_multicast_announce(&udp, &shared, true).await,
             recv = udp.recv_from(&mut buf) => {
                 let Ok((len, from_addr)) = recv else { continue };
                 let Ok(info) = serde_json::from_slice::<LanDeviceInfo>(&buf[..len]) else {
