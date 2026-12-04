@@ -140,6 +140,47 @@ pub struct Orchestrator {
     on_incoming: Option<IncomingOfferHook>,
 }
 
+fn ingest_live_peer_into_state(
+    guard: &mut InnerState,
+    peer: LivePeer,
+    now_i: Instant,
+    now_unix_ts: u64,
+) {
+    if peer.key.starts_with("ble:")
+        && peer.brand == OemBrand::Xiaomi
+        && let Some(existing) = guard.live_peers.values_mut().find(|existing| {
+            existing.xiaomi_device_id.is_some()
+                && existing.name == peer.name
+                && now_i.saturating_duration_since(existing.seen_at) <= PEER_STALE_TIMEOUT
+        })
+    {
+        existing.seen_at = now_i;
+        if peer.rssi.is_some() {
+            existing.rssi = peer.rssi;
+        }
+        return;
+    }
+
+    let changed_mem = guard.remembered.observe_sighting(
+        &peer.key,
+        &peer.name,
+        peer.brand,
+        peer.protocol,
+        peer.ble_address,
+        peer.supports_5ghz,
+        now_unix_ts,
+    );
+    if changed_mem {
+        let _ = guard.remembered.save();
+    }
+    if peer.xiaomi_device_id.is_some() {
+        guard.live_peers.retain(|k, p| {
+            !(k.starts_with("ble:") && p.brand == OemBrand::Xiaomi && p.name == peer.name)
+        });
+    }
+    guard.live_peers.insert(peer.key.clone(), peer);
+}
+
 impl Orchestrator {
     #[must_use]
     pub fn new(
@@ -327,26 +368,15 @@ impl Orchestrator {
     }
 
     async fn ingest_live_peer(&self, peer: LivePeer) {
+        let now_i = Instant::now();
         let now = now_unix();
         let merged = {
             let mut guard = self.inner.lock().await;
-            let changed_mem = guard.remembered.observe_sighting(
-                &peer.key,
-                &peer.name,
-                peer.brand,
-                peer.protocol,
-                peer.ble_address,
-                peer.supports_5ghz,
-                now,
-            );
-            if changed_mem {
-                let _ = guard.remembered.save();
-            }
-            guard.live_peers.insert(peer.key.clone(), peer);
+            ingest_live_peer_into_state(&mut guard, peer, now_i, now);
             merge_peers(
                 &guard.live_peers,
                 &guard.remembered,
-                Instant::now(),
+                now_i,
                 now,
                 PEER_STALE_TIMEOUT,
             )
@@ -1318,5 +1348,77 @@ mod tests {
         assert_eq!(snap.history[0].direction, TransferDirection::Receive);
         assert_eq!(snap.history[0].outcome, TransferOutcome::Rejected);
         assert!(!save_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn deduplicates_xiaomi_mishare_and_ble_sightings_in_either_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (cfg, cfg_file) =
+            ConfigFile::load_or_default_at(dir.path().join("config.toml")).expect("cfg");
+        let mem = RememberedDeviceStore::load_or_default_at(dir.path().join("devices.toml"))
+            .expect("mem");
+        let hist = TransferHistoryStore::load_or_default_at(dir.path().join("history.toml"))
+            .expect("hist");
+        let obs = Arc::new(ObservableState::new(
+            "0.1.0-test".to_owned(),
+            cfg.clone(),
+            Vec::new(),
+        ));
+        let orch = Orchestrator::new(
+            Arc::new(MockMtaAdapter::new()),
+            obs,
+            cfg,
+            cfg_file,
+            mem,
+            hist,
+            None,
+        );
+
+        let now = Instant::now();
+        let ble_peer = LivePeer {
+            key: "ble:5f:c1:11:22:33:44".to_owned(),
+            name: "Mi 10S".to_owned(),
+            brand: OemBrand::Xiaomi,
+            brand_id: Some(31),
+            protocol: zenshare_mta::ProtocolKind::Mta,
+            ble_address: Some(0x5FC1_1122_3344),
+            lan_address: None,
+            xiaomi_device_id: None,
+            supports_5ghz: true,
+            rssi: Some(-60),
+            seen_at: now,
+        };
+        let mishare_peer = LivePeer {
+            key: "mishare:dab7".to_owned(),
+            name: "Mi 10S".to_owned(),
+            brand: OemBrand::Xiaomi,
+            brand_id: Some(31),
+            protocol: zenshare_mta::ProtocolKind::Mta,
+            ble_address: Some(0x5FC1_1122_3344),
+            lan_address: None,
+            xiaomi_device_id: Some(0xDAB7),
+            supports_5ghz: true,
+            rssi: Some(-52),
+            seen_at: now,
+        };
+
+        // Order 1: generic BLE arrives first, then Xiaomi MiShare 0x038F replaces it.
+        {
+            let mut guard = orch.inner.lock().await;
+            ingest_live_peer_into_state(&mut guard, ble_peer.clone(), now, 100);
+            ingest_live_peer_into_state(&mut guard, mishare_peer.clone(), now, 101);
+            assert_eq!(guard.live_peers.len(), 1);
+            let surviving = guard.live_peers.get("mishare:dab7").expect("mishare key");
+            assert_eq!(surviving.xiaomi_device_id, Some(0xDAB7));
+
+            // Order 2: generic BLE arrives again while fresh MiShare is already present.
+            let mut ble_later = ble_peer;
+            ble_later.rssi = Some(-45);
+            ingest_live_peer_into_state(&mut guard, ble_later, now + Duration::from_secs(1), 102);
+            assert_eq!(guard.live_peers.len(), 1);
+            let updated = guard.live_peers.get("mishare:dab7").expect("mishare key");
+            assert_eq!(updated.xiaomi_device_id, Some(0xDAB7));
+            assert_eq!(updated.rssi, Some(-45));
+        }
     }
 }

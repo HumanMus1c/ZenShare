@@ -11,6 +11,10 @@ use zenshare_mta::archive::collect_zip_inputs;
 use zenshare_mta::models::{
     P2pInfo, generate_random_psk, generate_random_ssid, generate_sender_id,
 };
+use zenshare_mta::xiaomi_mishare::{
+    MISHARE_HTTPS_PORT, XiaomiMiShareSessionParams, build_cancel_packet,
+    build_transfer_request_packet, derive_ap_password, derive_ap_ssid, sanitize_pc_short_name,
+};
 use zenshare_mta::{ProtocolKind, TransferPhase};
 
 use crate::adapter::{
@@ -22,14 +26,16 @@ use crate::http_receiver::run_mta_receive_session;
 use crate::http_sender::MtaSenderServer;
 use crate::windows_ble::{
     gatt_exchange_p2p_credentials, probe_bluetooth_radio, start_ble_discovery,
+    start_xiaomi_mishare_adv, subscribe_xiaomi_mishare_responses,
 };
 use crate::windows_ble_peripheral::{probe_bluetooth_peripheral, start_ble_receiver};
 use crate::windows_wfd::{
-    HostWifiDirectInfo, WifiAdapterSnapshot, WinRtWifiDirectAp, list_wifi_adapters,
+    HostWifiDirectInfo, WfdStartMode, WifiAdapterSnapshot, WinRtWifiDirectAp, list_wifi_adapters,
     probe_wifi_direct_radio, query_arp_entries_for_adapter, query_recent_wlan_autoconfig_events,
     wait_for_active_adapter_diff,
 };
 use crate::windows_wifi_sta::WifiStaSession;
+use crate::xiaomi_mishare_server::{XiaomiMiShareServer, prepare_mishare_files};
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -182,6 +188,15 @@ async fn start_wfd_and_wait_adapter(
     ssid: &str,
     psk: &str,
 ) -> Result<(WinRtWifiDirectAp, HostWifiDirectInfo), TransferError> {
+    start_wfd_and_wait_adapter_with_mode(ssid, psk, crate::windows_wfd::wfd_start_mode_from_env())
+        .await
+}
+
+async fn start_wfd_and_wait_adapter_with_mode(
+    ssid: &str,
+    psk: &str,
+    mode: WfdStartMode,
+) -> Result<(WinRtWifiDirectAp, HostWifiDirectInfo), TransferError> {
     let before_adapters = tokio::task::spawn_blocking(list_wifi_adapters)
         .await
         .unwrap_or_default();
@@ -198,7 +213,7 @@ async fn start_wfd_and_wait_adapter(
         );
     }
 
-    let wfd_ap = WinRtWifiDirectAp::start(ssid, psk).await?;
+    let wfd_ap = WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await?;
     let mut adapter_info =
         wait_for_active_adapter_diff(&before_adapters, Duration::from_secs(3)).await;
     let (after_adapters, wlan_events) = tokio::task::spawn_blocking(|| {
@@ -221,7 +236,227 @@ async fn start_wfd_and_wait_adapter(
     Ok((wfd_ap, adapter_info))
 }
 
+fn random_mishare_session_ids() -> (u16, u16, u16) {
+    let b = uuid::Uuid::new_v4();
+    let raw = b.as_bytes();
+    let pc_id = u16::from_le_bytes([raw[0], raw[1]]).max(1);
+    let task_id = u16::from_le_bytes([raw[2], raw[3]]).max(1);
+    let nonce = u16::from_le_bytes([raw[4], raw[5]]).max(1);
+    (pc_id, task_id, nonce)
+}
+
+fn mishare_port_from_env() -> u16 {
+    std::env::var("ZENSHARE_MISHARE_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(MISHARE_HTTPS_PORT)
+}
+
+fn mishare_channel_from_env() -> u8 {
+    std::env::var("ZENSHARE_MISHARE_CHANNEL")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(0)
+}
+
+async fn send_xiaomi_cancel_burst(pc_device_id: u16, target_phone_id: u16, task_id: u16) {
+    let cancel_pkt = build_cancel_packet(pc_device_id, target_phone_id, task_id);
+    if let Ok(Ok(guard)) =
+        tokio::task::spawn_blocking(move || start_xiaomi_mishare_adv(&cancel_pkt)).await
+    {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(guard);
+    }
+}
+
+async fn run_send_xiaomi_mishare(
+    local_device_name: String,
+    peer: LivePeer,
+    target_phone_id: u16,
+    paths: Vec<PathBuf>,
+    cancel: TransferCancelToken,
+    events_tx: mpsc::UnboundedSender<TransferEvent>,
+) -> Result<TransferOutcomeInfo, TransferError> {
+    let _ = events_tx.send(TransferEvent::Phase(TransferPhase::Preparing));
+    let items = tokio::task::spawn_blocking(move || prepare_mishare_files(&paths))
+        .await
+        .map_err(|e| TransferError::InvalidFiles(format!("准备小米互传文件任务异常: {e}")))??;
+
+    if cancel.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+
+    let (pc_device_id, task_id, nonce) = random_mishare_session_ids();
+    let short_name = sanitize_pc_short_name(&local_device_name);
+    let ssid = derive_ap_ssid(pc_device_id);
+    let psk = derive_ap_password(pc_device_id, &short_name, nonce);
+    let channel = mishare_channel_from_env();
+    let https_port = mishare_port_from_env();
+
+    let _ = events_tx.send(TransferEvent::Phase(TransferPhase::StartingWifiDirect));
+    let (wfd_ap, adapter_info) =
+        start_wfd_and_wait_adapter_with_mode(&ssid, &psk, WfdStartMode::LegacyCustom).await?;
+
+    info!(
+        peer = %peer.name,
+        phone_id = format_args!("{target_phone_id:04x}"),
+        pc_id = format_args!("{pc_device_id:04x}"),
+        task_id = format_args!("{task_id:04x}"),
+        %ssid,
+        https_port,
+        ipv4s = ?adapter_info.ipv4_addrs,
+        "[MISHARE] SoftAP ready, binding HTTPS /api/1.0/* server"
+    );
+
+    let file_count = items.len();
+    let (server, mut outcome_rx) = XiaomiMiShareServer::bind_any(
+        https_port,
+        target_phone_id.to_string(),
+        task_id.to_string(),
+        items,
+        cancel.clone(),
+        events_tx.clone(),
+    )?;
+
+    if cancel.is_cancelled() {
+        server.shutdown();
+        return Err(TransferError::Cancelled);
+    }
+
+    let mut resp_rx = subscribe_xiaomi_mishare_responses();
+    let req_pkt = build_transfer_request_packet(&XiaomiMiShareSessionParams {
+        pc_device_id,
+        target_phone_device_id: target_phone_id,
+        task_id,
+        nonce,
+        short_name,
+        file_count,
+        channel,
+    });
+    let mut adv_guard = Some(
+        tokio::task::spawn_blocking(move || start_xiaomi_mishare_adv(&req_pkt))
+            .await
+            .map_err(|e| TransferError::Ble(format!("启动 Xiaomi BLE 广播任务异常: {e}")))??,
+    );
+
+    let _ = events_tx.send(TransferEvent::Phase(TransferPhase::WaitingPeerAccept));
+    let heartbeat_guard = spawn_wait_heartbeat(&adapter_info, server.tcp_accepted_handle());
+    let connected_notify = server.client_connected_notify();
+    let client_notified = connected_notify.notified();
+    tokio::pin!(client_notified);
+
+    let mut accepted_ble = false;
+    let mut connected_http = false;
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(150));
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let result = loop {
+        tokio::select! {
+            res = &mut outcome_rx => {
+                adv_guard.take();
+                break match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(TransferError::Server("小米互传传输通道意外关闭".to_owned())),
+                };
+            }
+            resp_res = resp_rx.recv(), if !accepted_ble && !connected_http => {
+                match resp_res {
+                    Ok(resp) if resp.target_pc_device_id == pc_device_id && resp.task_id == task_id => {
+                        adv_guard.take();
+                        if !resp.accepted {
+                            if resp.error_code == 0x10 {
+                                break Err(TransferError::Rejected);
+                            }
+                            break Err(TransferError::Ble(format!(
+                                "对端手机当前无法接收（响应码 0x{:02x}）",
+                                resp.error_code
+                            )));
+                        }
+                        accepted_ble = true;
+                        deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                        let _ = events_tx.send(TransferEvent::Phase(TransferPhase::WaitingPeerConnect));
+                        info!(
+                            phone_id = format_args!("{:04x}", resp.phone_device_id),
+                            "[MISHARE] Phone accepted transfer, waiting for Wi-Fi join & HTTPS /api/1.0/fileinfo"
+                        );
+                    }
+                    Ok(_)
+                    | Err(
+                        tokio::sync::broadcast::error::RecvError::Lagged(_)
+                        | tokio::sync::broadcast::error::RecvError::Closed,
+                    ) => {}
+                }
+            }
+            () = &mut client_notified, if !connected_http => {
+                adv_guard.take();
+                connected_http = true;
+                info!("[MISHARE] Phone connected to HTTPS /api/1.0/* server");
+            }
+            _ = poll_tick.tick() => {
+                if cancel.is_cancelled() {
+                    adv_guard.take();
+                    send_xiaomi_cancel_burst(pc_device_id, target_phone_id, task_id).await;
+                    break Err(TransferError::Cancelled);
+                }
+                if !connected_http && tokio::time::Instant::now() >= deadline {
+                    adv_guard.take();
+                    send_xiaomi_cancel_burst(pc_device_id, target_phone_id, task_id).await;
+                    let timeout_msg = if accepted_ble {
+                        "对方已同意接收，但未能连入电脑热点或端口 9999"
+                    } else {
+                        "等待对方在小米手机系统弹窗点击「接收」超时"
+                    };
+                    break Err(diagnose_ws_timeout(
+                        timeout_msg,
+                        &adapter_info,
+                        &wfd_ap,
+                        server.port(),
+                        &peer.key,
+                        &ssid,
+                    ).await);
+                }
+            }
+        }
+    };
+
+    drop(heartbeat_guard);
+    if result.is_ok() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    server.shutdown();
+    drop(wfd_ap);
+
+    result.map(|bytes_sent| TransferOutcomeInfo {
+        peer_p2p_mac: None,
+        bytes_sent,
+    })
+}
+
 async fn run_send_files(
+    local_device_name: String,
+    peer: LivePeer,
+    paths: Vec<PathBuf>,
+    cancel: TransferCancelToken,
+    events_tx: mpsc::UnboundedSender<TransferEvent>,
+) -> Result<TransferOutcomeInfo, TransferError> {
+    if let Some(target_phone_id) = peer.xiaomi_device_id {
+        return run_send_xiaomi_mishare(
+            local_device_name,
+            peer,
+            target_phone_id,
+            paths,
+            cancel,
+            events_tx,
+        )
+        .await;
+    }
+
+    run_send_generic_mta(local_device_name, peer, paths, cancel, events_tx).await
+}
+
+async fn run_send_generic_mta(
     local_device_name: String,
     peer: LivePeer,
     paths: Vec<PathBuf>,

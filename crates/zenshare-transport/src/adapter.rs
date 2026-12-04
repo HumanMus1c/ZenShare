@@ -22,6 +22,7 @@ pub struct LivePeer {
     pub protocol: ProtocolKind,
     pub ble_address: Option<u64>,
     pub lan_address: Option<String>,
+    pub xiaomi_device_id: Option<u16>,
     pub supports_5ghz: bool,
     pub rssi: Option<i16>,
     pub seen_at: Instant,

@@ -337,6 +337,7 @@ mod tests {
             protocol: ProtocolKind::Mta,
             ble_address: Some(11),
             lan_address: None,
+            xiaomi_device_id: None,
             supports_5ghz: true,
             rssi: Some(-40),
             seen_at: Instant::now(),

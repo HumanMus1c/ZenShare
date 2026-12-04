@@ -11,12 +11,12 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     px, rgb,
 };
-use zenshare_core::model::{PeerRecord, format_bytes};
+use zenshare_core::model::PeerRecord;
 use zenshare_mta::{PeerPresence, ProtocolKind, ReceiveHealth, ScanHealth};
 
 use crate::i18n::brand_accent_rgb;
 use crate::theme::Theme;
-use crate::views::root::{ActiveWebShare, PendingBannerState, ZenShareRoot};
+use crate::views::root::{PendingBannerState, ZenShareRoot};
 
 pub fn render(
     root: &ZenShareRoot,
@@ -47,8 +47,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(render_receiver_strip(root, cx))
-        .child(render_web_share_card(root, cx));
+        .child(render_receiver_strip(root, cx));
 
     if let Some(warning) = radio_warning(root) {
         content = content.child(warning_banner(warning, None, cx));
@@ -69,7 +68,8 @@ pub fn render(
             }))
             .into_any_element();
         content = content.child(warning_banner(
-            "Windows 公用网络防火墙尚未放行当前程序路径，手机扫码或直连端口可能超时".to_owned(),
+            "Windows 公用网络防火墙尚未放行当前程序路径，手机直连本机端口（含小米互传 9999）可能超时"
+                .to_owned(),
             Some(btn),
             cx,
         ));
@@ -112,222 +112,6 @@ pub fn render(
     }
 
     content
-}
-
-fn render_web_share_card(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
-    if let Some(share) = &root.web_share {
-        return render_web_share_active(share, cx).into_any_element();
-    }
-    let has_pending = root.pending_banner().is_some();
-    div()
-        .p(px(10.0))
-        .rounded_xl()
-        .bg(Theme::bg_card(cx))
-        .border_1()
-        .border_color(Theme::border_card(cx))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .min_w_0()
-                .flex_1()
-                .child(
-                    Icon::new(IconName::File)
-                        .size(px(16.0))
-                        .text_color(Theme::primary(cx)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Theme::text_primary(cx))
-                                .child("发往手机 · 扫码直传（手机免装 App）"),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(Theme::text_muted(cx))
-                                .child("选文件生成局域网二维码，手机系统相机/浏览器扫码即传，无需装软件"),
-                        ),
-                ),
-        )
-        .child(
-            Button::new("btn-start-web-share")
-                .primary()
-                .small()
-                .label(if has_pending {
-                    "生成二维码"
-                } else {
-                    "选文件生成二维码"
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.start_web_share_from_pending_or_pick(cx);
-                })),
-        )
-        .into_any_element()
-}
-
-fn render_qr_matrix(size: usize, modules: &[bool]) -> impl IntoElement {
-    if size == 0 || modules.len() != size * size {
-        return div().into_any_element();
-    }
-    let cell_px = if size <= 29 { 4.5_f32 } else { 4.0_f32 };
-    let mut grid = div()
-        .p(px(8.0))
-        .rounded_lg()
-        .bg(rgb(0x00ff_ffff))
-        .border_1()
-        .border_color(rgb(0x00e2_e8f0))
-        .flex()
-        .flex_col()
-        .flex_shrink_0();
-
-    for y in 0..size {
-        let mut row = div().flex().flex_row();
-        for x in 0..size {
-            let dark = modules[y * size + x];
-            let cell = div().size(px(cell_px));
-            row = row.child(if dark {
-                cell.bg(rgb(0x0000_0000))
-            } else {
-                cell
-            });
-        }
-        grid = grid.child(row);
-    }
-    grid.into_any_element()
-}
-
-fn render_web_share_active(
-    share: &ActiveWebShare,
-    cx: &mut Context<ZenShareRoot>,
-) -> impl IntoElement {
-    let snap = share.live_snapshot();
-    let url = share.current_url();
-    let file_summary = if snap.file_count > 1 {
-        format!(
-            "{} 等 {} 个文件 · {}",
-            snap.primary_file_name,
-            snap.file_count,
-            format_bytes(snap.total_bytes)
-        )
-    } else {
-        format!(
-            "{} · {}",
-            snap.primary_file_name,
-            format_bytes(snap.total_bytes)
-        )
-    };
-    let stats = format!(
-        "已下载 {} 次 · 已接收上传 {} 次 · {}",
-        snap.downloads_completed,
-        snap.uploads_received,
-        format_bytes(snap.bytes_served)
-    );
-    let can_switch_ip = snap.candidate_ips.len() > 1;
-
-    div()
-        .p(px(12.0))
-        .rounded_xl()
-        .bg(Theme::bg_card(cx))
-        .border_1()
-        .border_color(Theme::primary(cx))
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(render_qr_matrix(share.qr_size, &share.qr_modules))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Theme::primary(cx))
-                        .child("手机扫码下载 / 网页传回电脑（免装 App）"),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Theme::text_primary(cx))
-                        .child(file_summary),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(Theme::text_muted(cx))
-                        .child(url),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(Theme::text_muted(cx))
-                        .child(stats),
-                )
-                .child(render_web_share_actions(can_switch_ip, cx)),
-        )
-}
-
-fn render_web_share_actions(
-    can_switch_ip: bool,
-    cx: &mut Context<ZenShareRoot>,
-) -> impl IntoElement {
-    div()
-        .pt(px(4.0))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            Button::new("btn-copy-web-url")
-                .outline()
-                .small()
-                .label("复制链接")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.copy_web_share_url(cx);
-                })),
-        )
-        .when(can_switch_ip, |el| {
-            el.child(
-                Button::new("btn-switch-web-ip")
-                    .outline()
-                    .small()
-                    .label("切换网卡 IP")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cycle_web_share_ip(cx);
-                    })),
-            )
-        })
-        .child(
-            Button::new("btn-stop-web-share")
-                .ghost()
-                .small()
-                .label("停止分享")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.stop_web_share(cx);
-                })),
-        )
 }
 
 fn render_receiver_strip(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
@@ -687,7 +471,9 @@ fn render_peer_actions(
     let currently_pinned = peer.pinned;
     let peer_key_forget = peer.key.clone();
     let peer_key_send = peer.key.clone();
-    let send_label = if !is_lan {
+    let is_mishare = peer.key.starts_with("mishare:");
+    let primary_ready = is_lan || is_mishare;
+    let send_label = if !primary_ready {
         "兼容直发"
     } else if pending.is_some() {
         "立即发送"
@@ -750,11 +536,11 @@ fn render_peer_actions(
             .small()
             .disabled(transfer_busy)
             .label(send_label);
-        if is_lan {
+        if primary_ready {
             send_btn = send_btn.primary();
         } else {
             send_btn = send_btn.outline().tooltip(
-                "Windows 无法作为标准 P2P GO 让安卓直连；电脑→手机请用上方「扫码直传（免装 App）」",
+                "普通 MTA 设备在 Windows 下作为 P2P GO 可能受 WFA P2P IE 限制；小米设备请开启「小米互传」以走原生 MiShare 通道",
             );
         }
         actions = actions.child(send_btn.on_click(cx.listener(move |this, _, _, cx| {

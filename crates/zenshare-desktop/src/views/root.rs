@@ -11,11 +11,10 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    Styled as _, Subscription, Window, div, img, px, rgb,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window, div, img, px,
+    rgb,
 };
-use qrcodegen::{QrCode, QrCodeEcc};
 use tracing::{debug, info, warn};
 use zenshare_core::config::{Appearance, Config};
 use zenshare_core::context_menu::{self, ContextMenuStatus, FirewallRequestOutcome};
@@ -27,7 +26,6 @@ use zenshare_core::model::{
 use zenshare_core::observable::ObservableState;
 use zenshare_core::orchestrator::Orchestrator;
 use zenshare_mta::{ReceiveHealth, ScanHealth, TransferPhase};
-use zenshare_transport::{WebShareServer, WebShareSnapshot};
 
 use crate::i18n::phase_label_for_direction;
 use crate::theme::Theme;
@@ -47,68 +45,6 @@ pub struct PendingBannerState<'a> {
     pub total_bytes: u64,
 }
 
-pub struct ActiveWebShare {
-    server: WebShareServer,
-    pub snapshot: WebShareSnapshot,
-    pub selected_ip_idx: usize,
-    pub qr_size: usize,
-    pub qr_modules: Vec<bool>,
-}
-
-impl ActiveWebShare {
-    fn new(server: WebShareServer) -> Self {
-        let snapshot = server.snapshot();
-        let mut share = Self {
-            server,
-            snapshot,
-            selected_ip_idx: 0,
-            qr_size: 0,
-            qr_modules: Vec::new(),
-        };
-        share.recompute_qr();
-        share
-    }
-
-    #[must_use]
-    pub fn current_url(&self) -> String {
-        let ip = self
-            .snapshot
-            .candidate_ips
-            .get(self.selected_ip_idx)
-            .copied()
-            .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
-        self.snapshot.share_url_for_ip(ip)
-    }
-
-    #[must_use]
-    pub fn live_snapshot(&self) -> WebShareSnapshot {
-        self.server.snapshot()
-    }
-
-    fn recompute_qr(&mut self) {
-        let url = self.current_url();
-        let (size, modules) = encode_qr_matrix(&url);
-        self.qr_size = size;
-        self.qr_modules = modules;
-    }
-}
-
-fn encode_qr_matrix(text: &str) -> (usize, Vec<bool>) {
-    let Ok(qr) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
-        return (0, Vec::new());
-    };
-    let size = usize::try_from(qr.size()).unwrap_or(0);
-    let mut modules = Vec::with_capacity(size.saturating_mul(size));
-    for y in 0..size {
-        for x in 0..size {
-            let xi = i32::try_from(x).unwrap_or(0);
-            let yi = i32::try_from(y).unwrap_or(0);
-            modules.push(qr.get_module(xi, yi));
-        }
-    }
-    (size, modules)
-}
-
 #[expect(
     clippy::struct_excessive_bools,
     reason = "top-level GPUI view tracks independent modal/busy/demo state flags"
@@ -122,7 +58,6 @@ pub struct ZenShareRoot {
     pub local_selected_files: Vec<PathBuf>,
     pub local_selected_bytes: u64,
     pub active_transfer: Option<ActiveTransfer>,
-    pub web_share: Option<ActiveWebShare>,
     pub history: Vec<TransferRecord>,
     pub config: Config,
     pub context_menu: ContextMenuStatus,
@@ -187,7 +122,6 @@ impl ZenShareRoot {
             local_selected_files: Vec::new(),
             local_selected_bytes: 0,
             active_transfer: initial.active_transfer,
-            web_share: None,
             history: initial.history,
             config: initial.config,
             context_menu: context_menu::query_status(),
@@ -328,106 +262,6 @@ impl ZenShareRoot {
             self.pending_intent = None;
         }
         cx.notify();
-    }
-
-    pub fn start_web_share_from_pending_or_pick(&mut self, cx: &mut Context<Self>) {
-        let existing_files = if let Some(intent) = &self.pending_intent
-            && !intent.files.is_empty()
-        {
-            Some(intent.files.clone())
-        } else if !self.local_selected_files.is_empty() {
-            Some(self.local_selected_files.clone())
-        } else {
-            None
-        };
-
-        if let Some(files) = existing_files {
-            self.launch_web_share(files, cx);
-            return;
-        }
-
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("选择要扫码发送到手机的文件".into()),
-        });
-        cx.spawn(async move |this, app| {
-            if let Ok(Ok(Some(picked))) = receiver.await
-                && !picked.is_empty()
-            {
-                let _ = this.update(app, |view, cx| {
-                    view.launch_web_share(picked, cx);
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn launch_web_share(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let device_name = self.config.device_name.clone();
-        let save_dir = self.config.effective_save_dir();
-        let demo = self.demo;
-        let firewall_allowed = self.firewall_allowed;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.rt.spawn(async move {
-            let res = WebShareServer::start(device_name, paths, save_dir).await;
-            let _ = tx.send(res);
-        });
-
-        cx.spawn(async move |this, app| {
-            let res = rx.await;
-            let _ = this.update(app, |view, cx| match res {
-                Ok(Ok(server)) => {
-                    view.web_share = Some(ActiveWebShare::new(server));
-                    view.active_tab = NavTab::Devices;
-                    view.clear_pending_files(cx);
-                    if !demo && !firewall_allowed {
-                        view.toast = Some(
-                            "二维码已生成；若手机无法打开页面，请先点击下方「申请放行」放行防火墙"
-                                .to_owned(),
-                        );
-                    } else {
-                        view.toast = None;
-                    }
-                    cx.notify();
-                }
-                Ok(Err(err)) => {
-                    warn!(error = %err, "[UI] Failed starting WebShareServer");
-                    view.toast = Some(format!("生成扫码直传失败: {err}"));
-                    cx.notify();
-                }
-                Err(_) => {
-                    warn!("[UI] WebShareServer startup cancelled");
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn cycle_web_share_ip(&mut self, cx: &mut Context<Self>) {
-        if let Some(ws) = &mut self.web_share
-            && ws.snapshot.candidate_ips.len() > 1
-        {
-            ws.selected_ip_idx = (ws.selected_ip_idx + 1) % ws.snapshot.candidate_ips.len();
-            ws.recompute_qr();
-            cx.notify();
-        }
-    }
-
-    pub fn copy_web_share_url(&mut self, cx: &mut Context<Self>) {
-        if let Some(ws) = &self.web_share {
-            let url = ws.current_url();
-            cx.write_to_clipboard(ClipboardItem::new_string(url));
-            self.toast = Some("已复制局域网下载链接".to_owned());
-            cx.notify();
-        }
-    }
-
-    pub fn stop_web_share(&mut self, cx: &mut Context<Self>) {
-        if self.web_share.take().is_some() {
-            cx.notify();
-        }
     }
 
     pub fn send_to_peer(&mut self, peer_key: String, cx: &mut Context<Self>) {
@@ -1212,15 +1046,6 @@ impl ZenShareRoot {
                     .items_center()
                     .gap(px(6.0))
                     .flex_shrink_0()
-                    .child(
-                        Button::new("btn-pending-qr-share")
-                            .primary()
-                            .small()
-                            .label("扫码传手机")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_web_share_from_pending_or_pick(cx);
-                            })),
-                    )
                     .child(
                         Button::new("btn-clear-pending")
                             .ghost()

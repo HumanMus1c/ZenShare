@@ -423,7 +423,7 @@ fn protocol_group(root: &ZenShareRoot, cx: &App) -> impl IntoElement {
         .title("协议引擎与状态")
         .child(info_row(
             "电脑 → 手机（免装 App）",
-            "局域网 HTTP 扫码直传（流式文件 + Range 断点 + 零临时文件 ZIP + 网页反向上传）",
+            "小米互传 MiShare (BLE 0x038F + WinRT SoftAP + HTTPS /api/1.0/* 端口 9999)",
             cx,
         ))
         .child(info_row(

@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 use windows::Devices::Bluetooth::Advertisement::{
-    BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementWatcherStoppedEventArgs,
+    BluetoothLEAdvertisementPublisher, BluetoothLEAdvertisementPublisherStatus,
+    BluetoothLEAdvertisementPublisherStatusChangedEventArgs, BluetoothLEAdvertisementWatcher,
+    BluetoothLEAdvertisementWatcherStoppedEventArgs, BluetoothLEManufacturerData,
     BluetoothLEScanningMode,
 };
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
@@ -20,7 +22,6 @@ use windows::Devices::Bluetooth::{
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 use windows_core::GUID;
-use zenshare_mta::ProtocolKind;
 use zenshare_mta::ble::{
     BleSightingAccumulator, RawBleFrame, format_ble_mac, parse_service_data_16,
 };
@@ -30,10 +31,96 @@ use zenshare_mta::constants::{
 };
 use zenshare_mta::crypto::BleSecurity;
 use zenshare_mta::models::{DeviceInfo, P2pInfo};
+use zenshare_mta::xiaomi_mishare::{
+    MISHARE_COMPANY_ID, XiaomiMiShareEvent, XiaomiMiShareResponse, parse_manufacturer_payload,
+};
+use zenshare_mta::{OemBrand, ProtocolKind};
 
 use crate::adapter::{DiscoveryHandle, LivePeer, TransferError};
 
 static ADDR_TYPE_CACHE: OnceLock<Mutex<HashMap<u64, BluetoothAddressType>>> = OnceLock::new();
+static XIAOMI_RESPONSE_TX: OnceLock<broadcast::Sender<XiaomiMiShareResponse>> = OnceLock::new();
+
+fn xiaomi_response_tx() -> &'static broadcast::Sender<XiaomiMiShareResponse> {
+    XIAOMI_RESPONSE_TX.get_or_init(|| {
+        let (tx, _) = broadcast::channel(32);
+        tx
+    })
+}
+
+/// Subscribe to phone accept/reject/busy `0x038F` responses captured by the active BLE scanner.
+#[must_use]
+pub fn subscribe_xiaomi_mishare_responses() -> broadcast::Receiver<XiaomiMiShareResponse> {
+    xiaomi_response_tx().subscribe()
+}
+
+/// Guard owning a running WinRT `0x038F` ManufacturerData BLE advertisement publisher.
+pub struct XiaomiBlePublisherGuard {
+    publisher: BluetoothLEAdvertisementPublisher,
+    status_token: Option<i64>,
+}
+
+impl Drop for XiaomiBlePublisherGuard {
+    fn drop(&mut self) {
+        if let Some(tok) = self.status_token.take() {
+            let _ = self.publisher.RemoveStatusChanged(tok);
+        }
+        let _ = self.publisher.Stop();
+        debug!("[MISHARE-BLE] Stopped 0x038F publisher");
+    }
+}
+
+/// Start advertising a Xiaomi `0x038F` PC transfer/cancel manufacturer packet via WinRT BLE.
+pub fn start_xiaomi_mishare_adv(payload: &[u8]) -> Result<XiaomiBlePublisherGuard, TransferError> {
+    let publisher = BluetoothLEAdvertisementPublisher::new()
+        .map_err(|e| TransferError::Ble(format!("创建 Xiaomi 0x038F BLE 广播失败: {e}")))?;
+    let adv = publisher
+        .Advertisement()
+        .map_err(|e| TransferError::Ble(format!("获取 BLE Advertisement 失败: {e}")))?;
+    let mfg_list = adv
+        .ManufacturerData()
+        .map_err(|e| TransferError::Ble(format!("获取 ManufacturerData 集合失败: {e}")))?;
+    let data_buf = write_ibuffer(payload).map_err(TransferError::Ble)?;
+    let mfg = BluetoothLEManufacturerData::Create(MISHARE_COMPANY_ID, &data_buf)
+        .map_err(|e| TransferError::Ble(format!("构造 Xiaomi 0x038F 广播负载失败: {e}")))?;
+    mfg_list
+        .Append(&mfg)
+        .map_err(|e| TransferError::Ble(format!("写入 ManufacturerData 失败: {e}")))?;
+
+    let status_token = publisher
+        .StatusChanged(&TypedEventHandler::new(
+            |_sender: windows_core::Ref<'_, BluetoothLEAdvertisementPublisher>,
+             args: windows_core::Ref<
+                '_,
+                BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
+            >| {
+                if let Some(args) = args.as_ref()
+                    && let Ok(status) = args.Status()
+                {
+                    let err = args.Error().ok();
+                    if status == BluetoothLEAdvertisementPublisherStatus::Aborted {
+                        warn!(?status, ?err, "[MISHARE-BLE] 0x038F publisher aborted");
+                    } else {
+                        debug!(?status, ?err, "[MISHARE-BLE] 0x038F publisher status");
+                    }
+                }
+                Ok(())
+            },
+        ))
+        .ok();
+
+    publisher
+        .Start()
+        .map_err(|e| TransferError::Ble(format!("启动 Xiaomi 0x038F BLE 广播失败: {e}")))?;
+    info!(
+        payload_len = payload.len(),
+        "[MISHARE-BLE] Started 0x038F manufacturer advertisement"
+    );
+    Ok(XiaomiBlePublisherGuard {
+        publisher,
+        status_token,
+    })
+}
 
 fn addr_type_cache() -> &'static Mutex<HashMap<u64, BluetoothAddressType>> {
     ADDR_TYPE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -210,6 +297,97 @@ fn start_watcher(
     Ok(DiscoveryHandle::new(stop_tx))
 }
 
+fn collect_xiaomi_mishare_mfg(
+    adv: &windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisement,
+    ble_address: u64,
+    rssi: i16,
+    now: Instant,
+) -> Option<LivePeer> {
+    let Ok(mfg_list) = adv.ManufacturerData() else {
+        return None;
+    };
+    let mut xiaomi_peer: Option<LivePeer> = None;
+    let count = mfg_list.Size().unwrap_or(0);
+    for i in 0..count {
+        let Ok(mfg) = mfg_list.GetAt(i) else {
+            continue;
+        };
+        if mfg.CompanyId() != Ok(MISHARE_COMPANY_ID) {
+            continue;
+        }
+        let Ok(buf) = mfg.Data() else {
+            continue;
+        };
+        let Ok(bytes) = read_ibuffer(&buf) else {
+            continue;
+        };
+        trace!(
+            ble_mac = %format_ble_mac(ble_address),
+            payload = ?bytes,
+            "[SCAN] Xiaomi 0x038F ManufacturerData"
+        );
+        match parse_manufacturer_payload(&bytes) {
+            Some(XiaomiMiShareEvent::Ability(sighting)) => {
+                xiaomi_peer = Some(LivePeer {
+                    key: format!("mishare:{:04x}", sighting.device_id),
+                    name: sighting.name,
+                    brand: OemBrand::Xiaomi,
+                    brand_id: Some(31),
+                    protocol: ProtocolKind::Mta,
+                    ble_address: Some(ble_address),
+                    lan_address: None,
+                    xiaomi_device_id: Some(sighting.device_id),
+                    supports_5ghz: true,
+                    rssi: Some(rssi),
+                    seen_at: now,
+                });
+            }
+            Some(XiaomiMiShareEvent::Response(resp)) => {
+                info!(
+                    phone_id = format_args!("{:04x}", resp.phone_device_id),
+                    pc_id = format_args!("{:04x}", resp.target_pc_device_id),
+                    task_id = format_args!("{:04x}", resp.task_id),
+                    accepted = resp.accepted,
+                    error_code = resp.error_code,
+                    "[MISHARE-BLE] Received phone response frame"
+                );
+                let _ = xiaomi_response_tx().send(resp);
+            }
+            None => {}
+        }
+    }
+    xiaomi_peer
+}
+
+fn read_service_uuids_and_sections(
+    adv: &windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisement,
+) -> (Vec<Uuid>, Vec<Vec<u8>>) {
+    let mut service_uuids = Vec::new();
+    if let Ok(uuids) = adv.ServiceUuids() {
+        let count = uuids.Size().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(guid) = uuids.GetAt(i) {
+                service_uuids.push(guid_to_uuid(guid));
+            }
+        }
+    }
+
+    let mut raw_sections = Vec::new();
+    if let Ok(sections) = adv.DataSections() {
+        let count = sections.Size().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(sec) = sections.GetAt(i)
+                && sec.DataType() == Ok(AD_TYPE_SERVICE_DATA_16)
+                && let Ok(buf) = sec.Data()
+                && let Ok(bytes) = read_ibuffer(&buf)
+            {
+                raw_sections.push(bytes);
+            }
+        }
+    }
+    (service_uuids, raw_sections)
+}
+
 fn handle_ble_received(
     args: Option<
         &windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementReceivedEventArgs,
@@ -234,29 +412,7 @@ fn handle_ble_received(
     };
 
     let local_name = adv.LocalName().ok().map(|s| s.to_string());
-    let mut service_uuids = Vec::new();
-    if let Ok(uuids) = adv.ServiceUuids() {
-        let count = uuids.Size().unwrap_or(0);
-        for i in 0..count {
-            if let Ok(guid) = uuids.GetAt(i) {
-                service_uuids.push(guid_to_uuid(guid));
-            }
-        }
-    }
-
-    let mut raw_sections: Vec<Vec<u8>> = Vec::new();
-    if let Ok(sections) = adv.DataSections() {
-        let count = sections.Size().unwrap_or(0);
-        for i in 0..count {
-            if let Ok(sec) = sections.GetAt(i)
-                && sec.DataType() == Ok(AD_TYPE_SERVICE_DATA_16)
-                && let Ok(buf) = sec.Data()
-                && let Ok(bytes) = read_ibuffer(&buf)
-            {
-                raw_sections.push(bytes);
-            }
-        }
-    }
+    let (service_uuids, raw_sections) = read_service_uuids_and_sections(&adv);
 
     let mut parsed_pairs: Vec<(u16, &[u8])> = Vec::new();
     for sec in &raw_sections {
@@ -264,6 +420,9 @@ fn handle_ble_received(
             parsed_pairs.push((uuid16, payload));
         }
     }
+
+    let now = Instant::now();
+    let xiaomi_peer = collect_xiaomi_mishare_mfg(&adv, ble_address, rssi, now);
 
     let frame = RawBleFrame {
         ble_address,
@@ -282,8 +441,7 @@ fn handle_ble_received(
         "[SCAN] Raw BLE frame"
     );
 
-    let now = Instant::now();
-    let parsed_peer = accumulator
+    let mta_peer = accumulator
         .lock()
         .ok()
         .and_then(|mut guard| guard.ingest(&frame, now))
@@ -297,22 +455,26 @@ fn handle_ble_received(
                 protocol: ProtocolKind::Mta,
                 ble_address: Some(sighting.ble_address),
                 lan_address: None,
+                xiaomi_device_id: None,
                 supports_5ghz: sighting.supports_5ghz,
                 rssi: Some(sighting.rssi),
                 seen_at: now,
             }
         });
 
-    record_seen_peer(
-        seen_peers,
-        parsed_peer.as_ref(),
-        &parsed_pairs,
-        &service_uuids,
-    );
-
-    if let (Some(tx), Some(peer)) = (peer_tx, &parsed_peer) {
-        let _ = tx.send(peer.clone());
+    if let Some(peer) = &xiaomi_peer {
+        record_seen_peer(seen_peers, Some(peer), &parsed_pairs, &service_uuids);
+        if let Some(tx) = peer_tx {
+            let _ = tx.send(peer.clone());
+        }
     }
+    if let Some(peer) = &mta_peer {
+        record_seen_peer(seen_peers, Some(peer), &parsed_pairs, &service_uuids);
+        if let Some(tx) = peer_tx {
+            let _ = tx.send(peer.clone());
+        }
+    }
+    let parsed_peer = xiaomi_peer.or(mta_peer);
     if let Some(tx) = raw_tx {
         let _ = tx.send(RawBlePacket {
             ble_address,
@@ -349,6 +511,7 @@ fn record_seen_peer(
             name = %peer.name,
             brand = ?peer.brand,
             brand_id = ?peer.brand_id,
+            xiaomi_device_id = ?peer.xiaomi_device_id.map(|id| format!("0x{id:04x}")),
             rssi = ?peer.rssi,
             supports_5ghz = peer.supports_5ghz,
             ?service_uuids,

@@ -33,7 +33,6 @@ atomic-write-file = "0.3"
 rust-i18n = "4"
 clap = { version = "4", features = ["derive"] }
 p256 = { version = "0.13", default-features = false, features = ["std", "arithmetic", "ecdh", "pkcs8"] }
-qrcodegen = "1.8"
 aes = "0.8"
 ctr = "0.9"
 crc32fast = "1"

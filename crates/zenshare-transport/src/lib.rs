@@ -11,7 +11,8 @@ pub mod lan_direct;
 pub mod lan_protocol;
 pub mod mock;
 pub mod tls;
-pub mod web_share;
+pub mod xiaomi_mishare_server;
+pub mod xiaomi_mishare_tls;
 
 #[cfg(target_os = "windows")]
 pub mod mta_windows;
@@ -31,4 +32,3 @@ pub use adapter::{
 };
 pub use composite::CompositeAdapter;
 pub use lan_direct::LanDirectAdapter;
-pub use web_share::{WebShareServer, WebShareSnapshot};

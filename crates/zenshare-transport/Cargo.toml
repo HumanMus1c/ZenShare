@@ -7,6 +7,7 @@ license.workspace = true
 description = "Pluggable transport adapters, Windows WinRT BLE & Wi-Fi Direct drivers, TLS/WSS/HTTPS sender, LocalSend v2 LAN direct transfer, and mock adapter."
 
 [dependencies]
+base64 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 http-body-util = { workspace = true }

@@ -10,6 +10,7 @@ pub mod receiver;
 pub mod sender;
 pub mod types;
 pub mod ws;
+pub mod xiaomi_mishare;
 
 pub use brand::OemBrand;
 pub use types::{
