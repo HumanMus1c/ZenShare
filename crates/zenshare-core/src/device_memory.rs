@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zenshare_mta::OemBrand;
+use zenshare_mta::{OemBrand, ProtocolKind};
 
 use crate::config::atomic_write_text;
 use crate::paths::{self, PathsError};
@@ -13,7 +13,7 @@ use crate::paths::{self, PathsError};
 /// A previously seen or pinned MTA/LAN device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RememberedDevice {
-    /// Stable device key (e.g. `"ble:a4:50:46:11:22:33"` or `"mock:xiaomi-15-pro"`).
+    /// Stable device key (e.g. `"ble:a4:50:46:11:22:33"` or `"lan:..."`).
     pub key: String,
     /// Name broadcast by the device.
     pub display_name: String,
@@ -21,6 +21,9 @@ pub struct RememberedDevice {
     pub alias: Option<String>,
     /// Detected OEM brand.
     pub brand: OemBrand,
+    /// Preferred transport protocol (`Mta` or `LanDirect`).
+    #[serde(default)]
+    pub protocol: ProtocolKind,
     /// Raw 48-bit Bluetooth address when discovered over BLE.
     pub ble_address: Option<u64>,
     /// Last known Wi-Fi Direct P2P MAC address if observed from GATT `DeviceInfo`.
@@ -132,11 +135,16 @@ impl RememberedDeviceStore {
 
     /// Record or update a live sighting (only persists if pinned or already remembered;
     /// callers may also explicitly remember any discovered device).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tracks all live peer observation fields atomically"
+    )]
     pub fn observe_sighting(
         &mut self,
         key: &str,
         display_name: &str,
         brand: OemBrand,
+        protocol: ProtocolKind,
         ble_address: Option<u64>,
         supports_5ghz: bool,
         now_unix: u64,
@@ -144,11 +152,13 @@ impl RememberedDeviceStore {
         if let Some(existing) = self.entries.get_mut(key) {
             let changed = existing.display_name != display_name
                 || existing.brand != brand
+                || existing.protocol != protocol
                 || existing.ble_address != ble_address
                 || existing.supports_5ghz != supports_5ghz
                 || existing.last_seen_unix != now_unix;
             display_name.clone_into(&mut existing.display_name);
             existing.brand = brand;
+            existing.protocol = protocol;
             if ble_address.is_some() {
                 existing.ble_address = ble_address;
             }
@@ -161,11 +171,16 @@ impl RememberedDeviceStore {
     }
 
     /// Remember a device (creates if absent, updates metadata if present).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "upserts all remembered peer fields atomically"
+    )]
     pub fn upsert(
         &mut self,
         key: &str,
         display_name: String,
         brand: OemBrand,
+        protocol: ProtocolKind,
         ble_address: Option<u64>,
         supports_5ghz: bool,
         now_unix: u64,
@@ -175,6 +190,7 @@ impl RememberedDeviceStore {
             .and_modify(|existing| {
                 existing.display_name.clone_from(&display_name);
                 existing.brand = brand;
+                existing.protocol = protocol;
                 if ble_address.is_some() {
                     existing.ble_address = ble_address;
                 }
@@ -186,6 +202,7 @@ impl RememberedDeviceStore {
                 display_name,
                 alias: None,
                 brand,
+                protocol,
                 ble_address,
                 p2p_mac: None,
                 supports_5ghz,
@@ -206,6 +223,7 @@ impl RememberedDeviceStore {
         key: &str,
         display_name: &str,
         brand: OemBrand,
+        protocol: ProtocolKind,
         ble_address: Option<u64>,
         p2p_mac: Option<String>,
         supports_5ghz: bool,
@@ -215,6 +233,7 @@ impl RememberedDeviceStore {
             key,
             display_name.to_owned(),
             brand,
+            protocol,
             ble_address,
             supports_5ghz,
             now_unix,
@@ -277,6 +296,7 @@ mod tests {
             "ble:aa:bb:cc:dd:ee:ff",
             "Xiaomi 15 Pro",
             OemBrand::Xiaomi,
+            ProtocolKind::Mta,
             Some(0xAABB_CCDD_EEFF),
             Some("02:11:22:33:44:55".to_owned()),
             true,

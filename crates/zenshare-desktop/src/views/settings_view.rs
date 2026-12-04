@@ -107,8 +107,8 @@ fn receive_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl In
         .outline()
         .title("接收来自手机的文件")
         .child(switch_row(
-            "允许手机发现并发送到此电脑",
-            "通过标准 MTA BLE GATT 广播向小米 / OPPO / vivo 等手机开放接收",
+            "允许手机及局域网设备发送到此电脑",
+            "同时开启原生 MTA (BLE GATT) 与局域网 LocalSend v2 (HTTPS:53317) 接收通道",
             Switch::new("sw-receive-enabled")
                 .checked(root.config.receive_enabled)
                 .on_change(cx.listener(|this, next, _, cx| {
@@ -422,8 +422,13 @@ fn protocol_group(root: &ZenShareRoot, cx: &App) -> impl IntoElement {
         .outline()
         .title("协议引擎与状态")
         .child(info_row(
-            "主传输协议",
-            "互传联盟 MTA (WinRT BLE 发现/GATT 鉴权 + Wi-Fi Direct + WSS/HTTPS)",
+            "局域网双向直连",
+            "LocalSend v2 (UDP 224.0.0.167:53317 发现 + HTTPS 流式传输，支持电脑 ↔ 手机双向高速互传)",
+            cx,
+        ))
+        .child(info_row(
+            "原生互传联盟 MTA",
+            "WinRT BLE GATT + Wi-Fi Direct STA（支持小米 / OPPO / vivo 等手机免装 App 发送到本机）",
             cx,
         ))
         .child(info_row(
@@ -433,7 +438,7 @@ fn protocol_group(root: &ZenShareRoot, cx: &App) -> impl IntoElement {
         ))
         .child(info_row(
             "扩展插槽",
-            "同局域网 mDNS 直连 & 华为分享（协议适配器架构已预留）",
+            "华为分享（协议适配器架构已预留）",
             cx,
         ))
         .child(info_row("软件版本", &root.status.app_version, cx))

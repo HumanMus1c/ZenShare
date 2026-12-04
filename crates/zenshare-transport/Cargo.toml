@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Pluggable transport adapters, Windows WinRT BLE & Wi-Fi Direct drivers, TLS/WSS/HTTPS sender, and mock adapter."
+description = "Pluggable transport adapters, Windows WinRT BLE & Wi-Fi Direct drivers, TLS/WSS/HTTPS sender, LocalSend v2 LAN direct transfer, and mock adapter."
 
 [dependencies]
 bytes = { workspace = true }
@@ -13,8 +13,11 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 rcgen = { workspace = true }
+ring = { workspace = true }
 rustls = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }

@@ -296,6 +296,7 @@ fn handle_ble_received(
                 brand_id: sighting.brand_id,
                 protocol: ProtocolKind::Mta,
                 ble_address: Some(sighting.ble_address),
+                lan_address: None,
                 supports_5ghz: sighting.supports_5ghz,
                 rssi: Some(sighting.rssi),
                 seen_at: now,

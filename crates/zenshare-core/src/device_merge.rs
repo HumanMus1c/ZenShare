@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use zenshare_mta::{PeerPresence, ProtocolKind};
+use zenshare_mta::PeerPresence;
 use zenshare_transport::LivePeer;
 
 use crate::device_memory::RememberedDeviceStore;
@@ -39,6 +39,7 @@ pub fn merge_peers<S: std::hash::BuildHasher>(
             brand: peer.brand,
             brand_id: peer.brand_id,
             protocol: peer.protocol,
+            lan_address: peer.lan_address.clone(),
             presence: PeerPresence::Online,
             supports_5ghz: peer.supports_5ghz,
             rssi: peer.rssi,
@@ -63,7 +64,8 @@ pub fn merge_peers<S: std::hash::BuildHasher>(
             alias: mem.alias.clone(),
             brand: mem.brand,
             brand_id: None,
-            protocol: ProtocolKind::Mta,
+            protocol: mem.protocol,
+            lan_address: None,
             presence: PeerPresence::Offline,
             supports_5ghz: mem.supports_5ghz,
             rssi: None,
@@ -99,7 +101,7 @@ const fn sort_rank(peer: &PeerRecord) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenshare_mta::OemBrand;
+    use zenshare_mta::{OemBrand, ProtocolKind};
 
     #[test]
     fn sorts_pinned_online_first_and_keeps_offline_remembered() {
@@ -110,6 +112,7 @@ mod tests {
             "ble:01",
             "Offline Pin",
             OemBrand::Oppo,
+            ProtocolKind::Mta,
             Some(1),
             None,
             true,
@@ -120,6 +123,7 @@ mod tests {
             "ble:02",
             "Online Remembered",
             OemBrand::Xiaomi,
+            ProtocolKind::Mta,
             Some(2),
             None,
             true,
@@ -137,6 +141,7 @@ mod tests {
                 brand_id: Some(31),
                 protocol: ProtocolKind::Mta,
                 ble_address: Some(2),
+                lan_address: None,
                 supports_5ghz: true,
                 rssi: Some(-50),
                 seen_at: now,
@@ -151,6 +156,7 @@ mod tests {
                 brand_id: Some(21),
                 protocol: ProtocolKind::Mta,
                 ble_address: Some(3),
+                lan_address: None,
                 supports_5ghz: false,
                 rssi: Some(-60),
                 seen_at: now,

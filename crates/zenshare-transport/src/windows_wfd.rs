@@ -1115,6 +1115,89 @@ pub fn list_wifi_adapters() -> Vec<WifiAdapterSnapshot> {
     out
 }
 
+fn is_rfc1918_private(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168)
+}
+
+/// Enumerate active non-virtual IPv4 LAN addresses on this Windows host, preferring RFC1918 addresses first.
+#[must_use]
+pub fn list_lan_ipv4s() -> Vec<Ipv4Addr> {
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = vec![0u64; (size as usize).div_ceil(std::mem::size_of::<u64>())];
+
+    // SAFETY: `buf` is 8-byte aligned (>= align_of::<IP_ADAPTER_ADDRESSES_LH>()) and bounded by `size`.
+    let mut rc = unsafe {
+        GetAdaptersAddresses(
+            AF_INET.0.into(),
+            GAA_FLAG_INCLUDE_PREFIX,
+            None,
+            Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+            &raw mut size,
+        )
+    };
+    if rc == ERROR_BUFFER_OVERFLOW.0 {
+        buf.resize((size as usize).div_ceil(std::mem::size_of::<u64>()), 0);
+        // SAFETY: resized 8-byte-aligned buffer matches `size` returned by Windows.
+        rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0.into(),
+                GAA_FLAG_INCLUDE_PREFIX,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &raw mut size,
+            )
+        };
+    }
+    if rc != 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !ptr.is_null() {
+        // SAFETY: linked list nodes live inside `buf` for the duration of this call.
+        let node = unsafe { &*ptr };
+        if node.OperStatus == IfOperStatusUp {
+            let desc_lower = pwstr_to_string(node.Description.0).to_ascii_lowercase();
+            if !desc_lower.contains("wi-fi direct virtual adapter") {
+                let mut uni = node.FirstUnicastAddress;
+                while !uni.is_null() {
+                    // SAFETY: unicast address list lives inside `buf`.
+                    let ua = unsafe { &*uni };
+                    let sa = ua.Address.lpSockaddr;
+                    if !sa.is_null() {
+                        // SAFETY: reading `sa_family` from valid sockaddr.
+                        let family = unsafe { (*sa).sa_family };
+                        if family == AF_INET {
+                            // SAFETY: `sa_family == AF_INET` guarantees `SOCKADDR_IN`.
+                            let sin = unsafe { sa.cast::<SOCKADDR_IN>().read_unaligned() };
+                            // SAFETY: `sin_addr.S_un.S_un_b` holds 4 initialized IPv4 octets.
+                            let octets = unsafe { sin.sin_addr.S_un.S_un_b };
+                            let ip =
+                                Ipv4Addr::new(octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
+                            if !ip.is_loopback()
+                                && !ip.is_link_local()
+                                && !ip.is_unspecified()
+                                && !out.contains(&ip)
+                            {
+                                out.push(ip);
+                            }
+                        }
+                    }
+                    uni = ua.Next;
+                }
+            }
+        }
+        ptr = node.Next;
+    }
+
+    out.sort_by_key(|ip| (!is_rfc1918_private(*ip), ip.octets()));
+    out
+}
+
 /// Query `GetAdaptersAddresses` for the best `Microsoft Wi-Fi Direct Virtual Adapter` candidate
 /// (preferring `Up` + non-link-local IPv4, then `#2`), falling back to the physical WLAN MAC if none exists.
 #[must_use]

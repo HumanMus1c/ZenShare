@@ -24,9 +24,9 @@ use zenshare_core::orchestrator::Orchestrator;
 use zenshare_core::paths;
 use zenshare_core::wake_pipe::{self, WakeCommand};
 use zenshare_mta::ble::format_ble_mac;
-use zenshare_mta::{PeerPresence, ReceiveHealth, TransferPhase};
-use zenshare_transport::ProtocolAdapter;
+use zenshare_mta::{PeerPresence, ProtocolKind, ReceiveHealth, TransferPhase};
 use zenshare_transport::mock::MockMtaAdapter;
+use zenshare_transport::{CompositeAdapter, LanDirectAdapter, ProtocolAdapter};
 
 #[derive(Parser)]
 #[command(
@@ -162,6 +162,8 @@ struct DiagReport {
     firewall_public_allowed: bool,
     log_level: String,
     wifi_adapters: Vec<String>,
+    lan_ipv4s: Vec<String>,
+    lan_port: u16,
     app_exe_path: Option<String>,
     config_dir: Option<String>,
     state_dir: Option<String>,
@@ -208,11 +210,14 @@ fn build_adapter(source: DeviceSource) -> Arc<dyn ProtocolAdapter> {
     }
     #[cfg(target_os = "windows")]
     {
-        Arc::new(zenshare_transport::mta_windows::MtaWindowsAdapter::new())
+        Arc::new(CompositeAdapter::new(
+            Arc::new(zenshare_transport::mta_windows::MtaWindowsAdapter::new()),
+            Arc::new(LanDirectAdapter::new()),
+        ))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Arc::new(MockMtaAdapter::new())
+        Arc::new(LanDirectAdapter::new())
     }
 }
 
@@ -252,9 +257,13 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
     let log_path = st_dir.as_ref().map(|d| d.join("zenshare.log"));
 
     #[cfg(target_os = "windows")]
-    let (p2p_mac, p2p_ipv4s, wifi_adapters, wfd_conflict) = {
+    let (p2p_mac, p2p_ipv4s, wifi_adapters, lan_ipv4s, wfd_conflict) = {
         let info = zenshare_transport::windows_wfd::query_wifi_direct_adapter();
         let conflict = zenshare_transport::windows_wfd::detect_wfd_conflict().summary;
+        let lan_ips = zenshare_transport::windows_wfd::list_lan_ipv4s()
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>();
         let adapters = zenshare_transport::windows_wfd::list_wifi_adapters()
             .into_iter()
             .map(|a| {
@@ -276,16 +285,18 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
                 .map(|ip| ip.to_string())
                 .collect::<Vec<_>>(),
             adapters,
+            lan_ips,
             conflict,
         )
     };
     #[cfg(not(target_os = "windows"))]
-    let (p2p_mac, p2p_ipv4s, wifi_adapters, wfd_conflict): (
+    let (p2p_mac, p2p_ipv4s, wifi_adapters, lan_ipv4s, wfd_conflict): (
         Option<String>,
         Vec<String>,
         Vec<String>,
+        Vec<String>,
         Option<String>,
-    ) = (None, Vec::new(), Vec::new(), None);
+    ) = (None, Vec::new(), Vec::new(), Vec::new(), None);
 
     let firewall_public_allowed = check_firewall_public_allowed(cm.app_exe_path.as_deref());
     let config_log_level = loaded_cfg
@@ -314,6 +325,8 @@ async fn handle_diag(source: DeviceSource, json: bool) -> Result<()> {
         firewall_public_allowed,
         log_level: config_log_level,
         wifi_adapters,
+        lan_ipv4s,
+        lan_port: zenshare_transport::lan_protocol::LOCALSEND_DEFAULT_PORT,
         app_exe_path: cm.app_exe_path.map(|p| p.display().to_string()),
         config_dir: cfg_dir.map(|p| p.display().to_string()),
         state_dir: st_dir.map(|p| p.display().to_string()),
@@ -370,6 +383,15 @@ fn print_diag_report(report: &DiagReport) {
             println!("  - {adapter}");
         }
     }
+    println!(
+        "LAN IPv4s:             {}",
+        if report.lan_ipv4s.is_empty() {
+            "-".to_owned()
+        } else {
+            report.lan_ipv4s.join(", ")
+        }
+    );
+    println!("LAN transfer port:     {} (LocalSend v2)", report.lan_port);
     println!("Classic context menu:  {}", report.classic_menu_installed);
     println!("SendTo shortcut:       {}", report.sendto_installed);
     println!("Win11 top-level menu:  {}", report.win11_sparse_registered);
@@ -455,14 +477,24 @@ async fn handle_scan(source: DeviceSource, raw: bool, secs: u64) -> Result<()> {
                 let is_new = !seen.contains_key(&peer.key);
                 seen.insert(peer.key.clone(), peer.clone());
                 if is_new {
-                    let band = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
-                    println!(
-                        "[ONLINE] {:<24} ({:<8}) key={} rssi={} {band}",
-                        peer.name,
-                        peer.brand.display_name(),
-                        peer.key,
-                        peer.rssi.unwrap_or(0),
-                    );
+                    if peer.protocol == ProtocolKind::LanDirect {
+                        println!(
+                            "[LAN] {:<24} ({:<8}) key={} addr={}",
+                            peer.name,
+                            peer.brand.display_name(),
+                            peer.key,
+                            peer.lan_address.as_deref().unwrap_or("-"),
+                        );
+                    } else {
+                        let band = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
+                        println!(
+                            "[MTA] {:<24} ({:<8}) key={} rssi={} {band}",
+                            peer.name,
+                            peer.brand.display_name(),
+                            peer.key,
+                            peer.rssi.unwrap_or(0),
+                        );
+                    }
                 }
             }
             () = tokio::time::sleep_until(deadline) => break,

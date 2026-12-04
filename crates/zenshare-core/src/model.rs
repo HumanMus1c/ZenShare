@@ -20,6 +20,7 @@ pub struct PeerRecord {
     pub brand: OemBrand,
     pub brand_id: Option<u8>,
     pub protocol: ProtocolKind,
+    pub lan_address: Option<String>,
     pub presence: PeerPresence,
     pub supports_5ghz: bool,
     pub rssi: Option<i16>,

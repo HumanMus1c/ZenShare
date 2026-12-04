@@ -1,4 +1,4 @@
-//! Pluggable extension slots for future LAN mDNS discovery and Huawei Share.
+//! Extension slots for Huawei Share (LAN direct transfer lives in `crate::lan_direct`).
 
 use std::path::PathBuf;
 

@@ -21,6 +21,7 @@ pub struct LivePeer {
     pub brand_id: Option<u8>,
     pub protocol: ProtocolKind,
     pub ble_address: Option<u64>,
+    pub lan_address: Option<String>,
     pub supports_5ghz: bool,
     pub rssi: Option<i16>,
     pub seen_at: Instant,

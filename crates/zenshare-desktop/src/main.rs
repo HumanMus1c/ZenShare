@@ -40,8 +40,8 @@ use zenshare_core::orchestrator::{IncomingOfferHook, Orchestrator, TransferCompl
 use zenshare_core::single_instance::{self, InstanceError};
 use zenshare_core::wake_pipe::{self, WakeCommand};
 use zenshare_mta::TransferPhase;
-use zenshare_transport::ProtocolAdapter;
 use zenshare_transport::mock::MockMtaAdapter;
+use zenshare_transport::{CompositeAdapter, LanDirectAdapter, ProtocolAdapter};
 
 use crate::views::root::ZenShareRoot;
 
@@ -261,7 +261,10 @@ fn build_adapter(demo: bool) -> Arc<dyn ProtocolAdapter> {
     }
     #[cfg(target_os = "windows")]
     {
-        Arc::new(zenshare_transport::mta_windows::MtaWindowsAdapter::new())
+        Arc::new(CompositeAdapter::new(
+            Arc::new(zenshare_transport::mta_windows::MtaWindowsAdapter::new()),
+            Arc::new(LanDirectAdapter::new()),
+        ))
     }
     #[cfg(not(target_os = "windows"))]
     {

@@ -1,8 +1,10 @@
 //! Ephemeral self-signed TLS configuration (`rcgen` + `rustls`) for MTA HTTPS/WSS.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
+use ring::digest::{SHA256, digest};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{
@@ -17,10 +19,10 @@ pub fn ensure_rustls_provider() {
     });
 }
 
-/// Build an ephemeral TLS server config accepting SANs for loopback and Windows Wi-Fi Direct (`192.168.137.1`).
-pub fn build_ephemeral_server_config(
+/// Build an ephemeral TLS server config plus its lowercase hex SHA-256 certificate fingerprint.
+pub fn build_ephemeral_server_config_with_fingerprint(
     extra_ips: &[std::net::IpAddr],
-) -> Result<Arc<ServerConfig>, String> {
+) -> Result<(Arc<ServerConfig>, String), String> {
     ensure_rustls_provider();
 
     let mut params =
@@ -54,6 +56,11 @@ pub fn build_ephemeral_server_config(
         .map_err(|e| format!("self-sign failed: {e}"))?;
 
     let cert_der: CertificateDer<'static> = cert.der().clone();
+    let hash = digest(&SHA256, cert_der.as_ref());
+    let mut fingerprint = String::with_capacity(hash.as_ref().len() * 2);
+    for byte in hash.as_ref() {
+        let _ = write!(fingerprint, "{byte:02x}");
+    }
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
     let mut config = ServerConfig::builder()
@@ -61,7 +68,14 @@ pub fn build_ephemeral_server_config(
         .with_single_cert(vec![cert_der], key_der)
         .map_err(|e| format!("rustls ServerConfig failed: {e}"))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
+    Ok((Arc::new(config), fingerprint))
+}
+
+/// Build an ephemeral TLS server config accepting SANs for loopback and Windows Wi-Fi Direct (`192.168.137.1`).
+pub fn build_ephemeral_server_config(
+    extra_ips: &[std::net::IpAddr],
+) -> Result<Arc<ServerConfig>, String> {
+    build_ephemeral_server_config_with_fingerprint(extra_ips).map(|(cfg, _)| cfg)
 }
 
 #[derive(Debug)]

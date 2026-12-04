@@ -12,7 +12,7 @@ use gpui_kit::{
     px, rgb,
 };
 use zenshare_core::model::PeerRecord;
-use zenshare_mta::{PeerPresence, ReceiveHealth, ScanHealth};
+use zenshare_mta::{PeerPresence, ProtocolKind, ReceiveHealth, ScanHealth};
 
 use crate::i18n::brand_accent_rgb;
 use crate::theme::Theme;
@@ -68,7 +68,7 @@ pub fn render(
             }))
             .into_any_element();
         content = content.child(warning_banner(
-            "Windows 公用网络防火墙尚未放行当前程序路径，手机连接 Wi-Fi Direct 端口可能超时"
+            "Windows 公用网络防火墙尚未放行当前程序路径，手机连接 Wi-Fi Direct 或局域网直连端口 (53317) 可能超时"
                 .to_owned(),
             Some(btn),
             cx,
@@ -119,17 +119,18 @@ fn render_receiver_strip(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) ->
     let (dot_color, title, sub) = match &root.status.receive {
         ReceiveHealth::Listening => (
             Theme::success(),
-            "本机可被手机发现（等待接收）".to_owned(),
+            "本机可被发现（支持手机原生互传 & 局域网直连）".to_owned(),
             format!("保存目录：{}", root.config.effective_save_dir().display()),
         ),
         ReceiveHealth::Idle => (
             Theme::text_muted(cx),
             "接收通道已暂停".to_owned(),
-            "开启后，小米/OPPO/vivo 等手机可在系统分享页发现此电脑".to_owned(),
+            "开启后，小米/OPPO/vivo 手机或同局域网设备（LocalSend v2）可发现并发送到此电脑"
+                .to_owned(),
         ),
         ReceiveHealth::Unavailable { reason } => (
             Theme::warning(),
-            "当前蓝牙不支持被手机发现".to_owned(),
+            "当前无法开启接收通道".to_owned(),
             reason.clone(),
         ),
     };
@@ -322,6 +323,31 @@ fn section_header(title: &'static str, count_text: String, cx: &App) -> impl Int
         )
 }
 
+fn peer_meta_line(peer: &PeerRecord) -> String {
+    let is_online = peer.presence == PeerPresence::Online;
+    let brand_label = peer.brand.display_name();
+    let mut meta = if peer.protocol == ProtocolKind::LanDirect {
+        if is_online {
+            format!(
+                "{brand_label} · 局域网直连 · {}",
+                peer.lan_address.as_deref().unwrap_or("LocalSend v2")
+            )
+        } else {
+            format!("{brand_label} · 局域网直连 · 离线")
+        }
+    } else {
+        let rssi_text = peer
+            .rssi
+            .map_or_else(|| "离线".to_owned(), |r| format!("{r} dBm"));
+        let band_text = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
+        format!("{brand_label} · {band_text} · {rssi_text}")
+    };
+    if peer.transfer_count > 0 {
+        let _ = write!(meta, " · 已传 {} 次", peer.transfer_count);
+    }
+    meta
+}
+
 fn render_peer_card(
     peer: &PeerRecord,
     pending: Option<PendingBannerState<'_>>,
@@ -329,17 +355,10 @@ fn render_peer_card(
     cx: &mut Context<ZenShareRoot>,
 ) -> impl IntoElement {
     let is_online = peer.presence == PeerPresence::Online;
+    let is_lan = peer.protocol == ProtocolKind::LanDirect;
     let brand_color: Hsla = rgb(brand_accent_rgb(peer.brand)).into();
     let badge_text = peer.brand.badge_code();
-    let brand_label = peer.brand.display_name();
-    let rssi_text = peer
-        .rssi
-        .map_or_else(|| "离线".to_owned(), |r| format!("{r} dBm"));
-    let band_text = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
-    let mut meta = format!("{brand_label} · {band_text} · {rssi_text}");
-    if peer.transfer_count > 0 {
-        let _ = write!(meta, " · 已传 {} 次", peer.transfer_count);
-    }
+    let meta = peer_meta_line(peer);
 
     let actions = render_peer_actions(peer, pending, transfer_busy, cx);
 
@@ -406,6 +425,21 @@ fn render_peer_card(
                                             .rounded_full()
                                             .bg(Theme::success())
                                             .flex_shrink_0(),
+                                    )
+                                })
+                                .when(is_lan, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded_md()
+                                            .bg(Theme::bg_subtle(cx))
+                                            .border_1()
+                                            .border_color(Theme::border_card(cx))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Theme::text_muted(cx))
+                                            .child("LAN"),
                                     )
                                 }),
                         )
