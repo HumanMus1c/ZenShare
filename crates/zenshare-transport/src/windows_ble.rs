@@ -1,7 +1,7 @@
 //! Windows WinRT BLE Active Scanner and GATT Client (`00003331` / `00009955`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -12,9 +12,11 @@ use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEScanningMode,
 };
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
-    GattCommunicationStatus, GattSession, GattWriteOption,
+    GattCommunicationStatus, GattDeviceService, GattSession, GattWriteOption,
 };
-use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothCacheMode, BluetoothLEDevice};
+use windows::Devices::Bluetooth::{
+    BluetoothAdapter, BluetoothAddressType, BluetoothCacheMode, BluetoothLEDevice,
+};
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 use windows_core::GUID;
@@ -30,6 +32,32 @@ use zenshare_mta::crypto::BleSecurity;
 use zenshare_mta::models::{DeviceInfo, P2pInfo};
 
 use crate::adapter::{DiscoveryHandle, LivePeer, TransferError};
+
+static ADDR_TYPE_CACHE: OnceLock<Mutex<HashMap<u64, BluetoothAddressType>>> = OnceLock::new();
+
+fn addr_type_cache() -> &'static Mutex<HashMap<u64, BluetoothAddressType>> {
+    ADDR_TYPE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_addr_type(ble_address: u64, addr_type: BluetoothAddressType) {
+    if addr_type == BluetoothAddressType::Unspecified {
+        return;
+    }
+    let Ok(mut cache) = addr_type_cache().lock() else {
+        return;
+    };
+    if cache.len() >= 512 && !cache.contains_key(&ble_address) {
+        cache.clear();
+    }
+    cache.insert(ble_address, addr_type);
+}
+
+fn lookup_addr_type(ble_address: u64) -> Option<BluetoothAddressType> {
+    addr_type_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&ble_address).copied())
+}
 
 pub(crate) fn uuid_to_guid(id: Uuid) -> GUID {
     GUID::from_u128(id.as_u128())
@@ -197,6 +225,9 @@ fn handle_ble_received(
     let Ok(ble_address) = args.BluetoothAddress() else {
         return;
     };
+    if let Ok(addr_type) = args.BluetoothAddressType() {
+        remember_addr_type(ble_address, addr_type);
+    }
     let rssi = args.RawSignalStrengthInDBm().unwrap_or(-70);
     let Ok(adv) = args.Advertisement() else {
         return;
@@ -430,6 +461,140 @@ impl Drop for GattSessionGuard {
     }
 }
 
+fn open_ble_device(
+    ble_address: u64,
+) -> Result<(BluetoothLEDevice, Option<BluetoothAddressType>), TransferError> {
+    let requested_addr_type = lookup_addr_type(ble_address);
+    if let Some(addr_type) = requested_addr_type
+        && let Ok(op) = BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(
+            ble_address,
+            addr_type,
+        )
+        && let Ok(device) = op.join()
+    {
+        return Ok((device, requested_addr_type));
+    }
+    let device = BluetoothLEDevice::FromBluetoothAddressAsync(ble_address)
+        .map_err(|e| TransferError::Ble(format!("FromBluetoothAddressAsync: {e}")))?
+        .join()
+        .map_err(|e| TransferError::Ble(format!("连接 BLE 设备失败: {e}")))?;
+    Ok((device, requested_addr_type))
+}
+
+fn format_missing_service_error(exposed_uuids: &[Uuid]) -> String {
+    if exposed_uuids.is_empty() {
+        return "目标设备未暴露 MTA GATT 服务 (0x9955)（Uncached 发现为空，请确认手机亮屏解锁且已开启互传接收开关）".to_owned();
+    }
+    let preview: Vec<String> = exposed_uuids.iter().take(6).map(Uuid::to_string).collect();
+    let suffix = if exposed_uuids.len() > 6 {
+        format!(" 等共 {} 个", exposed_uuids.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "目标设备未暴露 MTA GATT 服务 (0x9955)（已发现服务: {}{suffix}）",
+        preview.join(", ")
+    )
+}
+
+fn discover_mta_gatt_service(
+    device: &BluetoothLEDevice,
+    ble_address: u64,
+    session_guard: &GattSessionGuard,
+) -> Result<(GattDeviceService, u128), TransferError> {
+    let ble_mac = format_ble_mac(ble_address);
+    let target_guid = uuid_to_guid(GATT_SERVICE_UUID);
+    let mut last_status = None;
+
+    for attempt in 1..=3u8 {
+        let t_discover = Instant::now();
+        let services_res = device
+            .GetGattServicesForUuidWithCacheModeAsync(target_guid, BluetoothCacheMode::Uncached)
+            .map_err(|e| {
+                TransferError::Ble(format!("GetGattServicesForUuidWithCacheModeAsync: {e}"))
+            })?
+            .join()
+            .map_err(|e| TransferError::Ble(format!("发现 GATT 服务失败: {e}")))?;
+        let discover_ms = t_discover.elapsed().as_millis();
+        let status = services_res
+            .Status()
+            .map_err(|e| TransferError::Ble(format!("GATT status: {e}")))?;
+        let services = services_res
+            .Services()
+            .map_err(|e| TransferError::Ble(format!("Services(): {e}")))?;
+        let service_count = services.Size().unwrap_or(0);
+        last_status = Some(status);
+        debug!(
+            attempt,
+            %ble_mac,
+            ?status,
+            service_count,
+            discover_ms,
+            conn_status = ?device.ConnectionStatus().ok(),
+            max_pdu = ?session_guard.current_pdu(),
+            "[BLE] Uncached GATT 0x9955 lookup"
+        );
+        if status == GattCommunicationStatus::Success && service_count > 0 {
+            let service = services
+                .GetAt(0)
+                .map_err(|e| TransferError::Ble(format!("GetAt(0): {e}")))?;
+            return Ok((service, discover_ms));
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    let t_full = Instant::now();
+    let full_res = device
+        .GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Uncached)
+        .map_err(|e| TransferError::Ble(format!("GetGattServicesWithCacheModeAsync: {e}")))?
+        .join()
+        .map_err(|e| TransferError::Ble(format!("全量发现 GATT 服务失败: {e}")))?;
+    let full_status = full_res
+        .Status()
+        .map_err(|e| TransferError::Ble(format!("全量 GATT status: {e}")))?;
+    let full_services = full_res
+        .Services()
+        .map_err(|e| TransferError::Ble(format!("全量 Services(): {e}")))?;
+    let full_count = full_services.Size().unwrap_or(0);
+
+    let mut exposed_uuids = Vec::with_capacity(full_count as usize);
+    let mut matched: Option<GattDeviceService> = None;
+    for idx in 0..full_count {
+        let Ok(svc) = full_services.GetAt(idx) else {
+            continue;
+        };
+        let uuid = svc.Uuid().map(guid_to_uuid).unwrap_or_default();
+        exposed_uuids.push(uuid);
+        if matched.is_none() && uuid == GATT_SERVICE_UUID {
+            matched = Some(svc);
+        } else {
+            let _ = svc.Close();
+        }
+    }
+
+    if let Some(svc) = matched {
+        info!(
+            %ble_mac,
+            exposed_count = exposed_uuids.len(),
+            "[BLE] Found MTA GATT service 0x9955 via full uncached enumeration"
+        );
+        return Ok((svc, t_full.elapsed().as_millis()));
+    }
+
+    warn!(
+        %ble_mac,
+        ?last_status,
+        ?full_status,
+        exposed_services = ?exposed_uuids,
+        "[BLE] MTA GATT service 0x9955 missing after uncached discovery"
+    );
+    Err(TransferError::Ble(format_missing_service_error(
+        &exposed_uuids,
+    )))
+}
+
 fn gatt_exchange_blocking(
     ble_address: u64,
     sender_id: &str,
@@ -439,13 +604,11 @@ fn gatt_exchange_blocking(
     server_port: u16,
 ) -> Result<DeviceInfo, TransferError> {
     let t0 = Instant::now();
-    let device = BluetoothLEDevice::FromBluetoothAddressAsync(ble_address)
-        .map_err(|e| TransferError::Ble(format!("FromBluetoothAddressAsync: {e}")))?
-        .join()
-        .map_err(|e| TransferError::Ble(format!("连接 BLE 设备失败: {e}")))?;
+    let (device, requested_addr_type) = open_ble_device(ble_address)?;
     let connect_ms = t0.elapsed().as_millis();
     debug!(
         ble_mac = %format_ble_mac(ble_address),
+        ?requested_addr_type,
         conn_status = ?device.ConnectionStatus().ok(),
         addr_type = ?device.BluetoothAddressType().ok(),
         connect_ms,
@@ -455,35 +618,8 @@ fn gatt_exchange_blocking(
     let session_guard = GattSessionGuard::open(&device);
     let max_pdu_initial = session_guard.current_pdu();
 
-    let t_discover = Instant::now();
-    let services_res = device
-        .GetGattServicesForUuidAsync(uuid_to_guid(GATT_SERVICE_UUID))
-        .map_err(|e| TransferError::Ble(format!("GetGattServicesForUuidAsync: {e}")))?
-        .join()
-        .map_err(|e| TransferError::Ble(format!("发现 GATT 服务失败: {e}")))?;
-    let discover_ms = t_discover.elapsed().as_millis();
+    let (service, discover_ms) = discover_mta_gatt_service(&device, ble_address, &session_guard)?;
     let max_pdu_after_discover = session_guard.current_pdu();
-
-    let status = services_res
-        .Status()
-        .map_err(|e| TransferError::Ble(format!("GATT status: {e}")))?;
-    if status != GattCommunicationStatus::Success {
-        return Err(TransferError::Ble(format!(
-            "GATT 服务发现状态异常: {status:?}"
-        )));
-    }
-
-    let services = services_res
-        .Services()
-        .map_err(|e| TransferError::Ble(format!("Services(): {e}")))?;
-    if services.Size().unwrap_or(0) == 0 {
-        return Err(TransferError::Ble(
-            "目标设备未暴露 MTA GATT 服务 (0x9955)".to_owned(),
-        ));
-    }
-    let service = services
-        .GetAt(0)
-        .map_err(|e| TransferError::Ble(format!("GetAt(0): {e}")))?;
 
     let t_read = Instant::now();
     let peer_info = read_peer_device_info(&service)?;
@@ -521,14 +657,23 @@ fn gatt_exchange_blocking(
     Ok(peer_info)
 }
 
-fn read_peer_device_info(
-    service: &windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceService,
-) -> Result<DeviceInfo, TransferError> {
+fn read_peer_device_info(service: &GattDeviceService) -> Result<DeviceInfo, TransferError> {
     let status_chars = service
-        .GetCharacteristicsForUuidAsync(uuid_to_guid(CHAR_STATUS_UUID))
-        .map_err(|e| TransferError::Ble(format!("GetCharacteristics(0x9954): {e}")))?
+        .GetCharacteristicsForUuidWithCacheModeAsync(
+            uuid_to_guid(CHAR_STATUS_UUID),
+            BluetoothCacheMode::Uncached,
+        )
+        .map_err(|e| TransferError::Ble(format!("GetCharacteristicsWithCacheMode(0x9954): {e}")))?
         .join()
         .map_err(|e| TransferError::Ble(format!("获取 STATUS 特征失败: {e}")))?;
+    let char_status = status_chars
+        .Status()
+        .map_err(|e| TransferError::Ble(format!("STATUS Characteristics status: {e}")))?;
+    if char_status != GattCommunicationStatus::Success {
+        return Err(TransferError::Ble(format!(
+            "获取 STATUS 特征状态异常: {char_status:?}"
+        )));
+    }
     let status_vec = status_chars
         .Characteristics()
         .map_err(|e| TransferError::Ble(format!("STATUS Characteristics: {e}")))?;
@@ -643,15 +788,26 @@ fn build_encrypted_p2p_payload(
 }
 
 fn write_p2p_credentials(
-    service: &windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceService,
+    service: &GattDeviceService,
     p2p_json: &[u8],
     max_pdu_at_write: Option<u16>,
 ) -> Result<(), TransferError> {
     let p2p_chars = service
-        .GetCharacteristicsForUuidAsync(uuid_to_guid(CHAR_P2P_UUID))
-        .map_err(|e| TransferError::Ble(format!("GetCharacteristics(0x9953): {e}")))?
+        .GetCharacteristicsForUuidWithCacheModeAsync(
+            uuid_to_guid(CHAR_P2P_UUID),
+            BluetoothCacheMode::Uncached,
+        )
+        .map_err(|e| TransferError::Ble(format!("GetCharacteristicsWithCacheMode(0x9953): {e}")))?
         .join()
         .map_err(|e| TransferError::Ble(format!("获取 P2P 特征失败: {e}")))?;
+    let char_status = p2p_chars
+        .Status()
+        .map_err(|e| TransferError::Ble(format!("P2P Characteristics status: {e}")))?;
+    if char_status != GattCommunicationStatus::Success {
+        return Err(TransferError::Ble(format!(
+            "获取 P2P 特征状态异常: {char_status:?}"
+        )));
+    }
     let p2p_vec = p2p_chars
         .Characteristics()
         .map_err(|e| TransferError::Ble(format!("P2P Characteristics: {e}")))?;
@@ -699,4 +855,33 @@ fn write_p2p_credentials(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_service_error_handles_empty_and_truncated_lists() {
+        let empty = format_missing_service_error(&[]);
+        assert!(empty.contains("Uncached 发现为空"));
+
+        let few = format_missing_service_error(&[Uuid::nil()]);
+        assert!(few.contains("00000000-0000-0000-0000-000000000000"));
+        assert!(!few.contains("等共"));
+
+        let many: Vec<Uuid> = (1..=8u128).map(Uuid::from_u128).collect();
+        let truncated = format_missing_service_error(&many);
+        assert!(truncated.contains("等共 8 个"));
+    }
+
+    #[test]
+    fn addr_type_cache_ignores_unspecified_and_stores_random() {
+        let addr = 0x1122_3344_5566;
+        remember_addr_type(addr, BluetoothAddressType::Unspecified);
+        assert_eq!(lookup_addr_type(addr), None);
+
+        remember_addr_type(addr, BluetoothAddressType::Random);
+        assert_eq!(lookup_addr_type(addr), Some(BluetoothAddressType::Random));
+    }
 }
