@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 gpui-kit = { workspace = true }
+qrcodegen = { workspace = true }
 rust-i18n = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

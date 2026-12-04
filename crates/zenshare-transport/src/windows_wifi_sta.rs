@@ -50,10 +50,11 @@ use crate::adapter::TransferError;
 use crate::windows_wfd::query_recent_wlan_autoconfig_events;
 
 const DEFAULT_WFD_GO_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 49, 1);
-const MAX_CONNECT_ATTEMPTS: u32 = 4;
-const TOTAL_ASSOC_BUDGET: Duration = Duration::from_secs(22);
+const MAX_CONNECT_ATTEMPTS: u32 = 3;
+const TOTAL_ASSOC_BUDGET: Duration = Duration::from_secs(28);
 const SCAN_WAIT_BUDGET: Duration = Duration::from_secs(3);
-const ATTEMPT_CONNECT_BUDGET: Duration = Duration::from_secs(5);
+const VISIBLE_ATTEMPT_CONNECT_BUDGET: Duration = Duration::from_secs(16);
+const HIDDEN_ATTEMPT_CONNECT_BUDGET: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProfileSecurity {
@@ -100,10 +101,15 @@ fn ssid_hex(ssid: &str) -> String {
 /// Build a temporary Windows WLAN WPA2-PSK manual connection profile XML for `ssid` + `psk`.
 #[must_use]
 pub fn build_wpa2_profile_xml(ssid: &str, psk: &str) -> String {
-    build_profile_xml(ssid, psk, ProfileSecurity::Wpa2Psk)
+    build_profile_xml(ssid, psk, ProfileSecurity::Wpa2Psk, true)
 }
 
-fn build_profile_xml(ssid: &str, psk: &str, security: ProfileSecurity) -> String {
+fn build_profile_xml(
+    ssid: &str,
+    psk: &str,
+    security: ProfileSecurity,
+    non_broadcast: bool,
+) -> String {
     let escaped_name = xml_escape(ssid);
     let escaped_psk = xml_escape(psk);
     let hex = ssid_hex(ssid);
@@ -148,7 +154,7 @@ fn build_profile_xml(ssid: &str, psk: &str, security: ProfileSecurity) -> String
             <hex>{hex}</hex>
             <name>{escaped_name}</name>
         </SSID>
-        <nonBroadcast>true</nonBroadcast>
+        <nonBroadcast>{non_broadcast}</nonBroadcast>
     </SSIDConfig>
     <connectionType>ESS</connectionType>
     <connectionMode>manual</connectionMode>
@@ -806,6 +812,7 @@ fn wait_for_single_attempt(
     acm: Option<&WlanAcmListener>,
     is_cancelled: &impl Fn() -> bool,
 ) -> AttemptOutcome {
+    let attempt_started = Instant::now();
     while Instant::now() < deadline {
         if is_cancelled() {
             return AttemptOutcome::Cancelled;
@@ -826,7 +833,13 @@ fn wait_for_single_attempt(
             if let Some((fail_ssid, reason)) = last_fail
                 && (fail_ssid == ssid || fail_ssid.is_empty())
             {
-                return AttemptOutcome::FailedAttempt(Some(reason));
+                if reason == WLAN_REASON_CODE_USER_CANCELLED
+                    && attempt_started.elapsed() < Duration::from_millis(600)
+                {
+                    listener.clear_attempt_fail();
+                } else {
+                    return AttemptOutcome::FailedAttempt(Some(reason));
+                }
             }
             listener.wait_briefly(Duration::from_millis(200));
         } else {
@@ -873,7 +886,7 @@ fn format_failure_message(
             "未在附近扫描到对端热点 {ssid}（可见无线网络 {total_networks} 个），请确认电脑 Wi-Fi 已开启且支持手机热点频段（2.4GHz/5GHz）"
         );
     }
-    format!("加入对端热点 {ssid} 超时（22s 内未关联成功）")
+    format!("加入对端热点 {ssid} 超时（28s 内未关联成功）")
 }
 
 fn format_guid_braced(g: &GUID) -> String {
@@ -1007,6 +1020,40 @@ struct AssocParams<'a> {
     previous_profile_name: Option<&'a str>,
 }
 
+fn log_scan_observation(
+    attempt: u32,
+    directed_scan: bool,
+    target_net: Option<&AvailableNetworkSummary>,
+    total_nets: usize,
+    direct_ssids: &[String],
+) -> bool {
+    if let Some(net) = target_net {
+        info!(
+            attempt,
+            ssid = %net.ssid,
+            signal = net.signal,
+            bssids = net.bssids,
+            security = net.security_enabled,
+            auth = auth_algo_name(net.auth),
+            cipher = net.cipher.0,
+            connectable = net.connectable,
+            not_connectable_reason = net.not_connectable_reason,
+            total_nets,
+            "[WIFI-STA] Target SoftAP visible in WLAN scan"
+        );
+        true
+    } else {
+        info!(
+            attempt,
+            directed_scan,
+            total_nets,
+            ?direct_ssids,
+            "[WIFI-STA] Target SoftAP not yet visible in scan; attempting manual profile connect"
+        );
+        false
+    }
+}
+
 fn associate_with_retries(
     params: &AssocParams<'_>,
     acm_listener: Option<&WlanAcmListener>,
@@ -1035,40 +1082,30 @@ fn associate_with_retries(
             is_cancelled,
         );
         last_total_networks = total_nets;
-        if let Some(ref net) = target_net {
+        if log_scan_observation(
+            attempt,
+            directed_scan,
+            target_net.as_ref(),
+            total_nets,
+            &direct_ssids,
+        ) {
             target_ever_seen = true;
-            info!(
-                attempt,
-                ssid = %net.ssid,
-                signal = net.signal,
-                bssids = net.bssids,
-                security = net.security_enabled,
-                auth = auth_algo_name(net.auth),
-                cipher = net.cipher.0,
-                connectable = net.connectable,
-                not_connectable_reason = net.not_connectable_reason,
-                total_nets,
-                "[WIFI-STA] Target SoftAP visible in WLAN scan"
-            );
-        } else {
-            info!(
-                attempt,
-                directed_scan,
-                total_nets,
-                ?direct_ssids,
-                "[WIFI-STA] Target SoftAP not yet visible in scan; attempting manual profile connect"
-            );
         }
         last_direct_ssids = direct_ssids;
 
         let sec = security_for_network(target_net.as_ref());
-        let xml = build_profile_xml(params.ssid, params.psk, sec);
+        let xml = build_profile_xml(params.ssid, params.psk, sec, target_net.is_none());
         if let Some(listener) = acm_listener {
             listener.clear_attempt_fail();
         }
         set_and_connect_profile(params.handle, params.iface_guid, params.ssid, &xml)?;
 
-        let attempt_deadline = (Instant::now() + ATTEMPT_CONNECT_BUDGET).min(total_deadline);
+        let budget = if target_net.is_some() {
+            VISIBLE_ATTEMPT_CONNECT_BUDGET
+        } else {
+            HIDDEN_ATTEMPT_CONNECT_BUDGET
+        };
+        let attempt_deadline = (Instant::now() + budget).min(total_deadline);
         match wait_for_single_attempt(
             params.handle,
             params.iface_guid,
@@ -1272,15 +1309,17 @@ mod tests {
 
     #[test]
     fn builds_wpa3_and_open_profile_xml() {
-        let wpa3 = build_profile_xml("DIRECT-X", "12345678", ProfileSecurity::Wpa3Sae);
+        let wpa3 = build_profile_xml("DIRECT-X", "12345678", ProfileSecurity::Wpa3Sae, false);
         assert!(wpa3.contains("<authentication>WPA3SAE</authentication>"));
         assert!(wpa3.contains("<encryption>AES</encryption>"));
         assert!(wpa3.contains("<keyMaterial>12345678</keyMaterial>"));
+        assert!(wpa3.contains("<nonBroadcast>false</nonBroadcast>"));
 
-        let open = build_profile_xml("DIRECT-Open", "", ProfileSecurity::Open);
+        let open = build_profile_xml("DIRECT-Open", "", ProfileSecurity::Open, true);
         assert!(open.contains("<authentication>open</authentication>"));
         assert!(open.contains("<encryption>none</encryption>"));
         assert!(!open.contains("<sharedKey>"));
+        assert!(open.contains("<nonBroadcast>true</nonBroadcast>"));
     }
 
     #[test]

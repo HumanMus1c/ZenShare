@@ -26,7 +26,7 @@ use zenshare_core::wake_pipe::{self, WakeCommand};
 use zenshare_mta::ble::format_ble_mac;
 use zenshare_mta::{PeerPresence, ProtocolKind, ReceiveHealth, TransferPhase};
 use zenshare_transport::mock::MockMtaAdapter;
-use zenshare_transport::{CompositeAdapter, LanDirectAdapter, ProtocolAdapter};
+use zenshare_transport::{CompositeAdapter, LanDirectAdapter, ProtocolAdapter, WebShareServer};
 
 #[derive(Parser)]
 #[command(
@@ -95,6 +95,11 @@ enum Commands {
             help = "Trigger one scripted incoming transfer when running with --mock"
         )]
         simulate_mock: bool,
+    },
+    /// Share local files via LAN HTTP + terminal QR code (zero phone app required)
+    Share {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
     },
     /// Install, uninstall, or inspect Windows Explorer right-click & SendTo integration
     ContextMenu {
@@ -236,6 +241,7 @@ async fn run(command: Commands, source: DeviceSource) -> Result<()> {
             auto_accept,
             simulate_mock,
         } => handle_receive(source, save_dir, auto_accept, simulate_mock).await?,
+        Commands::Share { paths } => handle_share(paths).await?,
         Commands::ContextMenu { action } => handle_context_menu(action)?,
         Commands::Firewall { action } => handle_firewall(action)?,
         Commands::WfdProbe { secs, ssid, psk } => handle_wfd_probe(secs, &ssid, &psk).await?,
@@ -829,6 +835,76 @@ async fn run_receive_loop(
             }
         }
     }
+}
+
+fn print_terminal_qr(url: &str) {
+    let Ok(qr) = qrcodegen::QrCode::encode_text(url, qrcodegen::QrCodeEcc::Medium) else {
+        return;
+    };
+    let size = qr.size();
+    let pad = 1;
+    let total = size + pad * 2;
+    let mod_at = |x: i32, y: i32| {
+        if x < pad || y < pad || x >= pad + size || y >= pad + size {
+            false
+        } else {
+            qr.get_module(x - pad, y - pad)
+        }
+    };
+    let mut y = 0;
+    while y < total {
+        let mut line = String::with_capacity(usize::try_from(total).unwrap_or(64));
+        for x in 0..total {
+            let top = mod_at(x, y);
+            let bot = (y + 1 < total) && mod_at(x, y + 1);
+            let ch = match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            line.push(ch);
+        }
+        println!("{line}");
+        y += 2;
+    }
+}
+
+async fn handle_share(paths: Vec<PathBuf>) -> Result<()> {
+    let canonical: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+    for p in &canonical {
+        if !p.exists() {
+            bail!("path does not exist: {}", p.display());
+        }
+    }
+    let cfg = ConfigFile::load_or_default().map_or_else(|_| Config::default(), |(c, _)| c);
+    let srv = WebShareServer::start(cfg.device_name.clone(), canonical, cfg.effective_save_dir())
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let snap = srv.snapshot();
+    println!(
+        "Sharing {} file(s) ({}) via LAN HTTP (port {}):",
+        snap.file_count,
+        format_bytes(snap.total_bytes),
+        snap.port
+    );
+    for ip in &snap.candidate_ips {
+        println!("  {}", snap.share_url_for_ip(*ip));
+    }
+    if let Some(primary_ip) = snap.candidate_ips.first().copied() {
+        let primary_url = snap.share_url_for_ip(primary_ip);
+        println!();
+        print_terminal_qr(&primary_url);
+        println!();
+    }
+    println!(
+        "Phone can scan QR with its stock camera/browser (zero app required). Press Ctrl+C to stop."
+    );
+    let _ = tokio::signal::ctrl_c().await;
+    Ok(())
 }
 
 fn handle_context_menu(action: ContextMenuAction) -> Result<()> {

@@ -108,7 +108,7 @@ fn receive_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl In
         .title("接收来自手机的文件")
         .child(switch_row(
             "允许手机及局域网设备发送到此电脑",
-            "同时开启原生 MTA (BLE GATT) 与局域网 LocalSend v2 (HTTPS:53317) 接收通道",
+            "开启原生互传联盟 MTA (BLE GATT + Wi-Fi STA) 与局域网接收监听",
             Switch::new("sw-receive-enabled")
                 .checked(root.config.receive_enabled)
                 .on_change(cx.listener(|this, next, _, cx| {
@@ -422,23 +422,23 @@ fn protocol_group(root: &ZenShareRoot, cx: &App) -> impl IntoElement {
         .outline()
         .title("协议引擎与状态")
         .child(info_row(
-            "局域网双向直连",
-            "LocalSend v2 (UDP 224.0.0.167:53317 发现 + HTTPS 流式传输，支持电脑 ↔ 手机双向高速互传)",
+            "电脑 → 手机（免装 App）",
+            "局域网 HTTP 扫码直传（流式文件 + Range 断点 + 零临时文件 ZIP + 网页反向上传）",
             cx,
         ))
         .child(info_row(
-            "原生互传联盟 MTA",
-            "WinRT BLE GATT + Wi-Fi Direct STA（支持小米 / OPPO / vivo 等手机免装 App 发送到本机）",
+            "手机 → 电脑（免装 App）",
+            "原生互传联盟 MTA (WinRT BLE GATT + Wi-Fi Direct STA，支持小米 / OPPO / vivo 系统互传)",
+            cx,
+        ))
+        .child(info_row(
+            "同局域网兼容协议",
+            "LocalSend v2 (UDP 224.0.0.167:53317 多播发现 + HTTPS 流式传输，后台静默兼容)",
             cx,
         ))
         .child(info_row(
             "兼容品牌",
             "小米 / Redmi / OPPO / 一加 / realme / vivo / iQOO / 荣耀 / 魅族 / 联想 / 三星",
-            cx,
-        ))
-        .child(info_row(
-            "扩展插槽",
-            "华为分享（协议适配器架构已预留）",
             cx,
         ))
         .child(info_row("软件版本", &root.status.app_version, cx))
