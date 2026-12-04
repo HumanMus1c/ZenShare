@@ -23,8 +23,8 @@ use windows::Devices::WiFiDirect::{
     WiFiDirectAdvertisementPublisher, WiFiDirectAdvertisementPublisherStatus,
     WiFiDirectAdvertisementPublisherStatusChangedEventArgs, WiFiDirectConfigurationMethod,
     WiFiDirectConnectionListener, WiFiDirectConnectionParameters,
-    WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice, WiFiDirectLegacySettings,
-    WiFiDirectPairingProcedure,
+    WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice, WiFiDirectInformationElement,
+    WiFiDirectLegacySettings, WiFiDirectPairingProcedure,
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Security::Credentials::PasswordCredential;
@@ -81,6 +81,223 @@ pub fn wfd_start_mode_from_env() -> WfdStartMode {
         Some("p2p-mac-nego") => WfdStartMode::P2pMacNegotiate,
         _ => WfdStartMode::LegacyCustom,
     }
+}
+
+const XIAOMI_IE_OUI: [u8; 3] = [0x80, 0xAD, 0x16];
+const XIAOMI_IE_OUI_TYPE: u8 = 1;
+const XIAOMI_IE_VALUE: [u8; 5] = [0x01, 0x00, 0x00, 0x00, 0x30];
+const WFA_P2P_OUI: [u8; 3] = [0x50, 0x6F, 0x9A];
+const WFA_P2P_OUI_TYPE: u8 = 9;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WfdIeMode {
+    None,
+    Xiaomi,
+    P2p,
+    Both,
+}
+
+fn wfd_ie_mode_from_env() -> WfdIeMode {
+    match std::env::var("ZENSHARE_WFD_IE")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("xiaomi") => WfdIeMode::Xiaomi,
+        Some("p2p") => WfdIeMode::P2p,
+        Some("both") => WfdIeMode::Both,
+        _ => WfdIeMode::None,
+    }
+}
+
+fn radioopt_compat_from_env() -> bool {
+    std::env::var("ZENSHARE_WFD_RADIOOPT")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+fn parse_mac_bytes(mac: &str) -> Option<[u8; 6]> {
+    let mut parts = mac.split([':', '-']);
+    let mut out = [0u8; 6];
+    for slot in &mut out {
+        let hex = parts.next()?;
+        if hex.len() != 2 {
+            return None;
+        }
+        *slot = u8::from_str_radix(hex, 16).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+fn resolve_local_p2p_ie_mac() -> [u8; 6] {
+    list_wifi_adapters()
+        .into_iter()
+        .find_map(|a| {
+            a.is_wfd_virtual
+                .then(|| a.mac.as_deref().and_then(parse_mac_bytes))
+                .flatten()
+        })
+        .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01])
+}
+
+fn build_wfa_p2p_ie_value(mac: [u8; 6], device_name: &str) -> Vec<u8> {
+    let name_bytes = device_name.as_bytes();
+    let name_len = name_bytes.len().min(32);
+    let mut val = Vec::with_capacity(64);
+    // Attribute 2: P2P Capability (len=2, DeviceCap=0x25, GroupCap=0x01 GO)
+    val.extend_from_slice(&[0x02, 0x02, 0x00, 0x25, 0x01]);
+    // Attribute 3: P2P Device ID (len=6)
+    val.extend_from_slice(&[0x03, 0x06, 0x00]);
+    val.extend_from_slice(&mac);
+    // Attribute 13: P2P Device Info
+    // Body: dev_addr(6) + config_methods(2, BE PBC=0x0080) + primary_dev_type(8) + num_sec(1) + name_tlv(4 + name_len)
+    let attr13_len = 6 + 2 + 8 + 1 + 4 + name_len;
+    let len_le = u16::try_from(attr13_len).unwrap_or(u16::MAX).to_le_bytes();
+    val.push(0x0D);
+    val.extend_from_slice(&len_le);
+    val.extend_from_slice(&mac);
+    val.extend_from_slice(&[0x00, 0x80]); // Config Methods: PushButton (0x0080)
+    val.extend_from_slice(&[0x00, 0x01, 0x00, 0x50, 0xF2, 0x04, 0x00, 0x01]); // Primary Device Type: Computer/PC
+    val.push(0x00); // Number of Secondary Device Types
+    let name_len_be = u16::try_from(name_len).unwrap_or(0).to_be_bytes();
+    val.extend_from_slice(&[0x10, 0x11]); // WPS Device Name TLV
+    val.extend_from_slice(&name_len_be);
+    val.extend_from_slice(&name_bytes[..name_len]);
+    val
+}
+
+fn build_ie_entry(
+    oui: [u8; 3],
+    oui_type: u8,
+    value: &[u8],
+) -> Result<WiFiDirectInformationElement, String> {
+    let ie = WiFiDirectInformationElement::new()
+        .map_err(|e| format!("WiFiDirectInformationElement::new: {e}"))?;
+    let oui_buf = crate::windows_ble::write_ibuffer(&oui)?;
+    let val_buf = crate::windows_ble::write_ibuffer(value)?;
+    ie.SetOui(&oui_buf).map_err(|e| format!("SetOui: {e}"))?;
+    ie.SetOuiType(oui_type)
+        .map_err(|e| format!("SetOuiType({oui_type}): {e}"))?;
+    ie.SetValue(&val_buf)
+        .map_err(|e| format!("SetValue(len={}): {e}", value.len()))?;
+    Ok(ie)
+}
+
+fn attach_diagnostic_ies(adv: &WiFiDirectAdvertisement, ie_mode: WfdIeMode) {
+    if ie_mode == WfdIeMode::None {
+        return;
+    }
+    let ies = match adv.InformationElements() {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(error = %err, "[WIFI] Failed to get Advertisement.InformationElements()");
+            return;
+        }
+    };
+    if matches!(ie_mode, WfdIeMode::Xiaomi | WfdIeMode::Both) {
+        match build_ie_entry(XIAOMI_IE_OUI, XIAOMI_IE_OUI_TYPE, &XIAOMI_IE_VALUE) {
+            Ok(ie) => match ies.Append(&ie) {
+                Ok(()) => info!(
+                    "[WIFI] Attached Xiaomi RadioOpt InformationElement (OUI 80:AD:16 type=1)"
+                ),
+                Err(err) => {
+                    warn!(error = %err, "[WIFI] Failed to append Xiaomi InformationElement");
+                }
+            },
+            Err(err) => warn!(error = %err, "[WIFI] Failed to construct Xiaomi InformationElement"),
+        }
+    }
+    if matches!(ie_mode, WfdIeMode::P2p | WfdIeMode::Both) {
+        let mac = resolve_local_p2p_ie_mac();
+        let val = build_wfa_p2p_ie_value(mac, "ZenShare");
+        match build_ie_entry(WFA_P2P_OUI, WFA_P2P_OUI_TYPE, &val) {
+            Ok(ie) => match ies.Append(&ie) {
+                Ok(()) => info!(
+                    ?mac,
+                    val_len = val.len(),
+                    "[WIFI] Attached WFA P2P InformationElement (OUI 50:6F:9A type=9)"
+                ),
+                Err(err) => {
+                    warn!(error = %err, "[WIFI] Failed to append WFA P2P InformationElement (OUI 50:6F:9A)");
+                }
+            },
+            Err(err) => {
+                warn!(error = %err, "[WIFI] Failed to construct WFA P2P InformationElement");
+            }
+        }
+    }
+}
+
+fn configure_advertisement_settings(
+    adv: &WiFiDirectAdvertisement,
+    ssid: &str,
+    passphrase: &str,
+    mode: WfdStartMode,
+    pbc_only: bool,
+    ie_mode: WfdIeMode,
+    radioopt_compat: bool,
+) -> Result<WiFiDirectLegacySettings, TransferError> {
+    adv.SetIsAutonomousGroupOwnerEnabled(mode.is_autonomous_go())
+        .map_err(|e| TransferError::WifiDirect(format!("设置 Autonomous GO 失败: {e}")))?;
+
+    if radioopt_compat {
+        info!(
+            ?ie_mode,
+            "[WIFI] RadioOpt compat enabled: skipping ListenStateDiscoverability and SupportedConfigurationMethods"
+        );
+    } else {
+        adv.SetListenStateDiscoverability(
+            WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
+        )
+        .map_err(|e| TransferError::WifiDirect(format!("设置可发现性失败: {e}")))?;
+
+        match adv.SupportedConfigurationMethods() {
+            Ok(methods) => {
+                for &method in supported_config_methods(pbc_only) {
+                    if let Err(err) = methods.Append(method) {
+                        warn!(?method, error = %err, "[WIFI] Failed to append configuration method");
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "[WIFI] Could not access SupportedConfigurationMethods");
+            }
+        }
+    }
+
+    attach_diagnostic_ies(adv, ie_mode);
+
+    let legacy = adv
+        .LegacySettings()
+        .map_err(|e| TransferError::WifiDirect(format!("获取 LegacySettings 失败: {e}")))?;
+    legacy
+        .SetIsEnabled(mode.is_legacy_enabled())
+        .map_err(|e| TransferError::WifiDirect(format!("设置 Legacy SoftAP 状态失败: {e}")))?;
+
+    if mode == WfdStartMode::LegacyCustom {
+        if radioopt_compat && let Ok(existing_cred) = legacy.Passphrase() {
+            existing_cred
+                .SetPassword(&HSTRING::from(passphrase))
+                .map_err(|e| TransferError::WifiDirect(format!("设置密码失败: {e}")))?;
+            legacy
+                .SetSsid(&HSTRING::from(ssid))
+                .map_err(|e| TransferError::WifiDirect(format!("设置 SSID 失败: {e}")))?;
+        } else {
+            let cred = PasswordCredential::new()
+                .map_err(|e| TransferError::WifiDirect(format!("创建凭据失败: {e}")))?;
+            cred.SetPassword(&HSTRING::from(passphrase))
+                .map_err(|e| TransferError::WifiDirect(format!("设置密码失败: {e}")))?;
+            legacy
+                .SetPassphrase(&cred)
+                .map_err(|e| TransferError::WifiDirect(format!("绑定 Wi-Fi 密码失败: {e}")))?;
+            legacy
+                .SetSsid(&HSTRING::from(ssid))
+                .map_err(|e| TransferError::WifiDirect(format!("设置 SSID 失败: {e}")))?;
+        }
+    }
+    Ok(legacy)
 }
 
 fn pbc_only_from_env() -> bool {
@@ -393,6 +610,8 @@ impl WinRtWifiDirectAp {
     ) -> Result<Self, TransferError> {
         let legacy_enabled = mode.is_legacy_enabled();
         let pbc_only = pbc_only_from_env();
+        let ie_mode = wfd_ie_mode_from_env();
+        let radioopt_compat = radioopt_compat_from_env();
         let accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>> = Arc::new(Mutex::new(Vec::new()));
         let (listener, conn_token) =
             create_connection_listener(&accepted_peers, legacy_enabled, pbc_only);
@@ -402,45 +621,15 @@ impl WinRtWifiDirectAp {
         let adv = publisher
             .Advertisement()
             .map_err(|e| TransferError::WifiDirect(format!("获取 Wi-Fi Direct 配置失败: {e}")))?;
-        adv.SetIsAutonomousGroupOwnerEnabled(mode.is_autonomous_go())
-            .map_err(|e| TransferError::WifiDirect(format!("设置 Autonomous GO 失败: {e}")))?;
-        adv.SetListenStateDiscoverability(
-            WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
-        )
-        .map_err(|e| TransferError::WifiDirect(format!("设置可发现性失败: {e}")))?;
-
-        match adv.SupportedConfigurationMethods() {
-            Ok(methods) => {
-                for &method in supported_config_methods(pbc_only) {
-                    if let Err(err) = methods.Append(method) {
-                        warn!(?method, error = %err, "[WIFI] Failed to append configuration method");
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(error = %err, "[WIFI] Could not access SupportedConfigurationMethods");
-            }
-        }
-
-        let legacy = adv
-            .LegacySettings()
-            .map_err(|e| TransferError::WifiDirect(format!("获取 LegacySettings 失败: {e}")))?;
-        legacy
-            .SetIsEnabled(legacy_enabled)
-            .map_err(|e| TransferError::WifiDirect(format!("设置 Legacy SoftAP 状态失败: {e}")))?;
-
-        if mode == WfdStartMode::LegacyCustom {
-            let cred = PasswordCredential::new()
-                .map_err(|e| TransferError::WifiDirect(format!("创建凭据失败: {e}")))?;
-            cred.SetPassword(&HSTRING::from(passphrase))
-                .map_err(|e| TransferError::WifiDirect(format!("设置密码失败: {e}")))?;
-            legacy
-                .SetPassphrase(&cred)
-                .map_err(|e| TransferError::WifiDirect(format!("绑定 Wi-Fi 密码失败: {e}")))?;
-            legacy
-                .SetSsid(&HSTRING::from(ssid))
-                .map_err(|e| TransferError::WifiDirect(format!("设置 SSID 失败: {e}")))?;
-        }
+        let legacy = configure_advertisement_settings(
+            &adv,
+            ssid,
+            passphrase,
+            mode,
+            pbc_only,
+            ie_mode,
+            radioopt_compat,
+        )?;
 
         let notify = Arc::new(Notify::new());
         let notify_cb = Arc::clone(&notify);
@@ -1529,5 +1718,22 @@ mod tests {
         )
         .expect("generic conflict");
         assert!(other.contains("Microsoft Wi-Fi Direct Virtual Adapter #2"));
+    }
+
+    #[test]
+    fn builds_valid_wfa_p2p_ie_and_parses_mac() {
+        let mac = parse_mac_bytes("b2:a4:60:33:6d:dc").expect("valid mac");
+        assert_eq!(mac, [0xb2, 0xa4, 0x60, 0x33, 0x6d, 0xdc]);
+        assert_eq!(parse_mac_bytes("bad-mac"), None);
+
+        let val = build_wfa_p2p_ie_value(mac, "ZenShare");
+        // Attr 2 (5B): 0x02, 0x02, 0x00, 0x25, 0x01
+        assert_eq!(&val[0..5], &[0x02, 0x02, 0x00, 0x25, 0x01]);
+        // Attr 3 (9B): 0x03, 0x06, 0x00, mac
+        assert_eq!(&val[5..8], &[0x03, 0x06, 0x00]);
+        assert_eq!(&val[8..14], &mac);
+        // Attr 13 header: id=0x0D, len_le = 21 + 8 = 29
+        assert_eq!(&val[14..17], &[0x0D, 29, 0x00]);
+        assert_eq!(val.len(), 14 + 3 + 29);
     }
 }

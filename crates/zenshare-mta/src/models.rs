@@ -23,6 +23,10 @@ pub struct P2pInfo {
     pub mac: String,
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(rename = "catShare", default, skip_serializing_if = "Option::is_none")]
     pub cat_share: Option<i32>,
@@ -145,18 +149,26 @@ mod tests {
             psk: "Passw0rd".to_owned(),
             mac: "36:03:c8:3e:4d:2f".to_owned(),
             port: 8443,
+            frequency: None,
+            freq: None,
             key: None,
             cat_share: None,
         };
         let plain_json = serde_json::to_string(&plain).expect("serialize plain");
         assert!(!plain_json.contains("catShare"));
         assert!(!plain_json.contains("\"key\""));
+        assert!(!plain_json.contains("frequency"));
+        assert!(!plain_json.contains("freq"));
 
         let compat = P2pInfo {
             cat_share: Some(1),
+            frequency: Some(2437),
+            freq: Some(2437),
             ..plain
         };
         let compat_json = serde_json::to_string(&compat).expect("serialize compat");
         assert!(compat_json.contains("\"catShare\":1"));
+        assert!(compat_json.contains("\"frequency\":2437"));
+        assert!(compat_json.contains("\"freq\":2437"));
     }
 }
