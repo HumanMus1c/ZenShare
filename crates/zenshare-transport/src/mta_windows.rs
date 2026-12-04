@@ -12,8 +12,8 @@ use zenshare_mta::models::{
     P2pInfo, generate_random_psk, generate_random_ssid, generate_sender_id,
 };
 use zenshare_mta::xiaomi_mishare::{
-    MISHARE_HTTPS_PORT, XiaomiMiShareSessionParams, build_cancel_packet,
-    build_transfer_request_packet, derive_ap_password, derive_ap_ssid, sanitize_pc_short_name,
+    MISHARE_HTTPS_PORT, XiaomiMiShareSessionParams, XiaomiMiShareVersion, build_cancel_packet,
+    build_transfer_request_packet, derive_session_credentials, sanitize_pc_short_name,
 };
 use zenshare_mta::{ProtocolKind, TransferPhase};
 
@@ -260,6 +260,16 @@ fn mishare_channel_from_env() -> u8 {
         .unwrap_or(0)
 }
 
+fn mishare_version_from_env() -> XiaomiMiShareVersion {
+    if std::env::var("ZENSHARE_MISHARE_V2")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    {
+        XiaomiMiShareVersion::V2WifiP2p
+    } else {
+        XiaomiMiShareVersion::V1SoftAp
+    }
+}
+
 async fn send_xiaomi_cancel_burst(pc_device_id: u16, target_phone_id: u16, task_id: u16) {
     let cancel_pkt = build_cancel_packet(pc_device_id, target_phone_id, task_id);
     if let Ok(Ok(guard)) =
@@ -289,8 +299,8 @@ async fn run_send_xiaomi_mishare(
 
     let (pc_device_id, task_id, nonce) = random_mishare_session_ids();
     let short_name = sanitize_pc_short_name(&local_device_name);
-    let ssid = derive_ap_ssid(pc_device_id);
-    let psk = derive_ap_password(pc_device_id, &short_name, nonce);
+    let version = mishare_version_from_env();
+    let (ssid, psk) = derive_session_credentials(pc_device_id, &short_name, nonce, version);
     let channel = mishare_channel_from_env();
     let https_port = mishare_port_from_env();
 
@@ -303,6 +313,8 @@ async fn run_send_xiaomi_mishare(
         phone_id = format_args!("{target_phone_id:04x}"),
         pc_id = format_args!("{pc_device_id:04x}"),
         task_id = format_args!("{task_id:04x}"),
+        ?version,
+        channel,
         %ssid,
         https_port,
         ipv4s = ?adapter_info.ipv4_addrs,
@@ -333,6 +345,7 @@ async fn run_send_xiaomi_mishare(
         short_name,
         file_count,
         channel,
+        version,
     });
     let mut adv_guard = Some(
         tokio::task::spawn_blocking(move || start_xiaomi_mishare_adv(&req_pkt))

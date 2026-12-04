@@ -47,6 +47,16 @@ pub enum XiaomiMiShareEvent {
     Response(XiaomiMiShareResponse),
 }
 
+/// Xiaomi PC MiShare wireless join protocol version (`isSupport2_0` bit in `0x038F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XiaomiMiShareVersion {
+    /// v1.0 (`isSupport2_0 = false`): `ap_mishare_<hex4>`, phone joins via primary `WifiManager`.
+    #[default]
+    V1SoftAp,
+    /// v2.0 (`isSupport2_0 = true`): `DIRECT-<hex4>`, phone joins via `WifiP2pManager` (`p2p0`).
+    V2WifiP2p,
+}
+
 /// Parameters for encoding a PC → Phone `actionType == 1` BLE transfer control packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XiaomiMiShareSessionParams {
@@ -57,6 +67,7 @@ pub struct XiaomiMiShareSessionParams {
     pub short_name: String,
     pub file_count: usize,
     pub channel: u8,
+    pub version: XiaomiMiShareVersion,
 }
 
 /// Envelope returned by PC `/api/1.0/*` endpoints.
@@ -135,6 +146,32 @@ pub fn sanitize_pc_short_name(name: &str) -> String {
 #[must_use]
 pub fn derive_ap_ssid(pc_device_id: u16) -> String {
     format!("ap_mishare_{pc_device_id:04x}")
+}
+
+/// Derive P2P SoftAP SSID for `isSupport2_0 = true` (`n1.b.r` + `n1.b.s`, matching `F1.f.z`).
+#[must_use]
+pub fn derive_p2p_ssid(pc_device_id: u16) -> String {
+    format!("DIRECT-{pc_device_id:04x}")
+}
+
+/// Derive `(ssid, psk)` for a PC → Phone MiShare session according to protocol version (`o1.c.b.a`).
+#[must_use]
+pub fn derive_session_credentials(
+    pc_device_id: u16,
+    short_name: &str,
+    nonce: u16,
+    version: XiaomiMiShareVersion,
+) -> (String, String) {
+    match version {
+        XiaomiMiShareVersion::V1SoftAp => (
+            derive_ap_ssid(pc_device_id),
+            derive_ap_password(pc_device_id, short_name, nonce),
+        ),
+        XiaomiMiShareVersion::V2WifiP2p => (
+            derive_p2p_ssid(pc_device_id),
+            derive_ap_password(pc_device_id, "", nonce),
+        ),
+    }
 }
 
 /// Derive 8-char SoftAP WPA2 passphrase (`n1.b.d` + `r1.a.c`: AES-128-CBC + PKCS7 -> Base64[..8]).
@@ -247,7 +284,7 @@ pub fn parse_manufacturer_payload(data: &[u8]) -> Option<XiaomiMiShareEvent> {
     None
 }
 
-/// Encode a PC → Phone `actionType == 1` (`isSupport2_0 == false`) BLE manufacturer payload (`o1.d.e`).
+/// Encode a PC → Phone `actionType == 1` BLE manufacturer payload (`o1.d.e`).
 #[must_use]
 pub fn build_transfer_request_packet(params: &XiaomiMiShareSessionParams) -> Vec<u8> {
     let clean_name = sanitize_pc_short_name(&params.short_name);
@@ -261,6 +298,10 @@ pub fn build_transfer_request_packet(params: &XiaomiMiShareSessionParams) -> Vec
         255
     } else {
         u8::try_from(params.file_count).unwrap_or(1)
+    };
+    let action_flags = match params.version {
+        XiaomiMiShareVersion::V1SoftAp => 0x01, // actionType=1, remoteDeviceType=0 (PC), isSupport2_0=false
+        XiaomiMiShareVersion::V2WifiP2p => 0x11, // actionType=1, remoteDeviceType=0 (PC), isSupport2_0=true (bit 4)
     };
 
     let pc_id_le = params.pc_device_id.to_le_bytes();
@@ -279,7 +320,7 @@ pub fn build_transfer_request_packet(params: &XiaomiMiShareSessionParams) -> Vec
         pc_id_le[0],
         pc_id_le[1],
         (app_nibble << 4) | 0x08,
-        0x01, // actionType=1, remoteDeviceType=0 (PC), isSupport2_0=false (v1.0 WifiManager STA)
+        action_flags,
         count_byte,
         params.channel,
         phone_id_le[0],
@@ -599,6 +640,7 @@ mod tests {
             short_name: "ZenShare-Desktop".to_owned(),
             file_count: 3,
             channel: 6,
+            version: XiaomiMiShareVersion::V1SoftAp,
         });
         assert_eq!(pkt.len(), 23);
         assert_eq!(pkt[0], 22);
@@ -615,6 +657,44 @@ mod tests {
         assert_eq!(&pkt[14..16], &[0xbc, 0x9a]);
         assert_eq!(&pkt[16..18], &[0xd2, 0x04]);
         assert_eq!(&pkt[18..], b"ZenSh");
+    }
+
+    #[test]
+    fn builds_valid_v2_transfer_request_with_is_support_2_0_bit() {
+        let pkt = build_transfer_request_packet(&XiaomiMiShareSessionParams {
+            pc_device_id: 0x1234,
+            target_phone_device_id: 0xDAB7,
+            task_id: 0x9ABC,
+            nonce: 0x04D2,
+            short_name: "ZenShare-Desktop".to_owned(),
+            file_count: 3,
+            channel: 36,
+            version: XiaomiMiShareVersion::V2WifiP2p,
+        });
+        assert_eq!(pkt.len(), 23);
+        assert_eq!(pkt[9], 0x11);
+        assert_eq!(pkt[9] & 0x07, 1);
+        assert_eq!((pkt[9] >> 3) & 1, 0);
+        assert_eq!((pkt[9] >> 4) & 1, 1);
+        assert_eq!(pkt[10], 3);
+        assert_eq!(pkt[11], 36);
+        assert_eq!(&pkt[12..14], &[0xb7, 0xda]);
+        assert_eq!(&pkt[14..16], &[0xbc, 0x9a]);
+        assert_eq!(&pkt[16..18], &[0xd2, 0x04]);
+        assert_eq!(&pkt[18..], b"ZenSh");
+    }
+
+    #[test]
+    fn derives_v2_direct_ssid_and_empty_name_password() {
+        let (v2_ssid, v2_psk) =
+            derive_session_credentials(0x0A3F, "ZenPC", 0x04D2, XiaomiMiShareVersion::V2WifiP2p);
+        let (v1_ssid, v1_psk) =
+            derive_session_credentials(0x0A3F, "ZenPC", 0x04D2, XiaomiMiShareVersion::V1SoftAp);
+        assert_eq!(v1_ssid, "ap_mishare_0a3f");
+        assert_eq!(v2_ssid, "DIRECT-0a3f");
+        assert_eq!(v2_psk, derive_ap_password(0x0A3F, "", 0x04D2));
+        assert_eq!(v2_psk.len(), 8);
+        assert_ne!(v2_psk, v1_psk);
     }
 
     #[test]
