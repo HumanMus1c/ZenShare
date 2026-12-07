@@ -512,6 +512,74 @@ fn select_wlan_interface(
 
 /// Read the OS-generated Wi-Fi Direct group-owner `(ssid, passphrase)`.
 ///
+/// Parse a `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` or bare UUID string into a Win32 `GUID`.
+fn parse_braced_guid(s: &str) -> Option<GUID> {
+    let trimmed = s.trim().trim_matches(|c| c == '{' || c == '}');
+    uuid::Uuid::parse_str(trimmed)
+        .ok()
+        .map(|u| GUID::from_u128(u.as_u128()))
+}
+
+/// Enumerate `Microsoft Wi-Fi Direct Virtual Adapter` interface GUIDs from `GetAdaptersAddresses`,
+/// ordered with currently Up adapters first. These virtual adapters do not appear in
+/// `WlanEnumInterfaces`, so querying their GUIDs directly tests whether `WlanGetProfile` exposes
+/// `WFD_GROUP_OWNER_PROFILE` on them.
+fn enumerate_wfd_virtual_adapter_guids() -> Vec<(GUID, String)> {
+    let mut size: u32 = 32 * 1024;
+    let mut buf: Vec<u8> = vec![0; size as usize];
+
+    for _ in 0..3 {
+        // SAFETY: Queries IPv4 adapter entries into `buf` with `size` updated by the OS.
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0.into(),
+                GAA_FLAG_INCLUDE_PREFIX,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &raw mut size,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW.0 || rc == ERROR_INSUFFICIENT_BUFFER.0 {
+            buf.resize(size as usize, 0);
+            continue;
+        }
+        if rc != NO_ERROR.0 {
+            return Vec::new();
+        }
+
+        let mut found: Vec<(bool, GUID, String)> = Vec::new();
+        let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !cur.is_null() {
+            // SAFETY: Linked list entries reside inside `buf` populated by `GetAdaptersAddresses`.
+            let adapter = unsafe { &*cur };
+            let desc = if adapter.Description.0.is_null() {
+                String::new()
+            } else {
+                // SAFETY: `Description` is a valid NUL-terminated UTF-16 string inside `buf`.
+                unsafe { adapter.Description.to_string() }.unwrap_or_default()
+            };
+            if desc.to_ascii_lowercase().contains("wi-fi direct")
+                && !adapter.AdapterName.0.is_null()
+            {
+                // SAFETY: `AdapterName` is a valid NUL-terminated ASCII GUID string from OS.
+                let name = unsafe { std::ffi::CStr::from_ptr(adapter.AdapterName.0.cast()) }
+                    .to_string_lossy();
+                if let Some(guid) = parse_braced_guid(&name) {
+                    let is_up = adapter.OperStatus == IfOperStatusUp;
+                    found.push((is_up, guid, desc));
+                }
+            }
+            cur = adapter.Next;
+        }
+        found.sort_by_key(|a| std::cmp::Reverse(a.0));
+        return found
+            .into_iter()
+            .map(|(_, guid, desc)| (guid, desc))
+            .collect();
+    }
+    Vec::new()
+}
+
 /// When the publisher runs without `LegacySettings` (`p2p-mac`), Windows invents both the GO
 /// SSID and the key itself. MTA still has to hand real credentials to the phone through GATT,
 /// so they are read back from the `WFD_GROUP_OWNER_PROFILE` profile that the OS writes.
@@ -545,14 +613,25 @@ pub fn read_wfd_group_owner_credentials() -> Result<(String, String), String> {
         }
     };
 
+    let mut candidates: Vec<(GUID, String)> = Vec::new();
+    for (guid, desc) in enumerate_wfd_virtual_adapter_guids() {
+        if !candidates.iter().any(|(existing, _)| existing == &guid) {
+            candidates.push((guid, desc));
+        }
+    }
     let is_wfd = |desc: &str| desc.to_ascii_lowercase().contains("wi-fi direct");
-    let ordered = interfaces
+    for (guid, desc) in interfaces
         .iter()
         .filter(|(_, desc)| is_wfd(desc))
-        .chain(interfaces.iter().filter(|(_, desc)| !is_wfd(desc)));
+        .chain(interfaces.iter().filter(|(_, desc)| !is_wfd(desc)))
+    {
+        if !candidates.iter().any(|(existing, _)| existing == guid) {
+            candidates.push((*guid, desc.clone()));
+        }
+    }
 
     let mut failures = Vec::new();
-    for (guid, desc) in ordered {
+    for (guid, desc) in &candidates {
         let attempt = read_wfd_profile_text(handle.as_raw(), guid).and_then(|xml| {
             parse_profile_credentials(&xml)
                 .ok_or_else(|| "profile 缺少 SSID 或 keyMaterial".to_owned())
@@ -563,11 +642,12 @@ pub fn read_wfd_group_owner_credentials() -> Result<(String, String), String> {
                     %ssid,
                     psk_len = psk.chars().count(),
                     %desc,
+                    guid = %format_guid_braced(guid),
                     "[WFD] Read OS-generated group-owner credentials"
                 );
                 return Ok((ssid, psk));
             }
-            Err(err) => failures.push(format!("{desc}: {err}")),
+            Err(err) => failures.push(format!("{desc} ({}): {err}", format_guid_braced(guid))),
         }
     }
 
@@ -1481,5 +1561,13 @@ mod tests {
         assert!(key_mismatch.contains("KEY_MISMATCH"));
         let unknown = format_wlan_reason_code(0x1234_5678);
         assert_eq!(unknown, "WLAN_REASON (0x12345678)");
+    }
+
+    #[test]
+    fn parses_braced_adapter_guid_roundtrip() {
+        let sample = GUID::from_u128(0x1234_5678_9abc_def0_1122_3344_5566_7788);
+        let formatted = format_guid_braced(&sample);
+        assert_eq!(parse_braced_guid(&formatted), Some(sample));
+        assert_eq!(parse_braced_guid("not-a-guid"), None);
     }
 }

@@ -643,6 +643,7 @@ async fn run_send_files(
 async fn resolve_go_credentials(
     wfd_ap: &WinRtWifiDirectAp,
     omit_ssid_psk: bool,
+    allow_empty_creds: bool,
 ) -> Result<(String, String), TransferError> {
     if !omit_ssid_psk {
         let (ssid, psk) = wfd_ap.active_credentials();
@@ -653,22 +654,30 @@ async fn resolve_go_credentials(
     let creds = tokio::task::spawn_blocking(read_wfd_group_owner_credentials)
         .await
         .map_err(|e| TransferError::WifiDirect(format!("读取 P2P GO 凭据任务失败: {e}")))?;
-    creds.map_err(|e| TransferError::WifiDirect(format!("无法读取 P2P GO 凭据: {e}")))
+    match creds {
+        Ok((ssid, psk)) => Ok((ssid, psk)),
+        Err(err) if allow_empty_creds => {
+            warn!(
+                error = %err,
+                "[MTA] 无法读回 P2P GO 凭据；因启用 ZENSHARE_MTA_ALLOW_EMPTY_CREDS=1，继续以空 SSID/PSK + P2P MAC 试验组网"
+            );
+            Ok((String::new(), String::new()))
+        }
+        Err(err) => Err(TransferError::WifiDirect(format!(
+            "无法读取 P2P GO 凭据: {err}；请改用 ZENSHARE_WFD_MODE=legacy-custom，或设置 \
+             ZENSHARE_MTA_ALLOW_EMPTY_CREDS=1 试验 P2P MAC 组网"
+        ))),
+    }
 }
 
 /// MTA carries Wi-Fi credentials inside `P2pInfo`. The SoftAP arm needs real credentials, while
 /// the pure-P2P arm may deliberately omit them and rely on the GO's P2P device MAC (WPS group
 /// formation) — opt-in only, because phone-side support is unverified.
-fn ensure_mta_credentials(
-    omit_ssid_psk: bool,
-    ssid: &str,
-    psk: &str,
-    allow_empty: bool,
-) -> Result<(), TransferError> {
+fn ensure_mta_credentials(ssid: &str, psk: &str, allow_empty: bool) -> Result<(), TransferError> {
     if allow_empty {
         return Ok(());
     }
-    if omit_ssid_psk || ssid.is_empty() || psk.is_empty() {
+    if ssid.is_empty() || psk.is_empty() {
         return Err(TransferError::WifiDirect(
             "当前 Wi-Fi Direct 模式不提供 SSID/PSK，而 MTA 的 P2pInfo 必须携带真实凭据；\
              请改用 ZENSHARE_WFD_MODE=legacy-custom，或设置 \
@@ -707,11 +716,12 @@ async fn run_send_generic_mta(
     let (wfd_ap, adapter_info) = start_wfd_and_wait_adapter(&ssid, &psk).await?;
     let wfd_mode = wfd_ap.mode();
     let omit_ssid_psk = wfd_ap.should_omit_ssid_psk();
-    let (actual_ssid, actual_psk) = resolve_go_credentials(&wfd_ap, omit_ssid_psk).await?;
+    let allow_empty_creds = runtime_env::is_enabled("ZENSHARE_MTA_ALLOW_EMPTY_CREDS");
+    let (actual_ssid, actual_psk) =
+        resolve_go_credentials(&wfd_ap, omit_ssid_psk, allow_empty_creds).await?;
 
     let (mac_mode, local_mac) = select_local_mac(&adapter_info);
-    let allow_empty_creds = runtime_env::is_enabled("ZENSHARE_MTA_ALLOW_EMPTY_CREDS");
-    ensure_mta_credentials(omit_ssid_psk, &actual_ssid, &actual_psk, allow_empty_creds)?;
+    ensure_mta_credentials(&actual_ssid, &actual_psk, allow_empty_creds)?;
     if allow_empty_creds && (actual_ssid.is_empty() || actual_psk.is_empty()) {
         warn!(
             go_p2p_mac = %local_mac,
@@ -1165,21 +1175,17 @@ mod tests {
 
     #[test]
     fn mta_send_requires_real_hotspot_credentials() {
-        assert!(ensure_mta_credentials(false, "DIRECT-AB-123456", "Passw0rd", false).is_ok());
+        assert!(ensure_mta_credentials("DIRECT-AB-123456", "Passw0rd", false).is_ok());
         assert!(matches!(
-            ensure_mta_credentials(true, "DIRECT-AB-123456", "Passw0rd", false),
+            ensure_mta_credentials("", "Passw0rd", false),
             Err(TransferError::WifiDirect(_))
         ));
         assert!(matches!(
-            ensure_mta_credentials(false, "", "Passw0rd", false),
-            Err(TransferError::WifiDirect(_))
-        ));
-        assert!(matches!(
-            ensure_mta_credentials(false, "DIRECT-AB-123456", "", false),
+            ensure_mta_credentials("DIRECT-AB-123456", "", false),
             Err(TransferError::WifiDirect(_))
         ));
         // The P2P-MAC experiment explicitly opts out of the credential requirement.
-        assert!(ensure_mta_credentials(true, "", "", true).is_ok());
+        assert!(ensure_mta_credentials("", "", true).is_ok());
     }
 
     #[test]
