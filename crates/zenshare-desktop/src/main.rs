@@ -15,6 +15,7 @@ mod theme;
 #[cfg(target_os = "windows")]
 mod tray_windows;
 mod views;
+mod wifi_qr;
 
 use std::cell::Cell;
 use std::path::PathBuf;

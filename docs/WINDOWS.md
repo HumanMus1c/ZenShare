@@ -73,3 +73,18 @@ zenshare-cli.exe context-menu uninstall
   - `devices.toml`：已记忆设备（别名、置顶状态、最后传输时间与次数）
   - `history.toml`：最近 100 条传输记录
 - 运行日志位于本地状态目录（可通过 `zenshare-cli diag` 查看精确 `zenshare.log` 路径）。
+
+### 控制台调试面板
+
+桌面端顶部「控制台」标签集中提供 MiShare v2 临时调试：v2 无感通道开关、WFD IE 注入、RadioOpt 同信道、热点信道与 WFD 启动模式均通过 `zenshare-mta::runtime_env` 的进程内覆盖层即时生效，不写配置文件、不需要重启；「恢复默认」可清除覆盖回落到环境变量/默认值。面板还提供 10 秒有界扫描、临时 Trace 日志切换、手写断点标记、仅列出 `mishare:*` 设备的测试发送，以及日志尾部就地刷新和定位当前日志文件。
+
+面板还提供「逐档位一键切换」：按 1→5 循环应用隔离预设（档位 1 为 v1 可用基线；档位 2–5 为 v2 实验：仅小米 IE / 仅 P2P IE / 仅 RadioOpt / 双注入+RadioOpt），每次自动同步面板开关并写入 `PRESET_APPLY` 断点，用于逐档定位 Wi-Fi Direct 发布器被中止的问题。
+
+> **v2 发送的 Windows 平台限制（2026-12-05 小米 10S 实测）**
+> 手机端 MiShare v2 会按 `DIRECT-{pc_id}` 做 P2P group join；Windows WinRT 生成的 P2P GO SSID 是 `DIRECT-<随机前缀><计算机名><随机后缀>`，无法固定为派生值。Legacy SoftAP 不是 P2P group，手工注入 WFA P2P IE 会被 Windows 直接 Abort。因此 PC→手机 v2 发送当前不可用，请保持 `ZENSHARE_MISHARE_V2=0` 使用 v1 `ap_mishare_xxxx` 通道；v2 仅保留给接收侧/后续原生 P2P 方案验证。
+>
+> **v1 热点二维码**：向小米手机发送并进入等待接收阶段后，活动传输卡片会显示当前 `ap_mishare_xxxx` 的 Wi-Fi 入网二维码（`WIFI:T:WPA;S:...;P:...;;`）；手机扫码加入该热点，再回到小米互传通知点「接收」，传输仍走原生 MiShare HTTPS，不创建网页服务。v1 是普通 SoftAP，手机主 Wi-Fi 会切到该热点；官方客户端的“不切热点”依赖 Wi-Fi Direct P2P 并发，Windows WinRT 无法复刻。
+>
+> 稳定性细节：二维码使用 WinRT 回读的实际 SoftAP SSID/密码（派生值被驱动改写时会告警）；HTTPS 服务绑定成功后才发出热点事件；二维码在「等待接收」和「等待手机入网」两个阶段都保持显示；v1 接受等待 120 秒、入网等待 90 秒；连续发送时若上一轮 Wi-Fi Direct 虚拟网卡尚未释放，会先等待其下线，并在发布器被中止时重试一次；软 AP 无 IPv4 时会额外等待 DHCP 就绪。
+
+所有调试动作都会向 `zenshare.log` 同步写入带时间戳的 `[BREAKPOINT]` 标记（`MISHARE_DEBUG_APPLY` / `PRESET_APPLY` / `MISHARE_DEBUG_RESET` / `SCAN_START` / `SCAN_STOP` / `DEBUG_SEND` / `TRACE_TOGGLE` / `MANUAL` / `LOG_TAIL_READ`），即使日志级别为 `Info` 也不会被过滤。Trace 模式下，`windows_ble` 会输出全部 Manufacturer Data（`mfg=[company:hex]`）并对 `0x038F` 载荷给出诊断判定（如 `unexpected-second-byte`、`unsupported-tlv-tag`、`missing-device-id`），便于区分“手机未广播”与“载荷变体未被解析器接受”。`zenshare-cli scan --raw` 同样已补全厂商帧输出。

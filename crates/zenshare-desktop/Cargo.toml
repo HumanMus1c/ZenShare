@@ -13,9 +13,11 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 gpui-kit = { workspace = true }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rust-i18n = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 zenshare-core = { path = "../zenshare-core" }
 zenshare-mta = { path = "../zenshare-mta" }
 zenshare-transport = { path = "../zenshare-transport" }

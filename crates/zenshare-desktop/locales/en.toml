@@ -32,3 +32,13 @@ received = "Receive completed"
 rejected = "Declined by recipient"
 cancelled = "Transfer cancelled"
 failed = "Transfer failed"
+
+[hotspot]
+qr_title = "Scan to join the v1 hotspot"
+ssid = "Network"
+password = "Password"
+hint_keep = "If the phone warns about no internet, choose to stay connected"
+hint_accept = "Then tap Accept on the MiShare notification"
+firewall_hint = "Firewall not allowed; the phone may fail to reach this PC"
+copy = "Copy Wi-Fi info"
+copied = "Wi-Fi name and password copied"

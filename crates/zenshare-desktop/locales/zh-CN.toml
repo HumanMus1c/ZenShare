@@ -32,3 +32,13 @@ received = "接收完成"
 rejected = "对方已拒绝接收"
 cancelled = "已取消传输"
 failed = "传输失败"
+
+[hotspot]
+qr_title = "手机扫码加入 v1 热点"
+ssid = "网络"
+password = "密码"
+hint_keep = "若手机提示「无互联网」，请选择保持连接"
+hint_accept = "加入后回到小米互传通知点「接收」"
+firewall_hint = "防火墙未放行，手机可能连不上本机端口"
+copy = "复制 Wi-Fi 信息"
+copied = "Wi-Fi 名称与密码已复制"

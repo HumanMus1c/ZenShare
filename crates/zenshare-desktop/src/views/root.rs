@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,7 +17,7 @@ use gpui_kit::{
     rgb,
 };
 use tracing::{debug, info, warn};
-use zenshare_core::config::{Appearance, Config};
+use zenshare_core::config::{Appearance, Config, LogLevel};
 use zenshare_core::context_menu::{self, ContextMenuStatus, FirewallRequestOutcome};
 use zenshare_core::history::{TransferDirection, TransferRecord};
 use zenshare_core::model::{
@@ -29,13 +30,15 @@ use zenshare_mta::{ReceiveHealth, ScanHealth, TransferPhase};
 
 use crate::i18n::phase_label_for_direction;
 use crate::theme::Theme;
-use crate::views::{devices_view, history_view, settings_view};
+use crate::views::{console_view, devices_view, history_view, settings_view};
+use crate::wifi_qr::HotspotQr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Devices = 0,
     History = 1,
     Settings = 2,
+    Console = 3,
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +60,7 @@ pub struct ZenShareRoot {
     pub incoming_prompt: Option<IncomingTransferPrompt>,
     pub local_selected_files: Vec<PathBuf>,
     pub local_selected_bytes: u64,
+    pub hotspot_qr: Option<HotspotQr>,
     pub active_transfer: Option<ActiveTransfer>,
     pub history: Vec<TransferRecord>,
     pub config: Config,
@@ -72,12 +76,26 @@ pub struct ZenShareRoot {
     device_name_sub: Subscription,
     #[expect(dead_code, reason = "subscription keeps OS appearance tracking alive")]
     appearance_sub: Subscription,
+    pub debug_v2: bool,
+    pub debug_wfd_ie: usize,
+    pub debug_radioopt: bool,
+    pub debug_wfd_mode: usize,
+    pub debug_channel_input: Entity<InputState>,
+    pub debug_marker_input: Entity<InputState>,
+    pub debug_log_tail: String,
+    pub debug_scan_busy: bool,
+    pub debug_trace_enabled: bool,
+    pub debug_preset: usize,
     orchestrator: Orchestrator,
     observable: Arc<ObservableState>,
     rt: tokio::runtime::Handle,
 }
 
 impl ZenShareRoot {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "root constructor wires GPUI state, subscriptions and initial snapshot"
+    )]
     pub fn new(
         orchestrator: Orchestrator,
         observable: Arc<ObservableState>,
@@ -113,6 +131,7 @@ impl ZenShareRoot {
             }
         });
 
+        let debug_trace_enabled = initial.config.log_level == LogLevel::Trace;
         let root = Self {
             active_tab: NavTab::Devices,
             status: initial.status,
@@ -121,6 +140,7 @@ impl ZenShareRoot {
             incoming_prompt: initial.incoming_prompt,
             local_selected_files: Vec::new(),
             local_selected_bytes: 0,
+            hotspot_qr: None,
             active_transfer: initial.active_transfer,
             history: initial.history,
             config: initial.config,
@@ -138,6 +158,37 @@ impl ZenShareRoot {
             device_name_input,
             device_name_sub,
             appearance_sub,
+            debug_v2: zenshare_mta::runtime_env::is_enabled("ZENSHARE_MISHARE_V2"),
+            debug_wfd_ie: match zenshare_mta::runtime_env::get("ZENSHARE_WFD_IE")
+                .as_deref()
+                .unwrap_or_default()
+            {
+                "p2p" => 1,
+                "xiaomi" => 2,
+                "both" => 3,
+                _ => 0,
+            },
+            debug_radioopt: zenshare_mta::runtime_env::is_enabled("ZENSHARE_WFD_RADIOOPT"),
+            debug_wfd_mode: match zenshare_mta::runtime_env::get("ZENSHARE_WFD_MODE")
+                .as_deref()
+                .unwrap_or_default()
+            {
+                "p2p-mac" => 1,
+                "p2p-mac-nego" => 2,
+                "legacy-default" => 3,
+                _ => 0,
+            },
+            debug_channel_input: cx.new(|cx| {
+                InputState::new(window, cx).default_value(
+                    zenshare_mta::runtime_env::get("ZENSHARE_MISHARE_CHANNEL")
+                        .unwrap_or_else(|| "0".to_owned()),
+                )
+            }),
+            debug_marker_input: cx.new(|cx| InputState::new(window, cx)),
+            debug_log_tail: String::new(),
+            debug_scan_busy: false,
+            debug_trace_enabled,
+            debug_preset: 0,
             orchestrator,
             observable,
             rt,
@@ -179,6 +230,27 @@ impl ZenShareRoot {
         self.pending_intent = snap.pending_intent;
         self.incoming_prompt = snap.incoming_prompt;
         self.active_transfer = snap.active_transfer;
+        let next_hotspot = self
+            .active_transfer
+            .as_ref()
+            .and_then(|active| active.hotspot.as_ref())
+            .map(|hotspot| (hotspot.ssid.clone(), hotspot.psk.clone()));
+        let needs_qr = match (&self.hotspot_qr, &next_hotspot) {
+            (Some(qr), Some((ssid, psk))) => qr.ssid != *ssid || qr.psk != *psk,
+            (None, None) => false,
+            _ => true,
+        };
+        if needs_qr {
+            self.hotspot_qr = next_hotspot.and_then(|(ssid, psk)| {
+                match crate::wifi_qr::write_hotspot_qr(&ssid, &psk) {
+                    Ok(qr) => Some(qr),
+                    Err(err) => {
+                        warn!(error = %err, "[UI] Failed to generate v1 hotspot QR");
+                        None
+                    }
+                }
+            });
+        }
         self.history = snap.history;
         self.config = snap.config;
         if self.config.appearance != prev_appearance {
@@ -447,6 +519,261 @@ impl ZenShareRoot {
         if let Err(err) = self.orchestrator.trigger_mock_incoming() {
             warn!(error = %err, "[UI] trigger_mock_incoming failed");
             self.toast = Some(format!("触发模拟接收失败: {err}"));
+            cx.notify();
+        }
+    }
+
+    /// Apply the console's MiShare v2 switches as runtime overrides (no restart required).
+    pub fn apply_mishare_debug(&mut self, cx: &mut Context<Self>) {
+        let channel = self.debug_channel_input.read(cx).value().trim().to_owned();
+        let channel = if channel.is_empty() {
+            "0".to_owned()
+        } else {
+            channel
+        };
+        let v2 = if self.debug_v2 { "1" } else { "0" };
+        let ie = match self.debug_wfd_ie {
+            1 => "p2p",
+            2 => "xiaomi",
+            3 => "both",
+            _ => "none",
+        };
+        let radioopt = if self.debug_radioopt { "1" } else { "0" };
+        let mode = match self.debug_wfd_mode {
+            1 => "p2p-mac",
+            2 => "p2p-mac-nego",
+            3 => "legacy-default",
+            _ => "legacy-custom",
+        };
+        let entries: [(&'static str, Option<String>); 5] = [
+            ("ZENSHARE_MISHARE_V2", Some(v2.to_owned())),
+            ("ZENSHARE_MISHARE_CHANNEL", Some(channel.clone())),
+            ("ZENSHARE_WFD_IE", Some(ie.to_owned())),
+            ("ZENSHARE_WFD_RADIOOPT", Some(radioopt.to_owned())),
+            ("ZENSHARE_WFD_MODE", Some(mode.to_owned())),
+        ];
+        match zenshare_mta::runtime_env::apply(&entries) {
+            Ok(()) => {
+                let detail =
+                    format!("v2={v2} channel={channel} ie={ie} radioopt={radioopt} mode={mode}");
+                let _ = zenshare_core::logging::write_breakpoint("MISHARE_DEBUG_APPLY", &detail);
+                info!(detail = %detail, "[UI] Applied MiShare debug overrides");
+                self.debug_preset = 6;
+                self.toast = Some(format!("调试参数已应用：{detail}"));
+            }
+            Err(err) => {
+                warn!(error = %err, "[UI] Failed applying MiShare debug overrides");
+                self.toast = Some(format!("应用调试参数失败: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Apply the next isolated diagnostic preset (1..5) and mirror it into the panel switches.
+    ///
+    /// Tiers: 1 = safe baseline, 2 = Xiaomi IE, 3 = P2P IE, 4 = RadioOpt, 5 = all combined.
+    pub fn debug_next_preset(&mut self, cx: &mut Context<Self>) {
+        let next = if self.debug_preset >= 5 {
+            1
+        } else {
+            self.debug_preset + 1
+        };
+        let ie = match next {
+            2 => "xiaomi",
+            3 => "p2p",
+            5 => "both",
+            _ => "none",
+        };
+        let radioopt = matches!(next, 4 | 5);
+        let radioopt_value = if radioopt { "1" } else { "0" };
+        // Tier 1 is the usable v1 baseline. Tiers 2..5 keep v2 enabled for diagnostics only.
+        let v2 = next > 1;
+        let v2_value = if v2 { "1" } else { "0" };
+        let entries: [(&'static str, Option<String>); 5] = [
+            ("ZENSHARE_MISHARE_V2", Some(v2_value.to_owned())),
+            ("ZENSHARE_MISHARE_CHANNEL", Some("0".to_owned())),
+            ("ZENSHARE_WFD_IE", Some(ie.to_owned())),
+            ("ZENSHARE_WFD_RADIOOPT", Some(radioopt_value.to_owned())),
+            ("ZENSHARE_WFD_MODE", Some("legacy-custom".to_owned())),
+        ];
+        match zenshare_mta::runtime_env::apply(&entries) {
+            Ok(()) => {
+                self.debug_preset = next;
+                self.debug_v2 = v2;
+                self.debug_wfd_ie = match ie {
+                    "xiaomi" => 2,
+                    "p2p" => 1,
+                    "both" => 3,
+                    _ => 0,
+                };
+                self.debug_radioopt = radioopt;
+                self.debug_wfd_mode = 0;
+                let detail = format!(
+                    "tier={next}/5 v2={v2_value} channel=0 ie={ie} radioopt={radioopt_value} mode=legacy-custom"
+                );
+                let _ = zenshare_core::logging::write_breakpoint("PRESET_APPLY", &detail);
+                info!(detail = %detail, "[UI] Applied MiShare diagnostic preset");
+                self.toast = Some(if v2 {
+                    format!("已应用档位 {next}/5：v2 实验 / {ie} / RadioOpt={radioopt_value}")
+                } else {
+                    "已应用档位 1/5：v1 可用基线（推荐发送方式）".to_owned()
+                });
+            }
+            Err(err) => {
+                warn!(error = %err, "[UI] Failed applying MiShare diagnostic preset");
+                self.toast = Some(format!("应用档位失败: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Drop all runtime overrides so subsequent transfers use plain environment values.
+    pub fn reset_mishare_debug(&mut self, cx: &mut Context<Self>) {
+        match zenshare_mta::runtime_env::clear() {
+            Ok(removed) => {
+                let _ = zenshare_core::logging::write_breakpoint(
+                    "MISHARE_DEBUG_RESET",
+                    &format!("removed={removed}"),
+                );
+                info!(removed, "[UI] Cleared MiShare debug overrides");
+                self.debug_preset = 0;
+                self.toast = Some(format!("已清除 {removed} 项调试覆盖，回到环境变量/默认值"));
+            }
+            Err(err) => {
+                self.toast = Some(format!("清除调试参数失败: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Enable trace logging for this process only, without persisting the config file.
+    pub fn debug_set_trace(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let level = if enabled {
+            LogLevel::Trace
+        } else {
+            self.config.log_level
+        };
+        zenshare_core::logging::apply_level(level);
+        let label = level.as_str();
+        let _ = zenshare_core::logging::write_breakpoint(
+            "TRACE_TOGGLE",
+            &format!("enabled={enabled} level={label}"),
+        );
+        info!(level = label, "[UI] Toggled temporary trace logging");
+        self.toast = Some(format!("日志级别已切换为 {label}（仅本次运行）"));
+        cx.notify();
+    }
+
+    /// Run a bounded discovery window with explicit log breakpoints at both ends.
+    pub fn debug_scan(&mut self, secs: u64, cx: &mut Context<Self>) {
+        if self.debug_scan_busy {
+            return;
+        }
+        self.debug_scan_busy = true;
+        let _ = zenshare_core::logging::write_breakpoint("SCAN_START", &format!("secs={secs}"));
+        let orch = self.orchestrator.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        // `set_scanning` reaches `tokio::task::spawn_blocking` via radio probing, so this work
+        // MUST run on the Tokio runtime. GPUI's executor has no Tokio reactor and would panic.
+        drop(self.rt.spawn(async move {
+            orch.set_scanning(true).await;
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            orch.set_scanning(false).await;
+            let _ = zenshare_core::logging::write_breakpoint("SCAN_STOP", &format!("secs={secs}"));
+            let _ = done_tx.send(());
+        }));
+        cx.spawn(async move |this, app| {
+            let _ = done_rx.await;
+            let _ = this.update(app, |view, cx| {
+                view.debug_scan_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Append a user-labelled checkpoint to the log file even at `info` level.
+    pub fn debug_write_marker(&mut self, cx: &mut Context<Self>) {
+        let note = self.debug_marker_input.read(cx).value().trim().to_owned();
+        let note = if note.is_empty() {
+            "manual checkpoint".to_owned()
+        } else {
+            note
+        };
+        match zenshare_core::logging::write_breakpoint("MANUAL", &note) {
+            Ok(()) => {
+                self.toast = Some(format!("已写入断点：{note}"));
+            }
+            Err(err) => {
+                self.toast = Some(format!("写入断点失败: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Send a generated tiny probe file to a discovered MiShare peer using current debug switches.
+    pub fn debug_send_test(&mut self, peer_key: String, cx: &mut Context<Self>) {
+        if self.active_transfer.is_some() {
+            self.toast = Some("已有传输进行中，请等待结束后再测试".to_owned());
+            cx.notify();
+            return;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let path = std::env::temp_dir().join(format!("zenshare-mishare-debug-{stamp}.txt"));
+        let content = format!("ZenShare MiShare debug probe {stamp}\n");
+        match std::fs::write(&path, content) {
+            Ok(()) => {
+                let _ = zenshare_core::logging::write_breakpoint(
+                    "DEBUG_SEND",
+                    &format!("peer={peer_key} file={}", path.display()),
+                );
+                self.dispatch_send_now(peer_key, vec![path], cx);
+            }
+            Err(err) => {
+                self.toast = Some(format!("生成测试文件失败: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Refresh the inline log tail shown in the debug console.
+    pub fn debug_refresh_log(&mut self, cx: &mut Context<Self>) {
+        let path = zenshare_core::logging::active_log_path()
+            .unwrap_or_else(|| self.config.effective_log_dir().join("zenshare.log"));
+        match zenshare_core::logging::read_log_tail(&path, 160) {
+            Ok(tail) => {
+                self.debug_log_tail = tail;
+                let _ = zenshare_core::logging::write_breakpoint(
+                    "LOG_TAIL_READ",
+                    &format!("path={} lines=160", path.display()),
+                );
+            }
+            Err(err) => {
+                self.toast = Some(format!("读取日志失败: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Reveal the active log file in Explorer instead of only opening its directory.
+    pub fn debug_open_log_file(&mut self, cx: &mut Context<Self>) {
+        let path = zenshare_core::logging::active_log_path()
+            .unwrap_or_else(|| self.config.effective_log_dir().join("zenshare.log"));
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+        #[cfg(not(target_os = "windows"))]
+        let res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "revealing a log file is only implemented on Windows",
+        ));
+        if let Err(err) = res {
+            self.toast = Some(format!("打开日志文件失败: {err}"));
             cx.notify();
         }
     }
@@ -825,13 +1152,15 @@ impl Render for ZenShareRoot {
                                     this.firewall_allowed = context_menu::query_firewall_allowed();
                                     NavTab::Settings
                                 }
+                                3 => NavTab::Console,
                                 _ => NavTab::Devices,
                             };
                             cx.notify();
                         }))
                         .child(Tab::new().label("设备"))
                         .child(Tab::new().label("记录"))
-                        .child(Tab::new().label("设置")),
+                        .child(Tab::new().label("设置"))
+                        .child(Tab::new().label("控制台")),
                 ),
             );
 
@@ -844,7 +1173,12 @@ impl Render for ZenShareRoot {
         }
 
         if let Some(active) = &self.active_transfer {
-            root = root.child(Self::render_active_transfer(active, cx));
+            root = root.child(Self::render_active_transfer(
+                active,
+                self.hotspot_qr.as_ref(),
+                self.firewall_allowed,
+                cx,
+            ));
         }
 
         if let Some(toast) = &self.toast {
@@ -888,6 +1222,7 @@ impl Render for ZenShareRoot {
             NavTab::Devices => devices_view::render(self, window, cx).into_any_element(),
             NavTab::History => history_view::render(self, cx).into_any_element(),
             NavTab::Settings => settings_view::render(self, window, cx).into_any_element(),
+            NavTab::Console => console_view::render(self, window, cx).into_any_element(),
         };
 
         root.child(body)
@@ -1151,7 +1486,16 @@ impl ZenShareRoot {
             )
     }
 
-    fn render_active_transfer(active: &ActiveTransfer, cx: &mut Context<Self>) -> impl IntoElement {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "active transfer card combines progress, actions and the v1 hotspot QR"
+    )]
+    fn render_active_transfer(
+        active: &ActiveTransfer,
+        hotspot_qr: Option<&HotspotQr>,
+        firewall_allowed: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         #[expect(
             clippy::cast_precision_loss,
             reason = "progress bar percentage only displays 0..100 float fill"
@@ -1251,6 +1595,128 @@ impl ZenShareRoot {
                         )
                     }),
             )
+            .when(hotspot_qr_phase(&active.phase), |el| {
+                el.when_some(hotspot_qr, |el, qr| {
+                    el.child(hotspot_qr_panel(qr, firewall_allowed, cx))
+                })
+            })
             .child(Progress::new("active-transfer-progress").value(pct))
+    }
+}
+
+/// Keep the QR visible after BLE acceptance too: a phone that accepted but failed
+/// to auto-join is exactly the case where a manual scan rescues the transfer.
+fn hotspot_qr_phase(phase: &TransferPhase) -> bool {
+    matches!(
+        phase,
+        TransferPhase::WaitingPeerAccept | TransferPhase::WaitingPeerConnect
+    )
+}
+
+fn hotspot_qr_panel(
+    qr: &HotspotQr,
+    firewall_allowed: bool,
+    cx: &mut Context<ZenShareRoot>,
+) -> impl IntoElement {
+    let copy_text = format!(
+        "{}: {}\n{}: {}",
+        crate::i18n::translate("hotspot.ssid"),
+        qr.ssid,
+        crate::i18n::translate("hotspot.password"),
+        qr.psk
+    );
+    div()
+        .flex()
+        .items_start()
+        .gap(px(10.0))
+        .child(
+            img(qr.svg_path.clone())
+                .size(px(160.0))
+                .flex_shrink_0()
+                .rounded(px(8.0)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Theme::text_primary(cx))
+                        .child(crate::i18n::translate("hotspot.qr_title")),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(Theme::text_muted(cx))
+                        .child(format!(
+                            "{}: {}",
+                            crate::i18n::translate("hotspot.ssid"),
+                            qr.ssid
+                        )),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(Theme::text_muted(cx))
+                        .child(format!(
+                            "{}: {}",
+                            crate::i18n::translate("hotspot.password"),
+                            qr.psk
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::text_muted(cx))
+                        .child(crate::i18n::translate("hotspot.hint_keep")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::text_muted(cx))
+                        .child(crate::i18n::translate("hotspot.hint_accept")),
+                )
+                .when(!firewall_allowed, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::text_muted(cx))
+                            .child(crate::i18n::translate("hotspot.firewall_hint")),
+                    )
+                })
+                .child(
+                    Button::new("btn-copy-hotspot")
+                        .outline()
+                        .small()
+                        .label(crate::i18n::translate("hotspot.copy"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                copy_text.clone(),
+                            ));
+                            this.toast = Some(crate::i18n::translate("hotspot.copied"));
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hotspot_qr_phase;
+    use zenshare_mta::TransferPhase;
+
+    #[test]
+    fn hotspot_qr_is_visible_while_the_phone_joins() {
+        assert!(hotspot_qr_phase(&TransferPhase::WaitingPeerAccept));
+        assert!(hotspot_qr_phase(&TransferPhase::WaitingPeerConnect));
+        assert!(!hotspot_qr_phase(&TransferPhase::Transferring));
+        assert!(!hotspot_qr_phase(&TransferPhase::Completed));
     }
 }
