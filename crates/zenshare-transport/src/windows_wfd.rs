@@ -75,7 +75,10 @@ impl WfdStartMode {
 /// Resolve temporary live-diagnostic WFD mode from `ZENSHARE_WFD_MODE`.
 #[must_use]
 pub fn wfd_start_mode_from_env() -> WfdStartMode {
-    match std::env::var("ZENSHARE_WFD_MODE").ok().as_deref() {
+    match zenshare_mta::runtime_env::get("ZENSHARE_WFD_MODE")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("legacy-default") => WfdStartMode::LegacyDefault,
         Some("p2p-mac") => WfdStartMode::P2pMacAutoGo,
         Some("p2p-mac-nego") => WfdStartMode::P2pMacNegotiate,
@@ -98,8 +101,7 @@ enum WfdIeMode {
 }
 
 fn wfd_ie_mode_from_env() -> WfdIeMode {
-    match std::env::var("ZENSHARE_WFD_IE")
-        .ok()
+    match zenshare_mta::runtime_env::get("ZENSHARE_WFD_IE")
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
     {
@@ -111,8 +113,7 @@ fn wfd_ie_mode_from_env() -> WfdIeMode {
 }
 
 fn radioopt_compat_from_env() -> bool {
-    std::env::var("ZENSHARE_WFD_RADIOOPT")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    zenshare_mta::runtime_env::is_enabled("ZENSHARE_WFD_RADIOOPT")
 }
 
 fn parse_mac_bytes(mac: &str) -> Option<[u8; 6]> {
@@ -148,8 +149,8 @@ fn build_wfa_p2p_ie_value(mac: [u8; 6], device_name: &str) -> Vec<u8> {
     let mut val = Vec::with_capacity(64);
     // Attribute 2: P2P Capability (len=2, DeviceCap=0x25, GroupCap=0x01 GO)
     val.extend_from_slice(&[0x02, 0x02, 0x00, 0x25, 0x01]);
-    // Attribute 3: P2P Device ID (len=6)
-    val.extend_from_slice(&[0x03, 0x06, 0x00]);
+    // Attribute 3: P2P Device ID (attribute id + 2-byte length + 6-byte MAC, no reserved byte)
+    val.extend_from_slice(&[0x03, 0x06]);
     val.extend_from_slice(&mac);
     // Attribute 13: P2P Device Info
     // Body: dev_addr(6) + config_methods(2, BE PBC=0x0080) + primary_dev_type(8) + num_sec(1) + name_tlv(4 + name_len)
@@ -680,6 +681,33 @@ impl WinRtWifiDirectAp {
         Ok(ap)
     }
 
+    /// Resolve the actual P2P GO SSID from WLAN-AutoConfig events, retrying briefly because
+    /// the event log can lag behind the publisher `Started` status.
+    async fn resolve_actual_p2p_ssid(&self) -> Option<String> {
+        let attempts = if self.mode == WfdStartMode::P2pMacAutoGo {
+            10
+        } else {
+            1
+        };
+        for attempt in 0..attempts {
+            let events = tokio::task::spawn_blocking(|| query_recent_wlan_autoconfig_events(8))
+                .await
+                .unwrap_or_default();
+            if let Some(val) = extract_active_wfd_ssid(&events) {
+                info!(
+                    actual_ssid = %val,
+                    attempt,
+                    "[WIFI] Resolved actual P2P GO SSID from WLAN-AutoConfig events"
+                );
+                return Some(val);
+            }
+            if attempt + 1 < attempts {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        None
+    }
+
     async fn wait_until_started(
         &mut self,
         ssid: &str,
@@ -718,12 +746,27 @@ impl WinRtWifiDirectAp {
                         }
                         (s, p)
                     } else {
-                        self.active_ssid.clear();
                         self.active_psk.clear();
-                        (None, None)
+                        let actual = self.resolve_actual_p2p_ssid().await;
+                        if let Some(val) = &actual {
+                            self.active_ssid.clone_from(val);
+                        } else {
+                            self.active_ssid.clear();
+                        }
+                        (actual, None)
                     };
                     let actual_psk_len = actual_psk.as_ref().map(String::len);
                     let actual_psk_matches = actual_psk.as_deref() == Some(passphrase);
+                    if self.mode == WfdStartMode::P2pMacAutoGo
+                        && let Some(actual) = actual_ssid.as_deref()
+                        && actual != ssid
+                    {
+                        warn!(
+                            requested_ssid = ssid,
+                            actual_ssid = actual,
+                            "[WIFI] Windows P2P GO SSID differs from MiShare-derived SSID; phone group-join cannot find it"
+                        );
+                    }
                     let is_go = adv.IsAutonomousGroupOwnerEnabled().ok();
                     let disc = adv.ListenStateDiscoverability().ok();
                     let ie_count = adv.InformationElements().and_then(|v| v.Size()).ok();
@@ -923,21 +966,27 @@ fn resolve_from_snapshots(
     }
 }
 
+fn probe_wifi_direct_radio_blocking() -> (bool, Option<String>) {
+    let info = query_wifi_direct_adapter();
+    if info.p2p_mac.is_some() {
+        (true, None)
+    } else {
+        (
+            false,
+            Some("未检测到无线网卡或 Microsoft Wi-Fi Direct Virtual Adapter".to_owned()),
+        )
+    }
+}
+
 /// Probe whether the machine exposes a Wi-Fi or Microsoft Wi-Fi Direct Virtual Adapter.
 pub async fn probe_wifi_direct_radio() -> (bool, Option<String>) {
-    tokio::task::spawn_blocking(|| {
-        let info = query_wifi_direct_adapter();
-        if info.p2p_mac.is_some() {
-            (true, None)
-        } else {
-            (
-                false,
-                Some("未检测到无线网卡或 Microsoft Wi-Fi Direct Virtual Adapter".to_owned()),
-            )
-        }
-    })
-    .await
-    .unwrap_or_else(|e| (false, Some(format!("Wi-Fi Direct 探测异常: {e}"))))
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(probe_wifi_direct_radio_blocking)
+            .await
+            .unwrap_or_else(|e| (false, Some(format!("Wi-Fi Direct 探测异常: {e}"))))
+    } else {
+        probe_wifi_direct_radio_blocking()
+    }
 }
 
 /// Wait briefly for the active SoftAP `Microsoft Wi-Fi Direct Virtual Adapter` to report `Up`
@@ -1004,6 +1053,30 @@ pub async fn wait_for_active_adapter_diff(
 /// Convenience wrapper for [`wait_for_active_adapter_diff`] with an empty baseline.
 pub async fn wait_for_active_adapter(timeout: Duration) -> HostWifiDirectInfo {
     wait_for_active_adapter_diff(&[], timeout).await
+}
+
+/// Wait until no Wi-Fi Direct virtual adapter is `Up`, or `timeout` elapses.
+///
+/// A previous SoftAP / P2P group can need a few hundred milliseconds to tear down
+/// after `WiFiDirectAdvertisementPublisher::Stop()`. Starting a new publisher while
+/// the old virtual adapter is still `Up` makes WinRT abort the new one, so callers
+/// wait for a clean slate before re-advertising.
+///
+/// Returns the adapters that were still up when the wait ended (empty on success).
+pub async fn wait_for_wfd_adapters_down(timeout: Duration) -> Vec<WifiAdapterSnapshot> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let up: Vec<WifiAdapterSnapshot> = tokio::task::spawn_blocking(list_wifi_adapters)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|adapter| adapter.is_wfd_virtual && adapter.is_up)
+            .collect();
+        if up.is_empty() || tokio::time::Instant::now() >= deadline {
+            return up;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
 }
 
 /// Enumerate all Wi-Fi / Wireless / Microsoft Wi-Fi Direct Virtual Adapter interfaces.
@@ -1834,12 +1907,12 @@ mod tests {
         let val = build_wfa_p2p_ie_value(mac, "ZenShare");
         // Attr 2 (5B): 0x02, 0x02, 0x00, 0x25, 0x01
         assert_eq!(&val[0..5], &[0x02, 0x02, 0x00, 0x25, 0x01]);
-        // Attr 3 (9B): 0x03, 0x06, 0x00, mac
-        assert_eq!(&val[5..8], &[0x03, 0x06, 0x00]);
-        assert_eq!(&val[8..14], &mac);
+        // Attr 3 (8B): attribute id 0x03, length 0x06, then the 6-byte MAC.
+        assert_eq!(&val[5..7], &[0x03, 0x06]);
+        assert_eq!(&val[7..13], &mac);
         // Attr 13 header: id=0x0D, len_le = 21 + 8 = 29
-        assert_eq!(&val[14..17], &[0x0D, 29, 0x00]);
-        assert_eq!(val.len(), 14 + 3 + 29);
+        assert_eq!(&val[13..16], &[0x0D, 29, 0x00]);
+        assert_eq!(val.len(), 13 + 3 + 29);
     }
 
     #[test]

@@ -20,7 +20,8 @@ use crate::device_memory::RememberedDeviceStore;
 use crate::device_merge::merge_peers;
 use crate::history::{TransferDirection, TransferHistoryStore, TransferOutcome, TransferRecord};
 use crate::model::{
-    ActiveTransfer, ConfigCommandError, IncomingTransferPrompt, TransferCommandError,
+    ActiveTransfer, ConfigCommandError, IncomingTransferPrompt, MishareHotspot,
+    TransferCommandError,
 };
 use crate::observable::ObservableState;
 
@@ -77,6 +78,9 @@ fn spawn_progress_tracker(
                         "[TRANSFER] phase changed"
                     );
                     live_transfer.phase = phase;
+                }
+                TransferEvent::Hotspot { ssid, psk } => {
+                    live_transfer.hotspot = Some(MishareHotspot { ssid, psk });
                 }
                 TransferEvent::Progress {
                     bytes_sent,
@@ -479,6 +483,7 @@ impl Orchestrator {
             file_count,
             primary_file_name: primary_file_name.clone(),
             save_dir: None,
+            hotspot: None,
         };
         self.observable.set_active_transfer(Some(initial.clone()));
 
@@ -561,6 +566,7 @@ impl Orchestrator {
             file_count: meta.file_count,
             primary_file_name: meta.primary_file_name.clone(),
             save_dir: None,
+            hotspot: None,
         });
 
         let outcome = classify_tx_outcome(&result, &meta, &mut final_transfer);
@@ -943,6 +949,7 @@ impl Orchestrator {
                     .first()
                     .map_or_else(|| "文件".to_owned(), |f| f.name.clone()),
                 save_dir: Some(save_dir.to_path_buf()),
+                hotspot: None,
             },
             |m| m.active,
         );
@@ -1035,6 +1042,7 @@ impl IncomingSessionMeta {
                 file_count,
                 primary_file_name: file_name.to_owned(),
                 save_dir: Some(save_dir),
+                hotspot: None,
             },
             speed_window_start: Instant::now(),
             speed_window_bytes: 0,
@@ -1164,6 +1172,49 @@ fn classify_rx_outcome(
 mod tests {
     use super::*;
     use zenshare_transport::mock::MockMtaAdapter;
+
+    #[tokio::test]
+    async fn progress_tracker_records_v1_hotspot_credentials() {
+        let obs = Arc::new(ObservableState::new(
+            "0.1.0".to_owned(),
+            Config::default(),
+            Vec::new(),
+        ));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let active = ActiveTransfer {
+            id: 1,
+            direction: TransferDirection::Send,
+            peer_key: "mishare:1".to_owned(),
+            peer_name: "phone".to_owned(),
+            phase: TransferPhase::Preparing,
+            bytes_sent: 0,
+            total_bytes: 0,
+            speed_bps: 0,
+            file_count: 1,
+            primary_file_name: "a.txt".to_owned(),
+            save_dir: None,
+            hotspot: None,
+        };
+        let task = spawn_progress_tracker(rx, Arc::clone(&obs), active);
+        let _ = tx.send(TransferEvent::Hotspot {
+            ssid: "ap_mishare_1234".to_owned(),
+            psk: "12345678".to_owned(),
+        });
+        drop(tx);
+        let Ok(final_active) = task.await else {
+            panic!("progress tracker task failed");
+        };
+        let hotspot = final_active.hotspot.expect("hotspot");
+        assert_eq!(hotspot.ssid, "ap_mishare_1234");
+        assert_eq!(hotspot.psk, "12345678");
+        assert!(
+            obs.snapshot()
+                .active_transfer
+                .expect("active")
+                .hotspot
+                .is_some()
+        );
+    }
 
     #[tokio::test]
     async fn mock_orchestrator_discovers_transfers_and_remembers_peer() {

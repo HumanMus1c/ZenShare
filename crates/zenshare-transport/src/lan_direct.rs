@@ -361,11 +361,11 @@ fn default_local_alias() -> String {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return format!("{trimmed} (PC)");
+                return trimmed.to_owned();
             }
         }
     }
-    "ZenShare PC".to_owned()
+    "ZenShare".to_owned()
 }
 
 const fn local_device_model() -> &'static str {

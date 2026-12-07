@@ -62,6 +62,13 @@ pub struct IncomingTransferPrompt {
     pub text_preview: Option<String>,
 }
 
+/// v1 MiShare SoftAP credentials exposed while waiting for the phone to accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MishareHotspot {
+    pub ssid: String,
+    pub psk: String,
+}
+
 /// Live transfer state displayed in the GUI card and CLI output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveTransfer {
@@ -76,6 +83,7 @@ pub struct ActiveTransfer {
     pub file_count: usize,
     pub primary_file_name: String,
     pub save_dir: Option<PathBuf>,
+    pub hotspot: Option<MishareHotspot>,
 }
 
 /// Application runtime health and configuration summary.

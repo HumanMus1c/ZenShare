@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::{error, info, warn};
 use tracing_subscriber::fmt::MakeWriter;
@@ -385,6 +386,45 @@ pub fn active_log_dir() -> Option<PathBuf> {
     active_log_path().and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
+fn format_breakpoint_line(timestamp_ms: u128, event: &str, detail: &str) -> String {
+    format!("{timestamp_ms} [BREAKPOINT] {event} | {detail}")
+}
+
+/// Append a synchronously flushed marker to the active log file.
+///
+/// Breakpoints bypass the tracing filter so a GUI debug action is always visible on disk, even
+/// when the configured level is `info`. The timestamp is Unix milliseconds in UTC.
+pub fn write_breakpoint(event: &str, detail: &str) -> io::Result<()> {
+    let path = active_log_path().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "file logging is not initialized; cannot write a breakpoint",
+        )
+    })?;
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(
+        file,
+        "{}",
+        format_breakpoint_line(timestamp_ms, event, detail)
+    )?;
+    file.sync_data()
+}
+
+/// Read the last `max_lines` lines of a log file for inline display in the debug console.
+pub fn read_log_tail(path: &Path, max_lines: usize) -> io::Result<String> {
+    if max_lines == 0 {
+        return Ok(String::new());
+    }
+    let content = std::fs::read_to_string(path)?;
+    let mut lines: Vec<&str> = content.lines().rev().take(max_lines).collect();
+    lines.reverse();
+    Ok(lines.join("\n"))
+}
+
 fn swap_log_writer(
     writer_slot: &Mutex<Option<RotatingFileWriter>>,
     path_slot: &Mutex<Option<PathBuf>>,
@@ -556,5 +596,21 @@ mod tests {
             std::fs::read_to_string(&log_a).expect("re-read A"),
             "entry-in-a\n"
         );
+    }
+
+    #[test]
+    fn breakpoint_line_is_stable_and_flagged() {
+        let line = format_breakpoint_line(1234, "SCAN_START", "secs=8");
+        assert_eq!(line, "1234 [BREAKPOINT] SCAN_START | secs=8");
+    }
+
+    #[test]
+    fn reads_only_the_requested_log_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("zenshare.log");
+        std::fs::write(&log_path, "one\ntwo\nthree\nfour\n").expect("write log");
+
+        assert_eq!(read_log_tail(&log_path, 2).expect("tail"), "three\nfour");
+        assert_eq!(read_log_tail(&log_path, 0).expect("empty tail"), "");
     }
 }

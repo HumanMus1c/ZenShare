@@ -15,7 +15,7 @@ use zenshare_mta::xiaomi_mishare::{
     MISHARE_HTTPS_PORT, XiaomiMiShareSessionParams, XiaomiMiShareVersion, build_cancel_packet,
     build_transfer_request_packet, derive_session_credentials, sanitize_pc_short_name,
 };
-use zenshare_mta::{ProtocolKind, TransferPhase};
+use zenshare_mta::{ProtocolKind, TransferPhase, runtime_env};
 
 use crate::adapter::{
     BoxFuture, DiscoveryHandle, IncomingTransferOffer, LivePeer, ProtocolAdapter, RadioCheck,
@@ -32,9 +32,9 @@ use crate::windows_ble_peripheral::{probe_bluetooth_peripheral, start_ble_receiv
 use crate::windows_wfd::{
     HostWifiDirectInfo, WfdStartMode, WifiAdapterSnapshot, WinRtWifiDirectAp, list_wifi_adapters,
     probe_wifi_direct_radio, query_arp_entries_for_adapter, query_recent_wlan_autoconfig_events,
-    wait_for_active_adapter_diff,
+    wait_for_active_adapter_diff, wait_for_wfd_adapters_down,
 };
-use crate::windows_wifi_sta::WifiStaSession;
+use crate::windows_wifi_sta::{WifiStaSession, read_wfd_group_owner_credentials};
 use crate::xiaomi_mishare_server::{XiaomiMiShareServer, prepare_mishare_files};
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -142,11 +142,11 @@ async fn diagnose_ws_timeout(
     }
     if wfd_ap.should_omit_ssid_psk() {
         return TransferError::Timeout(format!(
-            "{msg}（35s 内未检测到对端接入 P2P MAC {local_mac}，首次配对请在手机端打开「WLAN 直连」页面保持可发现；若手机弹出 8 位 WPS PIN 码，请通过配对流程完成验证）"
+            "{msg}（等待超时前未检测到对端接入 P2P MAC {local_mac}，首次配对请在手机端打开「WLAN 直连」页面保持可发现；若手机弹出 8 位 WPS PIN 码，请通过配对流程完成验证）"
         ));
     }
     TransferError::Timeout(format!(
-        "{msg}（35s 内未检测到对端接入热点 {ssid} / MAC {local_mac}，请确认对端未处于锁屏且本机未开启 Windows 移动热点；若小米/澎湃 OS 手机拒绝无 P2P IE 的热点，可尝试设置 ZENSHARE_WFD_MODE=p2p-mac）"
+        "{msg}（等待超时前未检测到对端接入热点 {ssid} / MAC {local_mac}，请确认对端未处于锁屏；若手机已扫码入网仍超时，请检查 Windows 防火墙是否放行端口 {port}）"
     ))
 }
 
@@ -184,6 +184,49 @@ fn select_local_mac(adapter_info: &HostWifiDirectInfo) -> (&'static str, String)
     select_local_mac_with_mode(adapter_info, mode_override.as_deref())
 }
 
+/// v1 requires a human to unlock the phone, open the MiShare notification and
+/// optionally scan the hotspot QR, so its wait windows are intentionally longer
+/// than the v2 experiment (which the phone drives automatically).
+const MISHARE_V1_ACCEPT_TIMEOUT: Duration = Duration::from_secs(120);
+const MISHARE_V1_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+const MISHARE_V2_ACCEPT_TIMEOUT: Duration = Duration::from_secs(45);
+const MISHARE_V2_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// `(accept_timeout, connect_timeout)` for the MiShare version under test.
+const fn mishare_wait_timeouts(version: XiaomiMiShareVersion) -> (Duration, Duration) {
+    match version {
+        XiaomiMiShareVersion::V1SoftAp => (MISHARE_V1_ACCEPT_TIMEOUT, MISHARE_V1_CONNECT_TIMEOUT),
+        XiaomiMiShareVersion::V2WifiP2p => (MISHARE_V2_ACCEPT_TIMEOUT, MISHARE_V2_CONNECT_TIMEOUT),
+    }
+}
+
+/// Prefer the OS-confirmed SoftAP credentials so the QR never advertises a
+/// requested SSID/PSK that Windows silently replaced.
+fn resolve_hotspot_credentials(
+    requested_ssid: &str,
+    requested_psk: &str,
+    actual_ssid: &str,
+    actual_psk: &str,
+) -> (String, String) {
+    let ssid = if actual_ssid.is_empty() {
+        requested_ssid
+    } else {
+        actual_ssid
+    };
+    let psk = if actual_psk.is_empty() {
+        requested_psk
+    } else {
+        actual_psk
+    };
+    (ssid.to_owned(), psk.to_owned())
+}
+
+/// A stale Wi-Fi Direct adapter means the previous group is still tearing down;
+/// only that case justifies paying for a second publisher start.
+fn should_retry_publisher_start(had_stale_adapter: bool, err: &TransferError) -> bool {
+    had_stale_adapter && matches!(err, TransferError::WifiDirect(_))
+}
+
 async fn start_wfd_and_wait_adapter(
     ssid: &str,
     psk: &str,
@@ -197,7 +240,7 @@ async fn start_wfd_and_wait_adapter_with_mode(
     psk: &str,
     mode: WfdStartMode,
 ) -> Result<(WinRtWifiDirectAp, HostWifiDirectInfo), TransferError> {
-    let before_adapters = tokio::task::spawn_blocking(list_wifi_adapters)
+    let mut before_adapters = tokio::task::spawn_blocking(list_wifi_adapters)
         .await
         .unwrap_or_default();
     let already_up_wfd: Vec<String> = before_adapters
@@ -206,16 +249,54 @@ async fn start_wfd_and_wait_adapter_with_mode(
         .map(|a| format!("{} (if={}, ips={:?})", a.desc, a.if_index, a.ipv4s))
         .collect();
     debug!(adapters = ?summarize_adapters(&before_adapters), "[WIFI] Adapter snapshot before Start()");
-    if !already_up_wfd.is_empty() {
+    let had_stale_adapter = !already_up_wfd.is_empty();
+    if had_stale_adapter {
         warn!(
             ?already_up_wfd,
-            "[WIFI] Wi-Fi Direct virtual adapter was already Up before Start() (Mobile Hotspot or existing P2P group may conflict)"
+            "[WIFI] Wi-Fi Direct virtual adapter was already Up before Start(); waiting for the previous group to tear down"
         );
+        let still_up = wait_for_wfd_adapters_down(Duration::from_secs(3)).await;
+        if still_up.is_empty() {
+            info!("[WIFI] Previous Wi-Fi Direct group released its virtual adapter");
+        } else {
+            warn!(
+                adapters = ?summarize_adapters(&still_up),
+                "[WIFI] Wi-Fi Direct virtual adapter still Up after grace period (Mobile Hotspot or another P2P app may hold it)"
+            );
+        }
+        // Re-baseline: the adapter wait below must not mistake a dying adapter for ours.
+        before_adapters = tokio::task::spawn_blocking(list_wifi_adapters)
+            .await
+            .unwrap_or_default();
     }
 
-    let wfd_ap = WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await?;
+    let wfd_ap = match WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await {
+        Ok(ap) => ap,
+        Err(err) if should_retry_publisher_start(had_stale_adapter, &err) => {
+            warn!(
+                error = %err,
+                "[WIFI] Publisher start failed while a stale Wi-Fi Direct adapter existed; retrying once"
+            );
+            let still_up = wait_for_wfd_adapters_down(Duration::from_secs(4)).await;
+            debug!(
+                adapters = ?summarize_adapters(&still_up),
+                "[WIFI] Stale adapters before publisher retry"
+            );
+            WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await?
+        }
+        Err(err) => return Err(err),
+    };
     let mut adapter_info =
         wait_for_active_adapter_diff(&before_adapters, Duration::from_secs(3)).await;
+    if !adapter_info.has_routable_ipv4() {
+        // DHCP/ICS on some drivers assigns 192.168.x.1 only after a short delay.
+        // Give it a second window instead of letting the phone join an IP-less AP.
+        warn!(
+            ipv4s = ?adapter_info.ipv4_addrs,
+            "[WIFI] SoftAP has no routable IPv4 yet; waiting once more before advertising"
+        );
+        adapter_info = wait_for_active_adapter_diff(&before_adapters, Duration::from_secs(5)).await;
+    }
     let (after_adapters, wlan_events) = tokio::task::spawn_blocking(|| {
         (list_wifi_adapters(), query_recent_wlan_autoconfig_events(6))
     })
@@ -230,6 +311,12 @@ async fn start_wfd_and_wait_adapter_with_mode(
             }
         }
         adapter_info.is_up = latest.is_up;
+    }
+    if !adapter_info.has_routable_ipv4() {
+        warn!(
+            ipv4s = ?adapter_info.ipv4_addrs,
+            "[WIFI] SoftAP still has no routable IPv4; the phone may fail to obtain a DHCP lease"
+        );
     }
     debug!(adapters = ?summarize_adapters(&after_adapters), "[WIFI] Adapter snapshot after Start()");
     debug!(?wlan_events, "[WIFI] WLAN-AutoConfig events after Start()");
@@ -246,24 +333,20 @@ fn random_mishare_session_ids() -> (u16, u16, u16) {
 }
 
 fn mishare_port_from_env() -> u16 {
-    std::env::var("ZENSHARE_MISHARE_PORT")
-        .ok()
+    zenshare_mta::runtime_env::get("ZENSHARE_MISHARE_PORT")
         .and_then(|v| v.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(MISHARE_HTTPS_PORT)
 }
 
 fn mishare_channel_from_env() -> u8 {
-    std::env::var("ZENSHARE_MISHARE_CHANNEL")
-        .ok()
+    zenshare_mta::runtime_env::get("ZENSHARE_MISHARE_CHANNEL")
         .and_then(|v| v.trim().parse::<u8>().ok())
         .unwrap_or(0)
 }
 
 fn mishare_version_from_env() -> XiaomiMiShareVersion {
-    if std::env::var("ZENSHARE_MISHARE_V2")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-    {
+    if zenshare_mta::runtime_env::is_enabled("ZENSHARE_MISHARE_V2") {
         XiaomiMiShareVersion::V2WifiP2p
     } else {
         XiaomiMiShareVersion::V1SoftAp
@@ -305,23 +388,9 @@ async fn run_send_xiaomi_mishare(
     let https_port = mishare_port_from_env();
 
     let _ = events_tx.send(TransferEvent::Phase(TransferPhase::StartingWifiDirect));
-    let (wfd_ap, adapter_info) =
-        start_wfd_and_wait_adapter_with_mode(&ssid, &psk, WfdStartMode::LegacyCustom).await?;
-
-    info!(
-        peer = %peer.name,
-        phone_id = format_args!("{target_phone_id:04x}"),
-        pc_id = format_args!("{pc_device_id:04x}"),
-        task_id = format_args!("{task_id:04x}"),
-        ?version,
-        channel,
-        %ssid,
-        https_port,
-        ipv4s = ?adapter_info.ipv4_addrs,
-        "[MISHARE] SoftAP ready, binding HTTPS /api/1.0/* server"
-    );
-
     let file_count = items.len();
+    // Reserve port 9999 before touching Wi-Fi Direct: a conflict with
+    // micont_service should fail fast instead of leaving a half-created SoftAP.
     let (server, mut outcome_rx) = XiaomiMiShareServer::bind_any(
         https_port,
         target_phone_id.to_string(),
@@ -330,6 +399,56 @@ async fn run_send_xiaomi_mishare(
         cancel.clone(),
         events_tx.clone(),
     )?;
+    let wfd_mode = crate::windows_wfd::wfd_start_mode_from_env();
+    let (wfd_ap, adapter_info) =
+        start_wfd_and_wait_adapter_with_mode(&ssid, &psk, wfd_mode).await?;
+    let (actual_ssid, actual_psk) = wfd_ap.active_credentials();
+    let (hotspot_ssid, hotspot_psk) =
+        resolve_hotspot_credentials(&ssid, &psk, actual_ssid, actual_psk);
+    if version == XiaomiMiShareVersion::V1SoftAp {
+        if hotspot_ssid != ssid {
+            warn!(
+                requested_ssid = %ssid,
+                actual_ssid = %hotspot_ssid,
+                "[MISHARE] Windows SoftAP SSID differs from the MiShare-derived value; phone auto-join will fail, QR advertises the actual SSID"
+            );
+        }
+        if hotspot_psk != psk {
+            warn!(
+                requested_psk_len = psk.len(),
+                actual_psk_len = hotspot_psk.len(),
+                "[MISHARE] Windows SoftAP passphrase differs from the MiShare-derived value; phone auto-join will fail, QR advertises the actual passphrase"
+            );
+        }
+    }
+
+    info!(
+        peer = %peer.name,
+        phone_id = format_args!("{target_phone_id:04x}"),
+        pc_id = format_args!("{pc_device_id:04x}"),
+        task_id = format_args!("{task_id:04x}"),
+        ?version,
+        ?wfd_mode,
+        channel,
+        %hotspot_ssid,
+        https_port = server.port(),
+        ipv4s = ?adapter_info.ipv4_addrs,
+        "[MISHARE] SoftAP ready and HTTPS /api/1.0/* server listening"
+    );
+
+    // Emit the QR only once both the hotspot and the HTTPS server are ready: an
+    // earlier event would show credentials for a transfer that is already dying.
+    if version == XiaomiMiShareVersion::V1SoftAp {
+        info!(
+            ssid = %hotspot_ssid,
+            port = server.port(),
+            "[MISHARE] v1 hotspot QR credentials available"
+        );
+        let _ = events_tx.send(TransferEvent::Hotspot {
+            ssid: hotspot_ssid.clone(),
+            psk: hotspot_psk.clone(),
+        });
+    }
 
     if cancel.is_cancelled() {
         server.shutdown();
@@ -361,7 +480,8 @@ async fn run_send_xiaomi_mishare(
 
     let mut accepted_ble = false;
     let mut connected_http = false;
-    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let (accept_timeout, connect_timeout) = mishare_wait_timeouts(version);
+    let mut deadline = tokio::time::Instant::now() + accept_timeout;
     let mut poll_tick = tokio::time::interval(Duration::from_millis(150));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -388,7 +508,7 @@ async fn run_send_xiaomi_mishare(
                             )));
                         }
                         accepted_ble = true;
-                        deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                        deadline = tokio::time::Instant::now() + connect_timeout;
                         let _ = events_tx.send(TransferEvent::Phase(TransferPhase::WaitingPeerConnect));
                         info!(
                             phone_id = format_args!("{:04x}", resp.phone_device_id),
@@ -417,17 +537,23 @@ async fn run_send_xiaomi_mishare(
                     adv_guard.take();
                     send_xiaomi_cancel_burst(pc_device_id, target_phone_id, task_id).await;
                     let timeout_msg = if accepted_ble {
-                        "对方已同意接收，但未能连入电脑热点或端口 9999"
+                        format!(
+                            "对方已同意接收，但在 {} 秒内未能连入电脑热点（可让手机扫描活动卡片上的 Wi-Fi 二维码后重试）",
+                            connect_timeout.as_secs()
+                        )
                     } else {
-                        "等待对方在小米手机系统弹窗点击「接收」超时"
+                        format!(
+                            "等待对方在小米互传通知点击「接收」超时（{} 秒）；可让手机扫描活动卡片上的 Wi-Fi 二维码加入热点，再回到通知点「接收」",
+                            accept_timeout.as_secs()
+                        )
                     };
                     break Err(diagnose_ws_timeout(
-                        timeout_msg,
+                        &timeout_msg,
                         &adapter_info,
                         &wfd_ap,
                         server.port(),
                         &peer.key,
-                        &ssid,
+                        &hotspot_ssid,
                     ).await);
                 }
             }
@@ -447,6 +573,30 @@ async fn run_send_xiaomi_mishare(
     })
 }
 
+/// Which wire protocol a discovered peer should be sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendPath {
+    /// Xiaomi peers take the native `0x038F` flow, everything else takes MTA.
+    Auto,
+    /// Force the generic MTA flow (`0x3331` + GATT + P2P + WSS) even for Xiaomi peers.
+    PureMta,
+    /// Force the native Xiaomi MiShare flow; fails when the peer has no `0x038F` device id.
+    XiaomiOnly,
+}
+
+/// Runtime switch selecting the PC → phone send path (`auto` / `mta` / `mishare`).
+const SEND_PATH_ENV: &str = "ZENSHARE_SEND_PATH";
+
+fn send_path_from_env() -> SendPath {
+    let raw = runtime_env::get(SEND_PATH_ENV);
+    let normalized = raw.as_deref().map(str::trim).map(str::to_ascii_lowercase);
+    match normalized.as_deref() {
+        Some("mta" | "pure-mta" | "pure_mta") => SendPath::PureMta,
+        Some("mishare" | "mi-share" | "mi_share" | "xiaomi") => SendPath::XiaomiOnly,
+        _ => SendPath::Auto,
+    }
+}
+
 async fn run_send_files(
     local_device_name: String,
     peer: LivePeer,
@@ -454,7 +604,27 @@ async fn run_send_files(
     cancel: TransferCancelToken,
     events_tx: mpsc::UnboundedSender<TransferEvent>,
 ) -> Result<TransferOutcomeInfo, TransferError> {
-    if let Some(target_phone_id) = peer.xiaomi_device_id {
+    let path = send_path_from_env();
+    let xiaomi_target = match path {
+        SendPath::PureMta => None,
+        SendPath::Auto => peer.xiaomi_device_id,
+        SendPath::XiaomiOnly => Some(peer.xiaomi_device_id.ok_or_else(|| {
+            TransferError::Ble(
+                "ZENSHARE_SEND_PATH=mishare 需要 0x038F 设备号，请改选 mishare:* 设备条目"
+                    .to_owned(),
+            )
+        })?),
+    };
+
+    debug!(
+        ?path,
+        xiaomi_device_id = ?peer.xiaomi_device_id,
+        peer = %peer.name,
+        ble = ?peer.ble_address,
+        "[SEND] protocol path selected"
+    );
+
+    if let Some(target_phone_id) = xiaomi_target {
         return run_send_xiaomi_mishare(
             local_device_name,
             peer,
@@ -467,6 +637,46 @@ async fn run_send_files(
     }
 
     run_send_generic_mta(local_device_name, peer, paths, cancel, events_tx).await
+}
+
+/// Resolve the `(ssid, psk)` that will travel inside `P2pInfo`.
+async fn resolve_go_credentials(
+    wfd_ap: &WinRtWifiDirectAp,
+    omit_ssid_psk: bool,
+) -> Result<(String, String), TransferError> {
+    if !omit_ssid_psk {
+        let (ssid, psk) = wfd_ap.active_credentials();
+        return Ok((ssid.to_owned(), psk.to_owned()));
+    }
+    // `p2p-mac` lets Windows generate the GO SSID/PSK; MTA must still send them to the phone,
+    // so read the real values back from the group-owner profile (driver-dependent).
+    let creds = tokio::task::spawn_blocking(read_wfd_group_owner_credentials)
+        .await
+        .map_err(|e| TransferError::WifiDirect(format!("读取 P2P GO 凭据任务失败: {e}")))?;
+    creds.map_err(|e| TransferError::WifiDirect(format!("无法读取 P2P GO 凭据: {e}")))
+}
+
+/// MTA carries Wi-Fi credentials inside `P2pInfo`. The SoftAP arm needs real credentials, while
+/// the pure-P2P arm may deliberately omit them and rely on the GO's P2P device MAC (WPS group
+/// formation) — opt-in only, because phone-side support is unverified.
+fn ensure_mta_credentials(
+    omit_ssid_psk: bool,
+    ssid: &str,
+    psk: &str,
+    allow_empty: bool,
+) -> Result<(), TransferError> {
+    if allow_empty {
+        return Ok(());
+    }
+    if omit_ssid_psk || ssid.is_empty() || psk.is_empty() {
+        return Err(TransferError::WifiDirect(
+            "当前 Wi-Fi Direct 模式不提供 SSID/PSK，而 MTA 的 P2pInfo 必须携带真实凭据；\
+             请改用 ZENSHARE_WFD_MODE=legacy-custom，或设置 \
+             ZENSHARE_MTA_ALLOW_EMPTY_CREDS=1 试验 P2P MAC 组网"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 async fn run_send_generic_mta(
@@ -497,14 +707,17 @@ async fn run_send_generic_mta(
     let (wfd_ap, adapter_info) = start_wfd_and_wait_adapter(&ssid, &psk).await?;
     let wfd_mode = wfd_ap.mode();
     let omit_ssid_psk = wfd_ap.should_omit_ssid_psk();
-    let (actual_ssid, actual_psk) = if omit_ssid_psk {
-        (String::new(), String::new())
-    } else {
-        let (s, p) = wfd_ap.active_credentials();
-        (s.to_owned(), p.to_owned())
-    };
+    let (actual_ssid, actual_psk) = resolve_go_credentials(&wfd_ap, omit_ssid_psk).await?;
 
     let (mac_mode, local_mac) = select_local_mac(&adapter_info);
+    let allow_empty_creds = runtime_env::is_enabled("ZENSHARE_MTA_ALLOW_EMPTY_CREDS");
+    ensure_mta_credentials(omit_ssid_psk, &actual_ssid, &actual_psk, allow_empty_creds)?;
+    if allow_empty_creds && (actual_ssid.is_empty() || actual_psk.is_empty()) {
+        warn!(
+            go_p2p_mac = %local_mac,
+            "[MTA] P2pInfo 将携带空 SSID/PSK，仅保留 GO 的 P2P MAC；这是未验证的 P2P MAC 组网实验"
+        );
+    }
     info!(
         ?wfd_mode,
         omit_ssid_psk,
@@ -722,6 +935,7 @@ fn spawn_rx_progress_forwarder(
                         total_bytes: 0,
                     });
                 }
+                TransferEvent::Hotspot { .. } => {}
                 TransferEvent::Progress {
                     bytes_sent,
                     total_bytes,
@@ -910,5 +1124,92 @@ mod tests {
             select_local_mac_with_mode(&only_bssid, None),
             ("bssid-fallback", "b2:a4:60:33:6d:dc".to_owned())
         );
+    }
+
+    #[test]
+    fn v1_waits_longer_than_v2_for_human_actions() {
+        let (v1_accept, v1_connect) = mishare_wait_timeouts(XiaomiMiShareVersion::V1SoftAp);
+        let (v2_accept, v2_connect) = mishare_wait_timeouts(XiaomiMiShareVersion::V2WifiP2p);
+        assert!(v1_accept > v2_accept);
+        assert!(v1_connect > v2_connect);
+        assert_eq!(v1_accept, Duration::from_secs(120));
+        assert_eq!(v1_connect, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn hotspot_credentials_prefer_os_confirmed_values() {
+        assert_eq!(
+            resolve_hotspot_credentials(
+                "ap_mishare_1234",
+                "derived1",
+                "ap_mishare_1234",
+                "derived1"
+            ),
+            ("ap_mishare_1234".to_owned(), "derived1".to_owned())
+        );
+        assert_eq!(
+            resolve_hotspot_credentials(
+                "ap_mishare_1234",
+                "derived1",
+                "ap_mishare_9999",
+                "actual22"
+            ),
+            ("ap_mishare_9999".to_owned(), "actual22".to_owned())
+        );
+        // Drivers that do not echo credentials fall back to the derived values.
+        assert_eq!(
+            resolve_hotspot_credentials("ap_mishare_1234", "derived1", "", ""),
+            ("ap_mishare_1234".to_owned(), "derived1".to_owned())
+        );
+    }
+
+    #[test]
+    fn mta_send_requires_real_hotspot_credentials() {
+        assert!(ensure_mta_credentials(false, "DIRECT-AB-123456", "Passw0rd", false).is_ok());
+        assert!(matches!(
+            ensure_mta_credentials(true, "DIRECT-AB-123456", "Passw0rd", false),
+            Err(TransferError::WifiDirect(_))
+        ));
+        assert!(matches!(
+            ensure_mta_credentials(false, "", "Passw0rd", false),
+            Err(TransferError::WifiDirect(_))
+        ));
+        assert!(matches!(
+            ensure_mta_credentials(false, "DIRECT-AB-123456", "", false),
+            Err(TransferError::WifiDirect(_))
+        ));
+        // The P2P-MAC experiment explicitly opts out of the credential requirement.
+        assert!(ensure_mta_credentials(true, "", "", true).is_ok());
+    }
+
+    #[test]
+    fn send_path_override_parses_and_clears() {
+        assert_eq!(send_path_from_env(), SendPath::Auto);
+
+        runtime_env::set(SEND_PATH_ENV, Some("  Pure-MTA  ".to_owned())).expect("set mta");
+        assert_eq!(send_path_from_env(), SendPath::PureMta);
+
+        runtime_env::set(SEND_PATH_ENV, Some("MiShare".to_owned())).expect("set mishare");
+        assert_eq!(send_path_from_env(), SendPath::XiaomiOnly);
+
+        runtime_env::set(SEND_PATH_ENV, Some("auto".to_owned())).expect("set auto");
+        assert_eq!(send_path_from_env(), SendPath::Auto);
+
+        runtime_env::set(SEND_PATH_ENV, Some("unknown".to_owned())).expect("set unknown");
+        assert_eq!(send_path_from_env(), SendPath::Auto);
+
+        runtime_env::set(SEND_PATH_ENV, None).expect("clear");
+        assert_eq!(send_path_from_env(), SendPath::Auto);
+    }
+
+    #[test]
+    fn publisher_retry_only_when_a_stale_adapter_existed() {
+        let aborted = TransferError::WifiDirect("aborted".to_owned());
+        assert!(should_retry_publisher_start(true, &aborted));
+        assert!(!should_retry_publisher_start(false, &aborted));
+        assert!(!should_retry_publisher_start(
+            true,
+            &TransferError::Cancelled
+        ));
     }
 }

@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::{debug, info, warn};
 use zenshare_mta::TransferPhase;
 use zenshare_mta::archive::{ArchiveError, ExtractedFile, extract_mta_zip_archive};
@@ -338,7 +340,6 @@ async fn open_download_response(
             hyper::header::HOST,
             format!("{}:{}", req_cfg.host, req_cfg.port),
         )
-        .header(hyper::header::CONNECTION, "close")
         .body(Empty::<Bytes>::new())
         .map_err(|e| TransferError::Server(format!("build HTTP GET failed: {e}")))?;
 
@@ -367,7 +368,7 @@ async fn download_zip_to_file<S>(
     ws: &mut WebSocketStream<S>,
     cancel: &TransferCancelToken,
     events_tx: &mpsc::UnboundedSender<TransferEvent>,
-) -> Result<u64, TransferError>
+) -> Result<(u64, tokio::task::JoinHandle<()>), TransferError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -436,8 +437,9 @@ where
         .await
         .map_err(|e| TransferError::Server(format!("flush temp zip failed: {e}")))?;
     drop(file);
-    conn_task.abort();
-    Ok(received)
+    // Keep the download socket alive until the caller finishes the WebSocket session:
+    // MIUI treats an early body-side close as a remote cancel (error 127).
+    Ok((received, conn_task))
 }
 
 async fn extract_zip_blocking(
@@ -454,6 +456,43 @@ async fn extract_zip_blocking(
         ArchiveError::Cancelled => TransferError::Cancelled,
         other => TransferError::Server(format!("extract archive failed: {other}")),
     })
+}
+
+/// Drain the frames a MIUI sender emits after `status`, acknowledging any `action` frame, then
+/// close politely. Unacknowledged post-transfer actions make MIUI report a remote cancel (127).
+async fn close_session_after_status<S>(ws: &mut WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Err(_) | Ok(None) => break,
+            Ok(Some(Err(_) | Ok(Message::Close(_)))) => return,
+            Ok(Some(Ok(Message::Text(text)))) => {
+                debug!(frame = %text, "[WS-RX] frame after status");
+                if let Some(msg) = WsMessage::parse(&text)
+                    && msg.msg_type == "action"
+                {
+                    let ack = msg.make_ack(None);
+                    let _ = send_ws_text(ws, &ack).await;
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+
+    let _ = ws
+        .close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "ok".into(),
+        }))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_millis(400), ws.next()).await;
 }
 
 /// Connect to an MTA sender over WSS + HTTPS, prompt/auto-accept the offer, stream `/download`,
@@ -545,7 +584,14 @@ where
         zip_dest: &temp_zip,
         expected_total_bytes: offer.total_bytes,
     };
-    let downloaded_zip_bytes = download_zip_to_file(&dl_req, &mut ws, &cancel, &events_tx).await?;
+    let (downloaded_zip_bytes, http_conn) =
+        download_zip_to_file(&dl_req, &mut ws, &cancel, &events_tx).await?;
+
+    // Report success before unpacking: MIUI cancels the task (~127) if `status` does not
+    // arrive within ~100ms of its own `onFinish`, and extraction can easily exceed that.
+    let ok_msg = protocol.send_ok();
+    let _ = send_ws_text(&mut ws, &ok_msg).await;
+
     info!(downloaded_zip_bytes, temp_zip = %temp_zip.display(), "[HTTP-RX] Extracting ZIP");
 
     let saved_files = extract_zip_blocking(temp_zip, save_dir, cancel.clone()).await?;
@@ -558,10 +604,8 @@ where
         total_bytes: final_total,
     });
 
-    let ok_msg = protocol.send_ok();
-    let _ = send_ws_text(&mut ws, &ok_msg).await;
-    let _ = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-    let _ = ws.close(None).await;
+    close_session_after_status(&mut ws).await;
+    http_conn.abort();
 
     info!(
         files = saved_files.len(),

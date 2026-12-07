@@ -65,7 +65,15 @@ impl TransferCancelToken {
 #[derive(Debug, Clone)]
 pub enum TransferEvent {
     Phase(TransferPhase),
-    Progress { bytes_sent: u64, total_bytes: u64 },
+    Progress {
+        bytes_sent: u64,
+        total_bytes: u64,
+    },
+    /// v1 SoftAP credentials, emitted once the hotspot is ready and before peer accept.
+    Hotspot {
+        ssid: String,
+        psk: String,
+    },
 }
 
 /// Terminal metadata from a completed transfer (used to update device memory).

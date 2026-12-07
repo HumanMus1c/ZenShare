@@ -147,11 +147,11 @@ fn default_host_device_name() -> String {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return format!("{trimmed} (PC)");
+                return trimmed.to_owned();
             }
         }
     }
-    "ZenShare PC".to_owned()
+    "ZenShare".to_owned()
 }
 
 /// Errors loading or persisting `config.toml`.

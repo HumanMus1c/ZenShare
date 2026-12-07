@@ -27,32 +27,41 @@ use zenshare_mta::models::{DeviceInfo, P2pInfo};
 
 use crate::windows_ble::{read_ibuffer, uuid_to_guid, write_ibuffer};
 
+fn probe_bluetooth_peripheral_blocking() -> (bool, Option<String>) {
+    let Ok(op) = BluetoothAdapter::GetDefaultAsync() else {
+        return (false, Some("无法查询系统蓝牙适配器".to_owned()));
+    };
+    let Ok(adapter) = op.join() else {
+        return (false, Some("未检测到可用蓝牙适配器".to_owned()));
+    };
+    if adapter.IsLowEnergySupported() != Ok(true) {
+        return (
+            false,
+            Some("当前蓝牙适配器不支持低功耗蓝牙 (BLE)".to_owned()),
+        );
+    }
+    match adapter.IsPeripheralRoleSupported() {
+        Ok(true) => (true, None),
+        Ok(false) => (
+            false,
+            Some(
+                "当前蓝牙适配器驱动不支持 BLE 外围广播模式 (Peripheral Role)，无法被手机端发现接收"
+                    .to_owned(),
+            ),
+        ),
+        Err(e) => (false, Some(format!("查询 BLE Peripheral 能力失败: {e}"))),
+    }
+}
+
 /// Probe whether the default Bluetooth adapter supports BLE Peripheral Role (needed to receive from phones).
 pub async fn probe_bluetooth_peripheral() -> (bool, Option<String>) {
-    tokio::task::spawn_blocking(|| {
-        let Ok(op) = BluetoothAdapter::GetDefaultAsync() else {
-            return (false, Some("无法查询系统蓝牙适配器".to_owned()));
-        };
-        let Ok(adapter) = op.join() else {
-            return (false, Some("未检测到可用蓝牙适配器".to_owned()));
-        };
-        if adapter.IsLowEnergySupported() != Ok(true) {
-            return (
-                false,
-                Some("当前蓝牙适配器不支持低功耗蓝牙 (BLE)".to_owned()),
-            );
-        }
-        match adapter.IsPeripheralRoleSupported() {
-            Ok(true) => (true, None),
-            Ok(false) => (
-                false,
-                Some("当前蓝牙适配器驱动不支持 BLE 外围广播模式 (Peripheral Role)，无法被手机端发现接收".to_owned()),
-            ),
-            Err(e) => (false, Some(format!("查询 BLE Peripheral 能力失败: {e}"))),
-        }
-    })
-    .await
-    .unwrap_or_else(|e| (false, Some(format!("蓝牙外围能力探测异常: {e}"))))
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(probe_bluetooth_peripheral_blocking)
+            .await
+            .unwrap_or_else(|e| (false, Some(format!("蓝牙外围能力探测异常: {e}"))))
+    } else {
+        probe_bluetooth_peripheral_blocking()
+    }
 }
 
 struct AdvertisedProvider {
@@ -327,12 +336,16 @@ fn start_service_data_provider(
     label: &'static str,
     uuid: uuid::Uuid,
     service_data: &[u8],
+    discoverable: bool,
 ) -> Result<AdvertisedProvider, String> {
     let prov = attach_status_logger(label, create_provider_blocking(label, uuid)?);
     let params = GattServiceProviderAdvertisingParameters::new()
         .map_err(|e| format!("AdvParams({label}): {e}"))?;
     let _ = params.SetIsConnectable(true);
-    let _ = params.SetIsDiscoverable(false);
+    // NOTE: WinRT reports `StartedWithoutAllData` for these payloads and the phone never
+    // receives the 27-byte `0xFFFF` name block, so the peer shows as an unnamed PC. Only a
+    // raw `BluetoothLEAdvertisementPublisher` could carry a Local Name instead.
+    let _ = params.SetIsDiscoverable(discoverable);
     params
         .SetServiceData(&write_ibuffer(service_data)?)
         .map_err(|e| format!("SetServiceData({label}): {e}"))?;
@@ -367,6 +380,7 @@ pub async fn start_ble_receiver(
         let adv3331_params = GattServiceProviderAdvertisingParameters::new()
             .map_err(|e| format!("AdvParams(3331): {e}"))?;
         let _ = adv3331_params.SetIsConnectable(true);
+        // MTA scanners look for this UUID, so it must stay discoverable.
         let _ = adv3331_params.SetIsDiscoverable(true);
         adv3331
             .provider
@@ -379,6 +393,7 @@ pub async fn start_ble_receiver(
             "0x01FF",
             bluetooth_base_uuid128(brand_uuid16),
             &brand_bytes,
+            false,
         )?;
 
         let sr_bytes = build_scan_response_data(sender_id, &local_device_name, prefer_5ghz);
@@ -386,6 +401,7 @@ pub async fn start_ble_receiver(
             "0xFFFF",
             bluetooth_base_uuid128(SCAN_RESPONSE_SERVICE_DATA_UUID16),
             &sr_bytes,
+            false,
         )?;
 
         info!(

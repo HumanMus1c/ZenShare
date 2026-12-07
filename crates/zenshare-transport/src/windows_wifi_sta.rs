@@ -26,25 +26,25 @@ use windows::Win32::NetworkManagement::WiFi::{
     DOT11_AUTH_ALGORITHM, DOT11_CIPHER_ALGORITHM, DOT11_SSID, L2_NOTIFICATION_DATA,
     WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_NOTIFICATION_DATA,
     WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE,
-    WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE, WLAN_PROFILE_USER,
-    WLAN_RADIO_STATE, WLAN_REASON_CODE_DRIVER_DISCONNECTED, WLAN_REASON_CODE_KEY_MISMATCH,
-    WLAN_REASON_CODE_MSMSEC_AUTH_START_TIMEOUT, WLAN_REASON_CODE_MSMSEC_G1_MISSING_KEY_DATA,
-    WLAN_REASON_CODE_MSMSEC_KEY_START_TIMEOUT, WLAN_REASON_CODE_MSMSEC_NO_PAIRWISE_KEY,
-    WLAN_REASON_CODE_MSMSEC_PR_IE_MATCHING, WLAN_REASON_CODE_NETWORK_NOT_AVAILABLE,
-    WLAN_REASON_CODE_NETWORK_NOT_COMPATIBLE, WLAN_REASON_CODE_ROAMING_FAILURE,
-    WLAN_REASON_CODE_SECURITY_TIMEOUT, WLAN_REASON_CODE_SUCCESS, WLAN_REASON_CODE_USER_CANCELLED,
-    WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect, WlanEnumInterfaces,
-    WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanQueryInterface,
-    WlanRegisterNotification, WlanScan, WlanSetProfile, dot11_BSS_type_infrastructure,
-    dot11_radio_state_off, dot11_radio_state_on, wlan_connection_mode_profile,
-    wlan_interface_state_connected, wlan_interface_state_not_ready,
+    WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE, WLAN_PROFILE_GET_PLAINTEXT_KEY,
+    WLAN_PROFILE_USER, WLAN_RADIO_STATE, WLAN_REASON_CODE_DRIVER_DISCONNECTED,
+    WLAN_REASON_CODE_KEY_MISMATCH, WLAN_REASON_CODE_MSMSEC_AUTH_START_TIMEOUT,
+    WLAN_REASON_CODE_MSMSEC_G1_MISSING_KEY_DATA, WLAN_REASON_CODE_MSMSEC_KEY_START_TIMEOUT,
+    WLAN_REASON_CODE_MSMSEC_NO_PAIRWISE_KEY, WLAN_REASON_CODE_MSMSEC_PR_IE_MATCHING,
+    WLAN_REASON_CODE_NETWORK_NOT_AVAILABLE, WLAN_REASON_CODE_NETWORK_NOT_COMPATIBLE,
+    WLAN_REASON_CODE_ROAMING_FAILURE, WLAN_REASON_CODE_SECURITY_TIMEOUT, WLAN_REASON_CODE_SUCCESS,
+    WLAN_REASON_CODE_USER_CANCELLED, WlanCloseHandle, WlanConnect, WlanDeleteProfile,
+    WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
+    WlanGetProfile, WlanOpenHandle, WlanQueryInterface, WlanRegisterNotification, WlanScan,
+    WlanSetProfile, dot11_BSS_type_infrastructure, dot11_radio_state_off, dot11_radio_state_on,
+    wlan_connection_mode_profile, wlan_interface_state_connected, wlan_interface_state_not_ready,
     wlan_intf_opcode_current_connection, wlan_intf_opcode_radio_state,
     wlan_notification_acm_connection_attempt_fail, wlan_notification_acm_connection_complete,
     wlan_notification_acm_connection_start, wlan_notification_acm_scan_complete,
     wlan_notification_acm_scan_fail, wlan_notification_acm_scan_list_refresh,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_IN};
-use windows_core::{GUID, HSTRING, PCWSTR};
+use windows_core::{GUID, HSTRING, PCWSTR, PWSTR};
 
 use crate::adapter::TransferError;
 use crate::windows_wfd::query_recent_wlan_autoconfig_events;
@@ -508,6 +508,121 @@ fn select_wlan_interface(
     };
 
     result.ok_or_else(|| TransferError::WifiDirect("未检测到可用的 Wi-Fi 无线网卡".to_owned()))
+}
+
+/// Read the OS-generated Wi-Fi Direct group-owner `(ssid, passphrase)`.
+///
+/// When the publisher runs without `LegacySettings` (`p2p-mac`), Windows invents both the GO
+/// SSID and the key itself. MTA still has to hand real credentials to the phone through GATT,
+/// so they are read back from the `WFD_GROUP_OWNER_PROFILE` profile that the OS writes.
+pub fn read_wfd_group_owner_credentials() -> Result<(String, String), String> {
+    let handle = WlanClientHandle::open().map_err(|e| e.to_string())?;
+    let mut list_ptr = std::ptr::null_mut::<WLAN_INTERFACE_INFO_LIST>();
+    // SAFETY: `list_ptr` receives an OS-allocated list, freed by `WlanFreeMemory` below.
+    let code = unsafe { WlanEnumInterfaces(handle.as_raw(), None, &raw mut list_ptr) };
+    if code != ERROR_SUCCESS.0 || list_ptr.is_null() {
+        return Err(format!("WlanEnumInterfaces 失败 (win32={code})"));
+    }
+    let interfaces: Vec<(GUID, String)> = {
+        // SAFETY: `list_ptr` is non-null with `dwNumberOfItems` entries; freed before returning.
+        unsafe {
+            let list = &*list_ptr;
+            let entries = std::slice::from_raw_parts(
+                list.InterfaceInfo.as_ptr(),
+                list.dwNumberOfItems as usize,
+            );
+            let collected = entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.InterfaceGuid,
+                        utf16_slice_to_string(&e.strInterfaceDescription),
+                    )
+                })
+                .collect();
+            WlanFreeMemory(list_ptr.cast());
+            collected
+        }
+    };
+
+    let is_wfd = |desc: &str| desc.to_ascii_lowercase().contains("wi-fi direct");
+    let ordered = interfaces
+        .iter()
+        .filter(|(_, desc)| is_wfd(desc))
+        .chain(interfaces.iter().filter(|(_, desc)| !is_wfd(desc)));
+
+    let mut failures = Vec::new();
+    for (guid, desc) in ordered {
+        let attempt = read_wfd_profile_text(handle.as_raw(), guid).and_then(|xml| {
+            parse_profile_credentials(&xml)
+                .ok_or_else(|| "profile 缺少 SSID 或 keyMaterial".to_owned())
+        });
+        match attempt {
+            Ok((ssid, psk)) => {
+                info!(
+                    %ssid,
+                    psk_len = psk.chars().count(),
+                    %desc,
+                    "[WFD] Read OS-generated group-owner credentials"
+                );
+                return Ok((ssid, psk));
+            }
+            Err(err) => failures.push(format!("{desc}: {err}")),
+        }
+    }
+
+    Err(format!(
+        "未找到可用的 WFD_GROUP_OWNER_PROFILE ({})",
+        failures.join("; ")
+    ))
+}
+
+fn read_wfd_profile_text(handle: HANDLE, iface: &GUID) -> Result<String, String> {
+    const PROFILE: &str = "WFD_GROUP_OWNER_PROFILE";
+    let profile = HSTRING::from(PROFILE);
+    let mut xml = PWSTR::null();
+    let mut flags = WLAN_PROFILE_GET_PLAINTEXT_KEY;
+    let mut granted = 0u32;
+    // SAFETY: output pointers point to locals; the returned buffer is freed via `WlanFreeMemory`.
+    let code = unsafe {
+        WlanGetProfile(
+            handle,
+            iface,
+            &profile,
+            None,
+            &raw mut xml,
+            Some(&raw mut flags),
+            Some(&raw mut granted),
+        )
+    };
+    if code != ERROR_SUCCESS.0 || xml.is_null() {
+        return Err(format!("WlanGetProfile({PROFILE}) win32={code}"));
+    }
+    // SAFETY: `xml` is a NUL-terminated string owned by wlanapi until `WlanFreeMemory`.
+    let text = unsafe { xml.to_string() };
+    // SAFETY: buffer came from WlanGetProfile and is freed exactly once.
+    unsafe { WlanFreeMemory(xml.0.cast()) };
+    text.map_err(|e| format!("profile XML 解码失败: {e}"))
+}
+
+/// Extract `(ssid, keyMaterial)` from a `WLANProfile` XML document.
+fn parse_profile_credentials(xml: &str) -> Option<(String, String)> {
+    let ssid_block = xml.split("<SSID>").nth(1)?;
+    let ssid = tag_text(ssid_block, "name")?;
+    let psk = tag_text(xml, "keyMaterial")?;
+    if ssid.is_empty() || psk.is_empty() {
+        return None;
+    }
+    Some((ssid, psk))
+}
+
+fn tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    Some(rest[..end].trim().to_owned())
 }
 
 fn check_wlan_radio_state(handle: HANDLE, iface: &GUID) -> Result<(), TransferError> {
@@ -1320,6 +1435,42 @@ mod tests {
         assert!(open.contains("<encryption>none</encryption>"));
         assert!(!open.contains("<sharedKey>"));
         assert!(open.contains("<nonBroadcast>true</nonBroadcast>"));
+    }
+
+    #[test]
+    fn parses_wfd_group_owner_profile_credentials() {
+        let xml = r#"<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <name>WFD_GROUP_OWNER_PROFILE</name>
+  <SSIDConfig>
+    <SSID>
+      <name>DIRECT-WIHUMANMUSICmsGI</name>
+    </SSID>
+  </SSIDConfig>
+  <connectionType>ESS</connectionType>
+  <security>
+    <authEncryption>
+      <authentication>WPA2PSK</authentication>
+      <encryption>AES</encryption>
+    </authEncryption>
+    <sharedKey>
+      <keyType>passPhrase</keyType>
+      <protected>false</protected>
+      <keyMaterial>h3TLCftq</keyMaterial>
+    </sharedKey>
+  </security>
+</WLANProfile>"#;
+        assert_eq!(
+            parse_profile_credentials(xml),
+            Some(("DIRECT-WIHUMANMUSICmsGI".to_owned(), "h3TLCftq".to_owned()))
+        );
+        assert_eq!(parse_profile_credentials("<WLANProfile/>"), None);
+        assert_eq!(
+            parse_profile_credentials(
+                "<WLANProfile><SSID><name>DIRECT-X</name></SSID></WLANProfile>"
+            ),
+            None
+        );
     }
 
     #[test]

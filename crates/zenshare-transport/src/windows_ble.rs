@@ -32,7 +32,8 @@ use zenshare_mta::constants::{
 use zenshare_mta::crypto::BleSecurity;
 use zenshare_mta::models::{DeviceInfo, P2pInfo};
 use zenshare_mta::xiaomi_mishare::{
-    MISHARE_COMPANY_ID, XiaomiMiShareEvent, XiaomiMiShareResponse, parse_manufacturer_payload,
+    MISHARE_COMPANY_ID, XiaomiMiShareEvent, XiaomiMiShareResponse, diagnose_manufacturer_payload,
+    parse_manufacturer_payload,
 };
 use zenshare_mta::{OemBrand, ProtocolKind};
 
@@ -179,26 +180,35 @@ pub(crate) fn write_ibuffer(data: &[u8]) -> Result<IBuffer, String> {
         .map_err(|e| format!("DetachBuffer: {e}"))
 }
 
+fn probe_bluetooth_radio_blocking() -> (bool, Option<String>) {
+    let Ok(op) = BluetoothAdapter::GetDefaultAsync() else {
+        return (false, Some("无法查询系统蓝牙适配器".to_owned()));
+    };
+    match op.join() {
+        Ok(adapter) => match adapter.IsLowEnergySupported() {
+            Ok(true) => (true, None),
+            Ok(false) => (
+                false,
+                Some("当前蓝牙适配器不支持低功耗蓝牙 (BLE)".to_owned()),
+            ),
+            Err(e) => (false, Some(format!("读取 BLE 能力失败: {e}"))),
+        },
+        Err(e) => (false, Some(format!("未检测到可用蓝牙适配器 ({e})"))),
+    }
+}
+
 /// Probe whether the local host has a BLE-capable Bluetooth adapter.
+///
+/// `spawn_blocking` requires a Tokio reactor; callers outside one (for example GPUI's executor)
+/// would otherwise panic with "there is no reactor running" and abort the process.
 pub async fn probe_bluetooth_radio() -> (bool, Option<String>) {
-    tokio::task::spawn_blocking(|| {
-        let Ok(op) = BluetoothAdapter::GetDefaultAsync() else {
-            return (false, Some("无法查询系统蓝牙适配器".to_owned()));
-        };
-        match op.join() {
-            Ok(adapter) => match adapter.IsLowEnergySupported() {
-                Ok(true) => (true, None),
-                Ok(false) => (
-                    false,
-                    Some("当前蓝牙适配器不支持低功耗蓝牙 (BLE)".to_owned()),
-                ),
-                Err(e) => (false, Some(format!("读取 BLE 能力失败: {e}"))),
-            },
-            Err(e) => (false, Some(format!("未检测到可用蓝牙适配器 ({e})"))),
-        }
-    })
-    .await
-    .unwrap_or_else(|e| (false, Some(format!("蓝牙探测任务异常: {e}"))))
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(probe_bluetooth_radio_blocking)
+            .await
+            .unwrap_or_else(|e| (false, Some(format!("蓝牙探测任务异常: {e}"))))
+    } else {
+        probe_bluetooth_radio_blocking()
+    }
 }
 
 /// Raw BLE advertisement packet paired with any MTA peer decoded from it.
@@ -209,6 +219,7 @@ pub struct RawBlePacket {
     pub local_name: Option<String>,
     pub service_uuids: Vec<Uuid>,
     pub raw_sections: Vec<Vec<u8>>,
+    pub manufacturer_sections: Vec<(u16, Vec<u8>)>,
     pub parsed_peer: Option<LivePeer>,
 }
 
@@ -321,9 +332,11 @@ fn collect_xiaomi_mishare_mfg(
         let Ok(bytes) = read_ibuffer(&buf) else {
             continue;
         };
-        trace!(
+        let payload_hex = hex_encode(&bytes);
+        debug!(
             ble_mac = %format_ble_mac(ble_address),
-            payload = ?bytes,
+            payload = %payload_hex,
+            verdict = diagnose_manufacturer_payload(&bytes),
             "[SCAN] Xiaomi 0x038F ManufacturerData"
         );
         match parse_manufacturer_payload(&bytes) {
@@ -388,6 +401,53 @@ fn read_service_uuids_and_sections(
     (service_uuids, raw_sections)
 }
 
+/// Collect every Manufacturer Data section (AD type `0xFF`) from an advertisement.
+///
+/// Xiaomi MiShare ability/response frames live here, not in Service Data, so the raw diagnostic
+/// scanner must forward them even when the strict payload parser rejects a variant.
+fn read_manufacturer_sections(
+    adv: &windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisement,
+) -> Vec<(u16, Vec<u8>)> {
+    let mut sections = Vec::new();
+    let Ok(mfg_list) = adv.ManufacturerData() else {
+        return sections;
+    };
+    let count = mfg_list.Size().unwrap_or(0);
+    for i in 0..count {
+        let Ok(mfg) = mfg_list.GetAt(i) else {
+            continue;
+        };
+        let Ok(company_id) = mfg.CompanyId() else {
+            continue;
+        };
+        let Ok(buf) = mfg.Data() else {
+            continue;
+        };
+        if let Ok(bytes) = read_ibuffer(&buf) {
+            sections.push((company_id, bytes));
+        }
+    }
+    sections
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Render manufacturer sections for the raw CLI / GUI diagnostic output.
+#[must_use]
+pub fn format_manufacturer_sections(sections: &[(u16, Vec<u8>)]) -> Vec<String> {
+    sections
+        .iter()
+        .map(|(company_id, payload)| format!("{company_id:04x}:{}", hex_encode(payload)))
+        .collect()
+}
+
 fn handle_ble_received(
     args: Option<
         &windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementReceivedEventArgs,
@@ -413,6 +473,7 @@ fn handle_ble_received(
 
     let local_name = adv.LocalName().ok().map(|s| s.to_string());
     let (service_uuids, raw_sections) = read_service_uuids_and_sections(&adv);
+    let manufacturer_sections = read_manufacturer_sections(&adv);
 
     let mut parsed_pairs: Vec<(u16, &[u8])> = Vec::new();
     for sec in &raw_sections {
@@ -438,8 +499,17 @@ fn handle_ble_received(
         ?local_name,
         ?service_uuids,
         raw_sections = raw_sections.len(),
+        manufacturer_sections = manufacturer_sections.len(),
         "[SCAN] Raw BLE frame"
     );
+    if !manufacturer_sections.is_empty() {
+        trace!(
+            ble_mac = %format_ble_mac(ble_address),
+            rssi,
+            sections = ?format_manufacturer_sections(&manufacturer_sections),
+            "[SCAN] Raw manufacturer data"
+        );
+    }
 
     let mta_peer = accumulator
         .lock()
@@ -482,6 +552,7 @@ fn handle_ble_received(
             local_name,
             service_uuids,
             raw_sections,
+            manufacturer_sections,
             parsed_peer,
         });
     }
@@ -884,8 +955,7 @@ fn read_peer_device_info(service: &GattDeviceService) -> Result<DeviceInfo, Tran
 }
 
 fn wfd_freq_from_env() -> Option<u32> {
-    std::env::var("ZENSHARE_WFD_FREQ")
-        .ok()
+    zenshare_mta::runtime_env::get("ZENSHARE_WFD_FREQ")
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&f| f > 0)
 }
@@ -1052,6 +1122,30 @@ mod tests {
         let many: Vec<Uuid> = (1..=8u128).map(Uuid::from_u128).collect();
         let truncated = format_missing_service_error(&many);
         assert!(truncated.contains("等共 8 个"));
+    }
+
+    #[test]
+    fn radio_probes_never_panic_without_a_tokio_runtime() {
+        let _ = futures::executor::block_on(async {
+            futures::join!(
+                probe_bluetooth_radio(),
+                crate::windows_ble_peripheral::probe_bluetooth_peripheral(),
+                crate::windows_wfd::probe_wifi_direct_radio(),
+            )
+        });
+    }
+
+    #[test]
+    fn formats_manufacturer_sections_for_raw_diagnostics() {
+        let sections = vec![
+            (MISHARE_COMPANY_ID, vec![0x12, 0x11, 0x00, 0xAB]),
+            (0x004C, vec![0x10, 0x05]),
+        ];
+        assert_eq!(
+            format_manufacturer_sections(&sections),
+            vec!["038f:121100ab".to_owned(), "004c:1005".to_owned()]
+        );
+        assert_eq!(format_manufacturer_sections(&[]), Vec::<String>::new());
     }
 
     #[test]
