@@ -25,8 +25,10 @@ use zenshare_core::paths;
 use zenshare_core::wake_pipe::{self, WakeCommand};
 use zenshare_mta::ble::format_ble_mac;
 use zenshare_mta::{PeerPresence, ProtocolKind, ReceiveHealth, TransferPhase};
+#[cfg(not(target_os = "windows"))]
+use zenshare_transport::LanDirectAdapter;
+use zenshare_transport::ProtocolAdapter;
 use zenshare_transport::mock::MockMtaAdapter;
-use zenshare_transport::{CompositeAdapter, LanDirectAdapter, ProtocolAdapter};
 
 #[derive(Parser)]
 #[command(
@@ -224,10 +226,7 @@ fn build_adapter(source: DeviceSource) -> Arc<dyn ProtocolAdapter> {
     }
     #[cfg(target_os = "windows")]
     {
-        Arc::new(CompositeAdapter::new(
-            Arc::new(zenshare_transport::mta_windows::MtaWindowsAdapter::new()),
-            Arc::new(LanDirectAdapter::new()),
-        ))
+        zenshare_transport::build_default_windows_adapter()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -438,6 +437,38 @@ fn print_diag_report(report: &DiagReport) {
     }
 }
 
+fn print_discovered_peer(peer: &zenshare_transport::LivePeer) {
+    if peer.protocol == ProtocolKind::LanDirect {
+        println!(
+            "[LAN] {:<24} ({:<8}) key={} addr={}",
+            peer.name,
+            peer.brand.display_name(),
+            peer.key,
+            peer.lan_address.as_deref().unwrap_or("-"),
+        );
+        return;
+    }
+
+    let proto_tag = match peer.protocol {
+        ProtocolKind::XiaomiMiShare => "MiShare",
+        ProtocolKind::OppoOShare => "OShare",
+        ProtocolKind::HuaweiShare => "Huawei",
+        ProtocolKind::LanDirect => "LAN",
+        ProtocolKind::Mta => "MTA",
+    };
+    let band = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
+    let mishare_tag = peer
+        .xiaomi_device_id
+        .map_or(String::new(), |id| format!(" xiaomi_id=0x{id:04x}"));
+    println!(
+        "[{proto_tag}] {:<24} ({:<8}) key={} rssi={} {band}{mishare_tag}",
+        peer.name,
+        peer.brand.display_name(),
+        peer.key,
+        peer.rssi.unwrap_or(0),
+    );
+}
+
 async fn handle_scan(source: DeviceSource, raw: bool, secs: u64) -> Result<()> {
     #[cfg(target_os = "windows")]
     if raw && !source.is_mock() {
@@ -504,27 +535,7 @@ async fn handle_scan(source: DeviceSource, raw: bool, secs: u64) -> Result<()> {
                 let is_new = !seen.contains_key(&peer.key);
                 seen.insert(peer.key.clone(), peer.clone());
                 if is_new {
-                    if peer.protocol == ProtocolKind::LanDirect {
-                        println!(
-                            "[LAN] {:<24} ({:<8}) key={} addr={}",
-                            peer.name,
-                            peer.brand.display_name(),
-                            peer.key,
-                            peer.lan_address.as_deref().unwrap_or("-"),
-                        );
-                    } else {
-                        let band = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
-                        let mishare_tag = peer
-                            .xiaomi_device_id
-                            .map_or(String::new(), |id| format!(" xiaomi_id=0x{id:04x}"));
-                        println!(
-                            "[MTA] {:<24} ({:<8}) key={} rssi={} {band}{mishare_tag}",
-                            peer.name,
-                            peer.brand.display_name(),
-                            peer.key,
-                            peer.rssi.unwrap_or(0),
-                        );
-                    }
+                    print_discovered_peer(&peer);
                 }
             }
             () = tokio::time::sleep_until(deadline) => break,

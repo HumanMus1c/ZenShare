@@ -1444,7 +1444,7 @@ mod tests {
             name: "Mi 10S".to_owned(),
             brand: OemBrand::Xiaomi,
             brand_id: Some(31),
-            protocol: zenshare_mta::ProtocolKind::Mta,
+            protocol: zenshare_mta::ProtocolKind::XiaomiMiShare,
             ble_address: Some(0x5FC1_1122_3344),
             lan_address: None,
             xiaomi_device_id: Some(0xDAB7),
@@ -1461,6 +1461,10 @@ mod tests {
             assert_eq!(guard.live_peers.len(), 1);
             let surviving = guard.live_peers.get("mishare:dab7").expect("mishare key");
             assert_eq!(surviving.xiaomi_device_id, Some(0xDAB7));
+            assert_eq!(
+                surviving.protocol,
+                zenshare_mta::ProtocolKind::XiaomiMiShare
+            );
 
             // Order 2: generic BLE arrives again while fresh MiShare is already present.
             let mut ble_later = ble_peer;

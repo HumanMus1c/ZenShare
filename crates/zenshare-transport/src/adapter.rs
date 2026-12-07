@@ -211,6 +211,16 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait ProtocolAdapter: Send + Sync {
     fn kind(&self) -> ProtocolKind;
 
+    /// Whether this adapter runs an active discovery stream when registered in a composite.
+    fn supports_discovery(&self) -> bool {
+        true
+    }
+
+    /// Whether this adapter runs an active receiver server when registered in a composite.
+    fn supports_receive(&self) -> bool {
+        true
+    }
+
     fn probe_radios(&self) -> BoxFuture<'_, RadioCheck>;
 
     fn start_discovery(

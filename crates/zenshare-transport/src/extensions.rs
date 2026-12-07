@@ -19,6 +19,14 @@ impl ProtocolAdapter for LanDirectStubAdapter {
         ProtocolKind::LanDirect
     }
 
+    fn supports_discovery(&self) -> bool {
+        false
+    }
+
+    fn supports_receive(&self) -> bool {
+        false
+    }
+
     fn probe_radios(&self) -> BoxFuture<'_, RadioCheck> {
         Box::pin(async { RadioCheck::default() })
     }
@@ -57,6 +65,14 @@ pub struct HuaweiShareStubAdapter;
 impl ProtocolAdapter for HuaweiShareStubAdapter {
     fn kind(&self) -> ProtocolKind {
         ProtocolKind::HuaweiShare
+    }
+
+    fn supports_discovery(&self) -> bool {
+        false
+    }
+
+    fn supports_receive(&self) -> bool {
+        false
     }
 
     fn probe_radios(&self) -> BoxFuture<'_, RadioCheck> {

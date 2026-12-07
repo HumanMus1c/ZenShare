@@ -72,18 +72,28 @@ impl WfdStartMode {
     }
 }
 
-/// Resolve temporary live-diagnostic WFD mode from `ZENSHARE_WFD_MODE`.
+fn parse_wfd_start_mode_override(raw: Option<&str>) -> Option<WfdStartMode> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("legacy-custom") => Some(WfdStartMode::LegacyCustom),
+        Some("legacy-default") => Some(WfdStartMode::LegacyDefault),
+        Some("p2p-mac") => Some(WfdStartMode::P2pMacAutoGo),
+        Some("p2p-mac-nego") => Some(WfdStartMode::P2pMacNegotiate),
+        _ => None,
+    }
+}
+
+/// Resolve an explicit `ZENSHARE_WFD_MODE` override if set, returning `None` when callers
+/// should choose a protocol/brand-appropriate default strategy.
+#[must_use]
+pub fn wfd_start_mode_override_from_env() -> Option<WfdStartMode> {
+    parse_wfd_start_mode_override(zenshare_mta::runtime_env::get("ZENSHARE_WFD_MODE").as_deref())
+}
+
+/// Resolve temporary live-diagnostic WFD mode from `ZENSHARE_WFD_MODE` (defaulting to
+/// `LegacyCustom` when unset).
 #[must_use]
 pub fn wfd_start_mode_from_env() -> WfdStartMode {
-    match zenshare_mta::runtime_env::get("ZENSHARE_WFD_MODE")
-        .map(|value| value.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("legacy-default") => WfdStartMode::LegacyDefault,
-        Some("p2p-mac") => WfdStartMode::P2pMacAutoGo,
-        Some("p2p-mac-nego") => WfdStartMode::P2pMacNegotiate,
-        _ => WfdStartMode::LegacyCustom,
-    }
+    wfd_start_mode_override_from_env().unwrap_or(WfdStartMode::LegacyCustom)
 }
 
 const XIAOMI_IE_OUI: [u8; 3] = [0x80, 0xAD, 0x16];
@@ -1924,5 +1934,28 @@ mod tests {
             "realtek pcie gbe family controller"
         ));
         assert!(!is_virtual_lan_adapter("intel(r) wi-fi 6e ax211 160mhz"));
+    }
+
+    #[test]
+    fn parses_wfd_start_mode_overrides_cleanly() {
+        assert_eq!(parse_wfd_start_mode_override(None), None);
+        assert_eq!(parse_wfd_start_mode_override(Some("")), None);
+        assert_eq!(parse_wfd_start_mode_override(Some("unknown")), None);
+        assert_eq!(
+            parse_wfd_start_mode_override(Some(" legacy-custom ")),
+            Some(WfdStartMode::LegacyCustom)
+        );
+        assert_eq!(
+            parse_wfd_start_mode_override(Some("legacy-default")),
+            Some(WfdStartMode::LegacyDefault)
+        );
+        assert_eq!(
+            parse_wfd_start_mode_override(Some("P2P-MAC")),
+            Some(WfdStartMode::P2pMacAutoGo)
+        );
+        assert_eq!(
+            parse_wfd_start_mode_override(Some("p2p-mac-nego")),
+            Some(WfdStartMode::P2pMacNegotiate)
+        );
     }
 }

@@ -346,7 +346,7 @@ fn collect_xiaomi_mishare_mfg(
                     name: sighting.name,
                     brand: OemBrand::Xiaomi,
                     brand_id: Some(31),
-                    protocol: ProtocolKind::Mta,
+                    protocol: ProtocolKind::XiaomiMiShare,
                     ble_address: Some(ble_address),
                     lan_address: None,
                     xiaomi_device_id: Some(sighting.device_id),

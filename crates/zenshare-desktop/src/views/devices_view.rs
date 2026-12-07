@@ -325,24 +325,41 @@ fn section_header(title: &'static str, count_text: String, cx: &App) -> impl Int
 fn peer_meta_line(peer: &PeerRecord) -> String {
     let is_online = peer.presence == PeerPresence::Online;
     let brand_label = peer.brand.display_name();
-    let mut meta = if peer.protocol == ProtocolKind::LanDirect {
-        if is_online {
-            format!(
-                "{brand_label} · 局域网直连 · {}",
-                peer.lan_address.as_deref().unwrap_or("LocalSend v2")
-            )
-        } else {
-            format!("{brand_label} · 局域网直连 · 离线")
+    let mut meta = match peer.protocol {
+        ProtocolKind::LanDirect => {
+            if is_online {
+                format!(
+                    "{brand_label} · 局域网直连 · {}",
+                    peer.lan_address.as_deref().unwrap_or("LocalSend v2")
+                )
+            } else {
+                format!("{brand_label} · 局域网直连 · 离线")
+            }
         }
-    } else {
-        let rssi_text = peer
-            .rssi
-            .map_or_else(|| "离线".to_owned(), |r| format!("{r} dBm"));
-        let band_text = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
-        if is_online {
-            format!("{brand_label} · {band_text} · {rssi_text} · 原生互传（手机→电脑免装）")
-        } else {
-            format!("{brand_label} · {band_text} · {rssi_text}")
+        ProtocolKind::XiaomiMiShare => {
+            let rssi_text = peer
+                .rssi
+                .map_or_else(|| "离线".to_owned(), |r| format!("{r} dBm"));
+            let band_text = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
+            format!("{brand_label} · {band_text} · {rssi_text} · 小米互传")
+        }
+        ProtocolKind::OppoOShare => {
+            let rssi_text = peer
+                .rssi
+                .map_or_else(|| "离线".to_owned(), |r| format!("{r} dBm"));
+            let band_text = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
+            format!("{brand_label} · {band_text} · {rssi_text} · OPPO 互传")
+        }
+        ProtocolKind::Mta | ProtocolKind::HuaweiShare => {
+            let rssi_text = peer
+                .rssi
+                .map_or_else(|| "离线".to_owned(), |r| format!("{r} dBm"));
+            let band_text = if peer.supports_5ghz { "5GHz" } else { "2.4GHz" };
+            if is_online {
+                format!("{brand_label} · {band_text} · {rssi_text} · 原生互传（手机→电脑免装）")
+            } else {
+                format!("{brand_label} · {band_text} · {rssi_text}")
+            }
         }
     };
     if peer.transfer_count > 0 {
@@ -471,8 +488,15 @@ fn render_peer_actions(
     let currently_pinned = peer.pinned;
     let peer_key_forget = peer.key.clone();
     let peer_key_send = peer.key.clone();
-    let is_mishare = peer.key.starts_with("mishare:");
-    let primary_ready = is_lan || is_mishare;
+    let is_mishare =
+        peer.protocol == ProtocolKind::XiaomiMiShare || peer.key.starts_with("mishare:");
+    let is_oplus_concurrent = matches!(
+        peer.brand,
+        zenshare_mta::OemBrand::Oppo
+            | zenshare_mta::OemBrand::OnePlus
+            | zenshare_mta::OemBrand::Realme
+    );
+    let primary_ready = is_lan || is_mishare || is_oplus_concurrent;
     let send_label = if !primary_ready {
         "兼容直发"
     } else if pending.is_some() {

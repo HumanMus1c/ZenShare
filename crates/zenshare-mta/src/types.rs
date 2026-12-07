@@ -30,12 +30,14 @@ pub struct RadioStatus {
 }
 
 /// Transport protocol family for a discovered or remembered peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ProtocolKind {
     #[default]
     Mta,
     LanDirect,
     HuaweiShare,
+    XiaomiMiShare,
+    OppoOShare,
 }
 
 /// Live presence of a peer in the merged device list.

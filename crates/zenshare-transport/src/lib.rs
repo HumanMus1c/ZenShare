@@ -24,6 +24,10 @@ pub mod windows_ble_peripheral;
 pub mod windows_wfd;
 #[cfg(target_os = "windows")]
 pub mod windows_wifi_sta;
+#[cfg(target_os = "windows")]
+pub mod xiaomi_mishare_send;
+
+use std::sync::Arc;
 
 pub use adapter::{
     DiscoveryHandle, IncomingTransferOffer, LivePeer, ProtocolAdapter, RadioCheck, ReceiverConfig,
@@ -32,3 +36,19 @@ pub use adapter::{
 };
 pub use composite::CompositeAdapter;
 pub use lan_direct::LanDirectAdapter;
+#[cfg(target_os = "windows")]
+pub use xiaomi_mishare_send::XiaomiMiShareAdapter;
+
+/// Build the default Windows multi-protocol adapter registry:
+/// MTA baseline (`MtaWindowsAdapter`), OEM proprietary enhancements (`XiaomiMiShareAdapter`),
+/// same-LAN fallback (`LanDirectAdapter`), and reserved slots (`HuaweiShareStubAdapter`).
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn build_default_windows_adapter() -> Arc<dyn ProtocolAdapter> {
+    Arc::new(CompositeAdapter::from_adapters(vec![
+        Arc::new(mta_windows::MtaWindowsAdapter::new()),
+        Arc::new(XiaomiMiShareAdapter::new()),
+        Arc::new(LanDirectAdapter::new()),
+        Arc::new(extensions::HuaweiShareStubAdapter),
+    ]))
+}
