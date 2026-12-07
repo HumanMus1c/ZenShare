@@ -178,15 +178,15 @@ impl ReceiverProtocol {
             .as_ref()
             .map_or_else(String::new, |r| r.task_id.clone());
         self.state = ReceiverState::Completed;
-        make_status(
-            self.alloc_msg_id(),
-            &TransferStatus {
-                task_id: task_id.clone(),
-                id: task_id,
-                status_type: STATUS_OK,
-                reason: "ok".to_owned(),
-            },
-        )
+        // Match the compact form that OPPO/vivo receivers send and MIUI accepts:
+        // `action:0:status?{"taskId":...,"type":1}`. The richer CatShare payload is merely
+        // acked, leaving the sender waiting, so the later socket close becomes a 127 cancel.
+        WsMessage {
+            msg_type: "action".to_owned(),
+            id: 0,
+            name: "status".to_owned(),
+            payload: Some(serde_json::json!({ "taskId": task_id, "type": STATUS_OK })),
+        }
     }
 }
 
@@ -229,6 +229,12 @@ mod tests {
         assert!(url.contains(&sender.task_id));
 
         let ok_msg = receiver.send_ok();
+        assert_eq!(ok_msg.id, 0);
+        assert_eq!(ok_msg.name, "status");
+        assert_eq!(
+            ok_msg.payload,
+            Some(serde_json::json!({ "taskId": sender.task_id, "type": STATUS_OK }))
+        );
         let (se3, ok_ack) = sender.on_ws_message(&ok_msg);
         assert!(matches!(se3, Some(SenderEvent::TransferCompleted { .. })));
         assert!(ok_ack.is_some());

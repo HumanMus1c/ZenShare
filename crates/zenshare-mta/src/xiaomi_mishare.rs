@@ -284,6 +284,60 @@ pub fn parse_manufacturer_payload(data: &[u8]) -> Option<XiaomiMiShareEvent> {
     None
 }
 
+/// Explain why a `0x038F` payload could not be decoded, for live diagnostics.
+#[must_use]
+pub fn diagnose_manufacturer_payload(data: &[u8]) -> &'static str {
+    if parse_manufacturer_payload(data).is_some() {
+        return "decoded";
+    }
+    if data.len() < 6 {
+        return "too-short";
+    }
+    if data[0] < 3 {
+        return "length-prefix-below-3";
+    }
+    if data[1] != 0x11 {
+        return "unexpected-second-byte";
+    }
+
+    let mut pos = 2usize;
+    let mut has_device_id = false;
+    let mut has_name = false;
+    let mut action_type: Option<u8> = None;
+    while pos < data.len() {
+        let header = data[pos];
+        let tag = header & 0x0F;
+        let len = usize::from((header >> 4) & 0x0F);
+        match tag {
+            0 | 1 | 2 | 15 => pos += 1,
+            3 | 4 | 8 => {
+                let start = pos + 1;
+                let Some(end) = start.checked_add(len) else {
+                    return "tlv-overflow";
+                };
+                if end > data.len() {
+                    return "truncated-tlv";
+                }
+                match tag {
+                    3 => has_name = len > 0,
+                    4 => has_device_id = len >= 2,
+                    8 => action_type = data.get(start).copied(),
+                    _ => {}
+                }
+                pos = end;
+            }
+            _ => return "unsupported-tlv-tag",
+        }
+    }
+
+    match action_type {
+        Some(action) if !matches!(action & 0x07, 0 | 3) => "unsupported-action-type",
+        _ if !has_device_id => "missing-device-id",
+        _ if !has_name => "missing-name",
+        _ => "undecodable",
+    }
+}
+
 /// Encode a PC → Phone `actionType == 1` BLE manufacturer payload (`o1.d.e`).
 #[must_use]
 pub fn build_transfer_request_packet(params: &XiaomiMiShareSessionParams) -> Vec<u8> {
@@ -627,6 +681,40 @@ mod tests {
                 accepted: false,
                 error_code: 0x10,
             }))
+        );
+    }
+
+    #[test]
+    fn diagnoses_mishare_payload_variants() {
+        let ability = [
+            0x12, 0x11, 0x00, 0x11, 0x12, 0x63, b'M', b'i', b' ', b'1', b'0', b'S', 0x24, 0xb7,
+            0xda, 0x38, 0xc8, 0x78, 0x00,
+        ];
+        assert_eq!(diagnose_manufacturer_payload(&ability), "decoded");
+
+        let response = [
+            0x0D, 0x11, 0x00, 0x11, 0x12, 0x24, 0xb7, 0xda, 0x58, 0x23, 0x34, 0x12, 0x78, 0x56,
+        ];
+        assert_eq!(diagnose_manufacturer_payload(&response), "decoded");
+
+        assert_eq!(diagnose_manufacturer_payload(&[0x01, 0x11]), "too-short");
+        assert_eq!(
+            diagnose_manufacturer_payload(&[0x12, 0x10, 0x00, 0x11, 0x12, 0x63]),
+            "unexpected-second-byte"
+        );
+
+        let mut bad_tag = ability;
+        bad_tag[2] = 0x7A;
+        assert_eq!(
+            diagnose_manufacturer_payload(&bad_tag),
+            "unsupported-tlv-tag"
+        );
+
+        let mut unknown_action = ability;
+        unknown_action[16] = 0x02;
+        assert_eq!(
+            diagnose_manufacturer_payload(&unknown_action),
+            "unsupported-action-type"
         );
     }
 

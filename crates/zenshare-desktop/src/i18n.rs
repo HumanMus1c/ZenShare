@@ -22,6 +22,7 @@ pub const fn brand_accent_rgb(brand: OemBrand) -> u32 {
         OemBrand::Nubia | OemBrand::Huawei => 0x00CF_0A2C,
         OemBrand::Asus => 0x0000_539B,
         OemBrand::Lenovo => 0x00E2_231A,
+        OemBrand::Pc => 0x0047_5569,
         OemBrand::GenericMta | OemBrand::Unknown(_) => 0x003B_82F6,
     }
 }

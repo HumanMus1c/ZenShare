@@ -390,7 +390,7 @@ mod tests {
         let parsed_brand = parse_brand_service_data(uuid16, &brand_data).expect("brand");
         assert!(parsed_brand.supports_5ghz);
         assert_eq!(parsed_brand.brand_id, 0xFF);
-        assert_eq!(parsed_brand.brand, OemBrand::GenericMta);
+        assert_eq!(parsed_brand.brand, OemBrand::Pc);
 
         let sr_short = build_scan_response_data(0x8a2f, "HumanMusic", false);
         let parsed_short = parse_scan_response_data(&sr_short).expect("short sr");
@@ -428,6 +428,6 @@ mod tests {
             .expect("merged");
         assert_eq!(sighting.sender_id, "1020");
         assert!(sighting.supports_5ghz);
-        assert_eq!(sighting.brand, OemBrand::GenericMta);
+        assert_eq!(sighting.brand, OemBrand::Pc);
     }
 }

@@ -17,6 +17,8 @@ pub enum OemBrand {
     Asus,
     Lenovo,
     Huawei,
+    /// Non-Android sender such as a Windows/macOS PC (`0xFF` in the MTA advertisement).
+    Pc,
     #[default]
     GenericMta,
     Unknown(u8),
@@ -41,7 +43,8 @@ impl OemBrand {
             80..=89 => Self::Honor,
             90..=99 => Self::Asus,
             100..=109 => Self::Lenovo,
-            0 | 255 => Self::GenericMta,
+            0 => Self::GenericMta,
+            255 => Self::Pc,
             other => Self::Unknown(other),
         }
     }
@@ -62,6 +65,7 @@ impl OemBrand {
             Self::Asus => "ASUS",
             Self::Lenovo => "Lenovo",
             Self::Huawei => "Huawei",
+            Self::Pc => "PC",
             Self::GenericMta => "MTA",
             Self::Unknown(_) => "Android",
         }
@@ -83,6 +87,7 @@ impl OemBrand {
             Self::Asus => "AS",
             Self::Lenovo => "LN",
             Self::Huawei => "HW",
+            Self::Pc => "PC",
             Self::GenericMta | Self::Unknown(_) => "MT",
         }
     }
@@ -105,5 +110,7 @@ mod tests {
         assert_eq!(OemBrand::from_mta_brand_id(81), OemBrand::Honor);
         assert_eq!(OemBrand::from_mta_brand_id(91), OemBrand::Asus);
         assert_eq!(OemBrand::from_mta_brand_id(100), OemBrand::Lenovo);
+        assert_eq!(OemBrand::from_mta_brand_id(255), OemBrand::Pc);
+        assert_eq!(OemBrand::from_mta_brand_id(0), OemBrand::GenericMta);
     }
 }
