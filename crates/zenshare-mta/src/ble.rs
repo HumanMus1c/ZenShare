@@ -233,7 +233,7 @@ impl BleSightingAccumulator {
         let mut frame_scan_resp = None;
 
         for (uuid16, payload) in frame.service_data_16 {
-            if *uuid16 == SCAN_RESPONSE_SERVICE_DATA_UUID16 {
+            if *uuid16 == SCAN_RESPONSE_SERVICE_DATA_UUID16 || payload.len() == 27 {
                 if let Some(parsed) = parse_scan_response_data(payload) {
                     frame_scan_resp = Some(parsed);
                 }
@@ -429,5 +429,40 @@ mod tests {
         assert_eq!(sighting.sender_id, "1020");
         assert!(sighting.supports_5ghz);
         assert_eq!(sighting.brand, OemBrand::Pc);
+    }
+
+    #[test]
+    fn parses_oppo_vendor_uuid_27_byte_scan_response() {
+        let mut acc = BleSightingAccumulator::new();
+        let t0 = Instant::now();
+
+        let p1 = RawBleFrame {
+            ble_address: 0x6ae5_121b_5e02,
+            rssi: -58,
+            local_name: None,
+            service_uuids: &[],
+            service_data_16: &[(0x010A, b"X5uP0x")],
+        };
+        assert!(acc.ingest(&p1, t0).is_none());
+
+        let sr_payload: [u8; 27] = [
+            0x77, 0x4b, 0x72, 0x5a, 0x30, 0x30, 0x78, 0x78, 0x78, 0x78, b'O', b'P', b'P', b'O',
+            b' ', b'R', b'1', b'5', 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        let p2 = RawBleFrame {
+            ble_address: 0x6ae5_121b_5e02,
+            rssi: -61,
+            local_name: None,
+            service_uuids: &[],
+            service_data_16: &[(0x0703, &sr_payload)],
+        };
+        let sighting = acc
+            .ingest(&p2, t0 + Duration::from_millis(15))
+            .expect("merged oppo sighting");
+        assert_eq!(sighting.brand, OemBrand::Oppo);
+        assert_eq!(sighting.brand_id, Some(10));
+        assert_eq!(sighting.name, "OPPO R15");
+        assert_eq!(sighting.sender_id, "7878");
+        assert!(sighting.supports_5ghz);
     }
 }
