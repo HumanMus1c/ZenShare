@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 use zenshare_mta::archive::collect_zip_inputs;
-use zenshare_mta::{OemBrand, RadioStatus, ReceiveHealth, ScanHealth, TransferPhase};
+use zenshare_mta::{OemBrand, ProtocolKind, RadioStatus, ReceiveHealth, ScanHealth, TransferPhase};
 use zenshare_transport::{
     DiscoveryHandle, LivePeer, ProtocolAdapter, RadioCheck, ReceiverConfig, ReceiverEvent,
     ReceiverHandle, TransferCancelToken, TransferError, TransferEvent,
@@ -126,12 +126,17 @@ struct InnerState {
     remembered: RememberedDeviceStore,
     history: TransferHistoryStore,
     live_peers: HashMap<String, LivePeer>,
+    oplus_mta_addrs: HashMap<String, (u64, Instant)>,
     discovery_handle: Option<DiscoveryHandle>,
     receiver_handle: Option<ReceiverHandle>,
     running_transfer: Option<RunningTransfer>,
     pending_offer: Option<(u64, oneshot::Sender<bool>)>,
     incoming_cancel: Option<(u64, TransferCancelToken)>,
     next_transfer_id: AtomicU64,
+}
+
+const fn is_oplus_brand(brand: OemBrand) -> bool {
+    matches!(brand, OemBrand::Oppo | OemBrand::OnePlus | OemBrand::Realme)
 }
 
 /// Coordinates transport adapters, device memory, transfer queue, and [`ObservableState`].
@@ -146,10 +151,14 @@ pub struct Orchestrator {
 
 fn ingest_live_peer_into_state(
     guard: &mut InnerState,
-    peer: LivePeer,
+    mut peer: LivePeer,
     now_i: Instant,
     now_unix_ts: u64,
 ) {
+    guard
+        .oplus_mta_addrs
+        .retain(|_, (_, seen)| now_i.saturating_duration_since(*seen) <= PEER_STALE_TIMEOUT);
+
     if peer.key.starts_with("ble:")
         && peer.brand == OemBrand::Xiaomi
         && let Some(existing) = guard.live_peers.values_mut().find(|existing| {
@@ -163,6 +172,51 @@ fn ingest_live_peer_into_state(
             existing.rssi = peer.rssi;
         }
         return;
+    }
+
+    if peer.key.starts_with("ble:") && is_oplus_brand(peer.brand) {
+        if let Some(addr) = peer.ble_address {
+            guard
+                .oplus_mta_addrs
+                .insert(peer.name.clone(), (addr, now_i));
+        }
+        if let Some(existing) = guard.live_peers.values_mut().find(|existing| {
+            existing.protocol == ProtocolKind::OppoOShare
+                && existing.name == peer.name
+                && now_i.saturating_duration_since(existing.seen_at) <= PEER_STALE_TIMEOUT
+        }) {
+            existing.seen_at = now_i;
+            if peer.rssi.is_some() {
+                existing.rssi = peer.rssi;
+            }
+            if peer.ble_address.is_some() {
+                existing.ble_address = peer.ble_address;
+            }
+            let changed_mem = guard.remembered.observe_sighting(
+                &existing.key,
+                &existing.name,
+                existing.brand,
+                existing.protocol,
+                existing.ble_address,
+                existing.supports_5ghz,
+                now_unix_ts,
+            );
+            if changed_mem {
+                let _ = guard.remembered.save();
+            }
+            return;
+        }
+    }
+
+    if peer.protocol == ProtocolKind::OppoOShare {
+        if let Some((mta_addr, seen)) = guard.oplus_mta_addrs.get(&peer.name)
+            && now_i.saturating_duration_since(*seen) <= PEER_STALE_TIMEOUT
+        {
+            peer.ble_address = Some(*mta_addr);
+        }
+        guard.live_peers.retain(|k, p| {
+            !(k.starts_with("ble:") && is_oplus_brand(p.brand) && p.name == peer.name)
+        });
     }
 
     let changed_mem = guard.remembered.observe_sighting(
@@ -205,6 +259,7 @@ impl Orchestrator {
                 remembered,
                 history,
                 live_peers: HashMap::new(),
+                oplus_mta_addrs: HashMap::new(),
                 discovery_handle: None,
                 receiver_handle: None,
                 running_transfer: None,
@@ -1474,6 +1529,85 @@ mod tests {
             let updated = guard.live_peers.get("mishare:dab7").expect("mishare key");
             assert_eq!(updated.xiaomi_device_id, Some(0xDAB7));
             assert_eq!(updated.rssi, Some(-45));
+        }
+    }
+
+    #[tokio::test]
+    async fn deduplicates_oppo_oshare_and_ble_sightings_in_either_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::default();
+        let cfg_file = ConfigFile::load_or_default_at(dir.path().join("config.toml"))
+            .expect("config")
+            .1;
+        let mem = RememberedDeviceStore::load_or_default_at(dir.path().join("devices.toml"))
+            .expect("mem");
+        let hist = TransferHistoryStore::load_or_default_at(dir.path().join("history.toml"))
+            .expect("hist");
+        let obs = Arc::new(ObservableState::new(
+            "0.1.0-mock".to_owned(),
+            cfg.clone(),
+            Vec::new(),
+        ));
+        let orch = Orchestrator::new(
+            Arc::new(MockMtaAdapter::new()),
+            obs,
+            cfg,
+            cfg_file,
+            mem,
+            hist,
+            None,
+        );
+
+        let now = Instant::now();
+        let ble_peer = LivePeer {
+            key: "ble:5d:08:1e:5b:b4:34".to_owned(),
+            name: "OPPO R15".to_owned(),
+            brand: OemBrand::Oppo,
+            brand_id: Some(10),
+            protocol: ProtocolKind::Mta,
+            ble_address: Some(0x5d08_1e5b_b434),
+            lan_address: None,
+            xiaomi_device_id: None,
+            supports_5ghz: true,
+            rssi: Some(-62),
+            seen_at: now,
+        };
+        let oshare_peer = LivePeer {
+            key: "oshare:x5up0x".to_owned(),
+            name: "OPPO R15".to_owned(),
+            brand: OemBrand::Oppo,
+            brand_id: Some(10),
+            protocol: ProtocolKind::OppoOShare,
+            ble_address: Some(0x6042_8686_8c55),
+            lan_address: None,
+            xiaomi_device_id: None,
+            supports_5ghz: true,
+            rssi: Some(-59),
+            seen_at: now,
+        };
+
+        // Order 1: generic MTA BLE arrives first, then OShare replaces it keeping MTA GATT MAC.
+        {
+            let mut guard = orch.inner.lock().await;
+            ingest_live_peer_into_state(&mut guard, ble_peer.clone(), now, 100);
+            ingest_live_peer_into_state(&mut guard, oshare_peer.clone(), now, 101);
+            assert_eq!(guard.live_peers.len(), 1);
+            let surviving = guard.live_peers.get("oshare:x5up0x").expect("oshare key");
+            assert_eq!(surviving.protocol, ProtocolKind::OppoOShare);
+            assert_eq!(surviving.ble_address, Some(0x5d08_1e5b_b434));
+
+            // Order 2: OShare arrived earlier in a fresh state, then MTA updates GATT MAC & RSSI.
+            guard.live_peers.clear();
+            guard.oplus_mta_addrs.clear();
+            ingest_live_peer_into_state(&mut guard, oshare_peer, now, 102);
+            let mut ble_later = ble_peer;
+            ble_later.rssi = Some(-48);
+            ble_later.ble_address = Some(0x7711_2233_4455);
+            ingest_live_peer_into_state(&mut guard, ble_later, now + Duration::from_secs(1), 103);
+            assert_eq!(guard.live_peers.len(), 1);
+            let updated = guard.live_peers.get("oshare:x5up0x").expect("oshare key");
+            assert_eq!(updated.ble_address, Some(0x7711_2233_4455));
+            assert_eq!(updated.rssi, Some(-48));
         }
     }
 }

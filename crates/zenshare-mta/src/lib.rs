@@ -6,6 +6,7 @@ pub mod brand;
 pub mod constants;
 pub mod crypto;
 pub mod models;
+pub mod oppo_oshare;
 pub mod receiver;
 pub mod runtime_env;
 pub mod sender;

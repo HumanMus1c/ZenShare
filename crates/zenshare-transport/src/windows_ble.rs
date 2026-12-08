@@ -29,6 +29,7 @@ use zenshare_mta::constants::{
 };
 use zenshare_mta::crypto::BleSecurity;
 use zenshare_mta::models::{DeviceInfo, P2pInfo};
+use zenshare_mta::oppo_oshare::OppoOShareAccumulator;
 use zenshare_mta::xiaomi_mishare::{
     MISHARE_COMPANY_ID, XiaomiMiShareEvent, parse_manufacturer_payload,
 };
@@ -234,12 +235,13 @@ pub fn start_raw_ble_scan(
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut accumulator = BleSightingAccumulator::new();
+        let mut oshare_accumulator = OppoOShareAccumulator::new();
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
                 maybe_frame = sub.recv() => {
                     let Some(frame) = maybe_frame else { break };
-                    let packet = decode_raw_ble_packet(&frame, &mut accumulator);
+                    let packet = decode_raw_ble_packet(&frame, &mut accumulator, &mut oshare_accumulator);
                     if raw_tx.send(packet).is_err() {
                         break;
                     }
@@ -253,6 +255,7 @@ pub fn start_raw_ble_scan(
 fn decode_raw_ble_packet(
     frame: &BleAdvFrame,
     accumulator: &mut BleSightingAccumulator,
+    oshare_accumulator: &mut OppoOShareAccumulator,
 ) -> RawBlePacket {
     let xiaomi_peer = frame
         .manufacturer_sections
@@ -293,6 +296,27 @@ fn decode_raw_ble_packet(
             seen_at: frame.received_at,
         });
 
+    let oshare_peer = oshare_accumulator
+        .ingest(
+            frame.ble_address,
+            frame.rssi,
+            &service_data_16,
+            frame.received_at,
+        )
+        .map(|sighting| LivePeer {
+            key: format!("oshare:{}", sighting.device_id.to_ascii_lowercase()),
+            name: sighting.name,
+            brand: OemBrand::Oppo,
+            brand_id: Some(10),
+            protocol: ProtocolKind::OppoOShare,
+            ble_address: Some(sighting.ble_address),
+            lan_address: None,
+            xiaomi_device_id: None,
+            supports_5ghz: sighting.supports_5ghz,
+            rssi: Some(sighting.rssi),
+            seen_at: frame.received_at,
+        });
+
     RawBlePacket {
         ble_address: frame.ble_address,
         rssi: frame.rssi,
@@ -300,7 +324,7 @@ fn decode_raw_ble_packet(
         service_uuids: frame.service_uuids.clone(),
         raw_sections: frame.service_data_16_raw.clone(),
         manufacturer_sections: frame.manufacturer_sections.clone(),
-        parsed_peer: xiaomi_peer.or(mta_peer),
+        parsed_peer: xiaomi_peer.or(oshare_peer).or(mta_peer),
     }
 }
 

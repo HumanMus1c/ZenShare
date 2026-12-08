@@ -18,6 +18,8 @@ pub mod xiaomi_mishare_tls;
 #[cfg(target_os = "windows")]
 pub mod mta_windows;
 #[cfg(target_os = "windows")]
+pub mod oppo_oshare_windows;
+#[cfg(target_os = "windows")]
 pub mod windows_ble;
 #[cfg(target_os = "windows")]
 pub mod windows_ble_peripheral;
@@ -39,12 +41,14 @@ pub use ble_bus::{BleAdvFrame, BleRadioBus, BleScanSubscription};
 pub use composite::CompositeAdapter;
 pub use lan_direct::LanDirectAdapter;
 #[cfg(target_os = "windows")]
+pub use oppo_oshare_windows::OppoOShareAdapter;
+#[cfg(target_os = "windows")]
 pub use xiaomi_mishare_send::XiaomiMiShareAdapter;
 
 /// Build the default Windows multi-protocol adapter registry:
-/// MTA baseline (`MtaWindowsAdapter`), OEM proprietary enhancements (`XiaomiMiShareAdapter`),
-/// same-LAN fallback (`LanDirectAdapter`), and reserved slots (`HuaweiShareStubAdapter`),
-/// all sharing a single [`BleRadioBus`].
+/// MTA baseline (`MtaWindowsAdapter`), OEM proprietary enhancements (`XiaomiMiShareAdapter`,
+/// `OppoOShareAdapter`), same-LAN fallback (`LanDirectAdapter`), and reserved slots
+/// (`HuaweiShareStubAdapter`), all sharing a single [`BleRadioBus`].
 #[cfg(target_os = "windows")]
 #[must_use]
 pub fn build_default_windows_adapter() -> Arc<dyn ProtocolAdapter> {
@@ -53,7 +57,8 @@ pub fn build_default_windows_adapter() -> Arc<dyn ProtocolAdapter> {
         Arc::new(mta_windows::MtaWindowsAdapter::with_ble_bus(Arc::clone(
             &ble_bus,
         ))),
-        Arc::new(XiaomiMiShareAdapter::with_ble_bus(ble_bus)),
+        Arc::new(XiaomiMiShareAdapter::with_ble_bus(Arc::clone(&ble_bus))),
+        Arc::new(OppoOShareAdapter::with_ble_bus(ble_bus)),
         Arc::new(LanDirectAdapter::new()),
         Arc::new(extensions::HuaweiShareStubAdapter),
     ]))

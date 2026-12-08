@@ -500,12 +500,21 @@ async fn handle_scan(source: DeviceSource, raw: bool, secs: u64) -> Result<()> {
                             pkt.local_name,
                             sections_hex.join(" | "),
                             mfg_hex.join(" | "),
-                            pkt.parsed_peer.as_ref().map_or(String::new(), |p| format!(
-                                " => MTA {} ({}{})",
-                                p.name,
-                                p.brand.display_name(),
-                                p.xiaomi_device_id.map_or(String::new(), |id| format!(" xiaomi_id=0x{id:04x}")),
-                            )),
+                            pkt.parsed_peer.as_ref().map_or(String::new(), |p| {
+                                let label = match p.protocol {
+                                    ProtocolKind::XiaomiMiShare => "MiShare",
+                                    ProtocolKind::OppoOShare => "OShare",
+                                    ProtocolKind::HuaweiShare => "Huawei",
+                                    ProtocolKind::LanDirect => "LAN",
+                                    ProtocolKind::Mta => "MTA",
+                                };
+                                format!(
+                                    " => {label} {} ({}{})",
+                                    p.name,
+                                    p.brand.display_name(),
+                                    p.xiaomi_device_id.map_or(String::new(), |id| format!(" xiaomi_id=0x{id:04x}")),
+                                )
+                            }),
                         );
                     }
                 }
