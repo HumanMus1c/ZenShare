@@ -423,7 +423,7 @@ fn protocol_group(root: &ZenShareRoot, cx: &App) -> impl IntoElement {
         .title("协议引擎与状态")
         .child(info_row(
             "电脑 → 手机（免装 App）",
-            "小米互传 MiShare (BLE 0x038F + WinRT SoftAP + HTTPS /api/1.0/* 端口 9999)",
+            "原生互传联盟 MTA 并发 P2P 优先（冷态自动预热不切主网），自动回退小米 0x038F V1",
             cx,
         ))
         .child(info_row(

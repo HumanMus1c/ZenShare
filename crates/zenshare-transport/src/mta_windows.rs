@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
@@ -22,8 +22,10 @@ use crate::adapter::{
 };
 use crate::ble_bus::{BleAdvFrame, BleRadioBus};
 use crate::http_receiver::run_mta_receive_session;
-use crate::http_sender::MtaSenderServer;
-use crate::windows_ble::{gatt_exchange_p2p_credentials, probe_bluetooth_radio};
+use crate::http_sender::{MtaSenderServer, WS_CONNECT_TIMEOUT};
+use crate::windows_ble::{
+    gatt_exchange_p2p_credentials, gatt_read_peer_device_info, probe_bluetooth_radio,
+};
 use crate::windows_ble_peripheral::{probe_bluetooth_peripheral, start_ble_receiver};
 use crate::windows_wfd::{
     HostWifiDirectInfo, WfdStartMode, WifiAdapterSnapshot, WinRtWifiDirectAp, list_wifi_adapters,
@@ -276,7 +278,8 @@ pub(crate) async fn start_wfd_and_wait_adapter_with_mode(
 /// Which wire protocol a discovered peer should be sent to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendPath {
-    /// Xiaomi peers take the native `0x038F` flow, everything else takes MTA.
+    /// Xiaomi peers prefer concurrent MTA P2P (with automatic Stage 1 warmup and `0x038F` V1 fallback);
+    /// all other peers take generic MTA.
     Auto,
     /// Force the generic MTA flow (`0x3331` + GATT + P2P + WSS) even for Xiaomi peers.
     PureMta,
@@ -286,6 +289,135 @@ pub(crate) enum SendPath {
 
 /// Runtime switch selecting the PC → phone send path (`auto` / `mta` / `mishare`).
 const SEND_PATH_ENV: &str = "ZENSHARE_SEND_PATH";
+/// Opt out of Stage 1 synthetic P2P warmup for Xiaomi peers (`1`/`true`/`yes`/`on`).
+const SKIP_WARMUP_ENV: &str = "ZENSHARE_MTA_SKIP_WARMUP";
+/// Lifetime during which a Xiaomi peer's `WifiP2pService.mPeers` entry is assumed warm.
+const XIAOMI_P2P_WARM_TTL: Duration = Duration::from_secs(40);
+const XIAOMI_WARMUP_WAIT: Duration = Duration::from_millis(9500);
+const XIAOMI_WARMUP_POLL_TIMEOUT: Duration = Duration::from_millis(4500);
+const XIAOMI_WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const XIAOMI_MTA_FALLBACK_WS_TIMEOUT: Duration = Duration::from_secs(15);
+const MTA_BLE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+
+static XIAOMI_P2P_WARM_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn xiaomi_warm_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    XIAOMI_P2P_WARM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn xiaomi_warmup_cache_key(peer: &LivePeer, ble_addr: u64) -> String {
+    let trimmed = peer.name.trim();
+    if trimmed.is_empty() {
+        format!("addr:{ble_addr:012x}")
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn is_warm_in_cache(cache: &HashMap<String, Instant>, key: &str, now: Instant) -> bool {
+    cache
+        .get(key)
+        .is_some_and(|seen| now.saturating_duration_since(*seen) < XIAOMI_P2P_WARM_TTL)
+}
+
+fn record_warm_in_cache(cache: &mut HashMap<String, Instant>, key: &str, now: Instant) {
+    cache.retain(|_, seen| now.saturating_duration_since(*seen) < XIAOMI_P2P_WARM_TTL);
+    cache.insert(key.to_owned(), now);
+}
+
+fn should_run_xiaomi_p2p_warmup(
+    brand: OemBrand,
+    wfd_mode: WfdStartMode,
+    ssid: &str,
+    is_warm: bool,
+    skip_env: bool,
+) -> bool {
+    brand == OemBrand::Xiaomi
+        && wfd_mode.should_omit_ssid_psk()
+        && ssid.is_empty()
+        && !is_warm
+        && !skip_env
+}
+
+fn should_fallback_to_xiaomi_mishare(err: &TransferError, tcp_accepted_before_err: bool) -> bool {
+    if tcp_accepted_before_err {
+        return false;
+    }
+    matches!(
+        err,
+        TransferError::Timeout(_) | TransferError::Ble(_) | TransferError::WifiDirect(_)
+    )
+}
+
+fn generate_warmup_ssid() -> String {
+    let bytes = uuid::Uuid::new_v4();
+    let raw = bytes.as_bytes();
+    format!("DIRECT-WU-{:02X}{:02X}{:02X}", raw[0], raw[1], raw[2])
+}
+
+async fn sleep_cancellable(
+    duration: Duration,
+    cancel: &TransferCancelToken,
+) -> Result<(), TransferError> {
+    let deadline = tokio::time::Instant::now() + duration;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let step = (deadline - now).min(Duration::from_millis(200));
+        tokio::time::sleep(step).await;
+    }
+}
+
+async fn resolve_mta_ble_address(
+    ble_bus: &Arc<BleRadioBus>,
+    peer: &LivePeer,
+    timeout: Duration,
+    cancel: &TransferCancelToken,
+) -> Option<u64> {
+    if let Some(addr) = peer.ble_address {
+        return Some(addr);
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let Ok(mut sub) = ble_bus.subscribe() else {
+        return None;
+    };
+    let mut accumulator = BleSightingAccumulator::new();
+    let mut seen_peers: HashMap<String, (String, bool)> = HashMap::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::select! {
+            maybe_frame = sub.recv() => {
+                let frame = maybe_frame?;
+                if let Some(mta_peer) = decode_mta_peer(&frame, &mut accumulator, &mut seen_peers)
+                    && mta_peer.brand == peer.brand
+                    && mta_peer.name == peer.name
+                    && let Some(addr) = mta_peer.ble_address
+                {
+                    debug!(
+                        peer = %peer.name,
+                        ble_mac = %format_ble_mac(addr),
+                        "[BLE] Resolved live MTA GATT address from discovery bus"
+                    );
+                    return Some(addr);
+                }
+            }
+            _ = tick.tick() => {}
+        }
+    }
+}
 
 pub(crate) fn send_path_from_env() -> SendPath {
     let raw = runtime_env::get(SEND_PATH_ENV);
@@ -297,7 +429,7 @@ pub(crate) fn send_path_from_env() -> SendPath {
     }
 }
 
-async fn run_send_files(
+pub(crate) async fn run_send_files(
     ble_bus: Arc<BleRadioBus>,
     local_device_name: String,
     peer: LivePeer,
@@ -306,26 +438,123 @@ async fn run_send_files(
     events_tx: mpsc::UnboundedSender<TransferEvent>,
 ) -> Result<TransferOutcomeInfo, TransferError> {
     let path = send_path_from_env();
-    let xiaomi_target = match path {
-        SendPath::PureMta => None,
-        SendPath::Auto => peer.xiaomi_device_id,
-        SendPath::XiaomiOnly => Some(peer.xiaomi_device_id.ok_or_else(|| {
-            TransferError::Ble(
-                "ZENSHARE_SEND_PATH=mishare 需要 0x038F 设备号，请改选 mishare:* 设备条目"
-                    .to_owned(),
-            )
-        })?),
-    };
+    let is_xiaomi = peer.brand == OemBrand::Xiaomi || peer.xiaomi_device_id.is_some();
 
     debug!(
         ?path,
+        is_xiaomi,
         xiaomi_device_id = ?peer.xiaomi_device_id,
         peer = %peer.name,
         ble = ?peer.ble_address,
         "[SEND] protocol path selected"
     );
 
-    if let Some(target_phone_id) = xiaomi_target {
+    match path {
+        SendPath::PureMta => {
+            let mut mta_peer = peer;
+            if mta_peer.ble_address.is_none() {
+                mta_peer.ble_address =
+                    resolve_mta_ble_address(&ble_bus, &mta_peer, MTA_BLE_RESOLVE_TIMEOUT, &cancel)
+                        .await;
+            }
+            if cancel.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            run_send_generic_mta(local_device_name, mta_peer, paths, cancel, events_tx).await
+        }
+        SendPath::XiaomiOnly => {
+            let target_phone_id = peer.xiaomi_device_id.ok_or_else(|| {
+                TransferError::Ble(
+                    "ZENSHARE_SEND_PATH=mishare 需要 0x038F 设备号，请改选 mishare:* 设备条目"
+                        .to_owned(),
+                )
+            })?;
+            crate::xiaomi_mishare_send::run_send_xiaomi_mishare(
+                ble_bus,
+                local_device_name,
+                peer,
+                target_phone_id,
+                paths,
+                cancel,
+                events_tx,
+            )
+            .await
+        }
+        SendPath::Auto if !is_xiaomi => {
+            run_send_generic_mta(local_device_name, peer, paths, cancel, events_tx).await
+        }
+        SendPath::Auto => {
+            run_send_xiaomi_auto(ble_bus, local_device_name, peer, paths, cancel, events_tx).await
+        }
+    }
+}
+
+async fn run_send_xiaomi_auto(
+    ble_bus: Arc<BleRadioBus>,
+    local_device_name: String,
+    peer: LivePeer,
+    paths: Vec<PathBuf>,
+    cancel: TransferCancelToken,
+    events_tx: mpsc::UnboundedSender<TransferEvent>,
+) -> Result<TransferOutcomeInfo, TransferError> {
+    if let Some(ble_addr) =
+        resolve_mta_ble_address(&ble_bus, &peer, MTA_BLE_RESOLVE_TIMEOUT, &cancel).await
+    {
+        let mut mta_peer = peer.clone();
+        mta_peer.ble_address = Some(ble_addr);
+        let connect_timeout = if peer.xiaomi_device_id.is_some() {
+            XIAOMI_MTA_FALLBACK_WS_TIMEOUT
+        } else {
+            WS_CONNECT_TIMEOUT
+        };
+        match run_send_generic_mta_with_options(
+            local_device_name.clone(),
+            mta_peer,
+            paths.clone(),
+            cancel.clone(),
+            events_tx.clone(),
+            connect_timeout,
+        )
+        .await
+        {
+            Ok(outcome) => return Ok(outcome),
+            Err((err, tcp_accepted)) => {
+                let Some(target_phone_id) = peer.xiaomi_device_id else {
+                    return Err(err);
+                };
+                if !should_fallback_to_xiaomi_mishare(&err, tcp_accepted) {
+                    return Err(err);
+                }
+                warn!(
+                    peer = %peer.name,
+                    phone_id = format_args!("{target_phone_id:04x}"),
+                    error = %err,
+                    "[SEND] Xiaomi concurrent MTA P2P did not connect; falling back to 0x038F MiShare V1"
+                );
+                return crate::xiaomi_mishare_send::run_send_xiaomi_mishare(
+                    ble_bus,
+                    local_device_name,
+                    peer,
+                    target_phone_id,
+                    paths,
+                    cancel,
+                    events_tx,
+                )
+                .await;
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+
+    if let Some(target_phone_id) = peer.xiaomi_device_id {
+        info!(
+            peer = %peer.name,
+            phone_id = format_args!("{target_phone_id:04x}"),
+            "[SEND] Xiaomi peer has no live MTA BLE address within discovery window; using 0x038F MiShare V1"
+        );
         return crate::xiaomi_mishare_send::run_send_xiaomi_mishare(
             ble_bus,
             local_device_name,
@@ -360,33 +589,20 @@ fn parse_optional_bool_env(key: &str) -> Option<bool> {
     ))
 }
 
-const fn is_oplus_brand(brand: OemBrand) -> bool {
-    matches!(brand, OemBrand::Oppo | OemBrand::OnePlus | OemBrand::Realme)
-}
-
 fn select_mta_send_strategy(
-    brand: OemBrand,
     wfd_mode_override: Option<WfdStartMode>,
     allow_empty_override: Option<bool>,
 ) -> MtaSendStrategy {
     match wfd_mode_override {
-        Some(mode) => {
-            let default_allow_empty = mode.should_omit_ssid_psk() && is_oplus_brand(brand);
-            MtaSendStrategy {
-                wfd_mode: mode,
-                allow_empty_creds: allow_empty_override.unwrap_or(default_allow_empty),
-                reason: "env-override",
-            }
-        }
-        None if is_oplus_brand(brand) => MtaSendStrategy {
-            wfd_mode: WfdStartMode::P2pMacAutoGo,
-            allow_empty_creds: allow_empty_override.unwrap_or(true),
-            reason: "oplus-p2p-mac-concurrent",
+        Some(mode) => MtaSendStrategy {
+            wfd_mode: mode,
+            allow_empty_creds: allow_empty_override.unwrap_or(mode.should_omit_ssid_psk()),
+            reason: "env-override",
         },
         None => MtaSendStrategy {
-            wfd_mode: WfdStartMode::LegacyCustom,
-            allow_empty_creds: allow_empty_override.unwrap_or(false),
-            reason: "default-legacy-softap",
+            wfd_mode: WfdStartMode::P2pMacAutoGo,
+            allow_empty_creds: allow_empty_override.unwrap_or(true),
+            reason: "mta-p2p-mac-concurrent",
         },
     }
 }
@@ -451,7 +667,6 @@ struct PreparedMtaWifi {
 
 async fn prepare_mta_wifi_session(peer: &LivePeer) -> Result<PreparedMtaWifi, TransferError> {
     let strategy = select_mta_send_strategy(
-        peer.brand,
         wfd_start_mode_override_from_env(),
         parse_optional_bool_env("ZENSHARE_MTA_ALLOW_EMPTY_CREDS"),
     );
@@ -481,17 +696,17 @@ async fn prepare_mta_wifi_session(peer: &LivePeer) -> Result<PreparedMtaWifi, Tr
     let (mac_mode, local_mac) = select_local_mac(&adapter_info);
     ensure_mta_credentials(&actual_ssid, &actual_psk, strategy.allow_empty_creds)?;
     if strategy.allow_empty_creds && (actual_ssid.is_empty() || actual_psk.is_empty()) {
-        if strategy.reason == "oplus-p2p-mac-concurrent" {
-            info!(
-                go_p2p_mac = %local_mac,
-                strategy = strategy.reason,
-                "[MTA] P2pInfo carrying empty SSID/PSK + GO P2P MAC for OPLUS concurrent P2P"
-            );
-        } else {
+        if strategy.reason == "env-override" {
             warn!(
                 go_p2p_mac = %local_mac,
                 strategy = strategy.reason,
                 "[MTA] P2pInfo carrying empty SSID/PSK + GO P2P MAC (explicit env override)"
+            );
+        } else {
+            info!(
+                go_p2p_mac = %local_mac,
+                strategy = strategy.reason,
+                "[MTA] P2pInfo carrying empty SSID/PSK + GO P2P MAC for concurrent P2P"
             );
         }
     }
@@ -519,6 +734,78 @@ async fn prepare_mta_wifi_session(peer: &LivePeer) -> Result<PreparedMtaWifi, Tr
     })
 }
 
+async fn run_xiaomi_p2p_warmup(
+    ble_addr: u64,
+    cache_key: &str,
+    local_mac: &str,
+    server_port: u16,
+    cancel: &TransferCancelToken,
+) -> Result<(), TransferError> {
+    let warmup_ssid = generate_warmup_ssid();
+    let warmup_psk = generate_random_psk();
+    let warmup_sender_id = generate_sender_id();
+    info!(
+        %warmup_ssid,
+        %local_mac,
+        server_port,
+        "[MTA] Stage 1: sending synthetic FAST P2P warmup to populate Xiaomi mPeers cache"
+    );
+    gatt_exchange_p2p_credentials(
+        ble_addr,
+        warmup_sender_id,
+        warmup_ssid,
+        warmup_psk,
+        local_mac.to_owned(),
+        server_port,
+    )
+    .await?;
+
+    sleep_cancellable(XIAOMI_WARMUP_WAIT, cancel).await?;
+
+    let poll_deadline = tokio::time::Instant::now() + XIAOMI_WARMUP_POLL_TIMEOUT;
+    let mut idle_confirmed = false;
+    while tokio::time::Instant::now() < poll_deadline {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        match gatt_read_peer_device_info(ble_addr).await {
+            Ok(info) if info.state == 0 => {
+                info!(
+                    state = info.state,
+                    "[MTA] Stage 1 warmup settled (peer DeviceInfo.state=0 IDLE)"
+                );
+                idle_confirmed = true;
+                break;
+            }
+            Ok(info) => {
+                debug!(
+                    state = info.state,
+                    "[MTA] Peer still busy after Stage 1 warmup; polling again"
+                );
+            }
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    "[MTA] GATT DeviceInfo poll during Stage 1 warmup failed; retrying"
+                );
+            }
+        }
+        let remaining = poll_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        sleep_cancellable(remaining.min(XIAOMI_WARMUP_POLL_INTERVAL), cancel).await?;
+    }
+    if !idle_confirmed {
+        sleep_cancellable(Duration::from_millis(500), cancel).await?;
+    }
+
+    if let Ok(mut cache) = xiaomi_warm_cache().lock() {
+        record_warm_in_cache(&mut cache, cache_key, Instant::now());
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_send_generic_mta(
     local_device_name: String,
     peer: LivePeer,
@@ -526,22 +813,68 @@ pub(crate) async fn run_send_generic_mta(
     cancel: TransferCancelToken,
     events_tx: mpsc::UnboundedSender<TransferEvent>,
 ) -> Result<TransferOutcomeInfo, TransferError> {
+    run_send_generic_mta_with_options(
+        local_device_name,
+        peer,
+        paths,
+        cancel,
+        events_tx,
+        WS_CONNECT_TIMEOUT,
+    )
+    .await
+    .map_err(|(err, _)| err)
+}
+
+async fn maybe_run_xiaomi_p2p_warmup(
+    peer: &LivePeer,
+    ble_addr: u64,
+    cache_key: &str,
+    wifi: &PreparedMtaWifi,
+    server_port: u16,
+    cancel: &TransferCancelToken,
+) -> Result<(), TransferError> {
+    let is_warm = xiaomi_warm_cache()
+        .lock()
+        .is_ok_and(|cache| is_warm_in_cache(&cache, cache_key, Instant::now()));
+    if should_run_xiaomi_p2p_warmup(
+        peer.brand,
+        wifi.wfd_ap.mode(),
+        &wifi.ssid,
+        is_warm,
+        runtime_env::is_enabled(SKIP_WARMUP_ENV),
+    ) {
+        run_xiaomi_p2p_warmup(ble_addr, cache_key, &wifi.local_mac, server_port, cancel).await?;
+    }
+    Ok(())
+}
+
+async fn run_send_generic_mta_with_options(
+    local_device_name: String,
+    peer: LivePeer,
+    paths: Vec<PathBuf>,
+    cancel: TransferCancelToken,
+    events_tx: mpsc::UnboundedSender<TransferEvent>,
+    ws_connect_timeout: Duration,
+) -> Result<TransferOutcomeInfo, (TransferError, bool)> {
     let Some(ble_addr) = peer.ble_address else {
-        return Err(TransferError::Ble(
-            "该设备当前缺少在线蓝牙地址，请等待扫描刷新后再试".to_owned(),
+        return Err((
+            TransferError::Ble("该设备当前缺少在线蓝牙地址，请等待扫描刷新后再试".to_owned()),
+            false,
         ));
     };
 
     let _ = events_tx.send(TransferEvent::Phase(TransferPhase::Preparing));
-    let (zip_files, specs) =
-        collect_zip_inputs(&paths).map_err(|e| TransferError::InvalidFiles(e.to_string()))?;
+    let (zip_files, specs) = collect_zip_inputs(&paths)
+        .map_err(|e| (TransferError::InvalidFiles(e.to_string()), false))?;
 
     if cancel.is_cancelled() {
-        return Err(TransferError::Cancelled);
+        return Err((TransferError::Cancelled, false));
     }
 
     let _ = events_tx.send(TransferEvent::Phase(TransferPhase::StartingWifiDirect));
-    let wifi = prepare_mta_wifi_session(&peer).await?;
+    let wifi = prepare_mta_wifi_session(&peer)
+        .await
+        .map_err(|e| (e, false))?;
     let sender_id = generate_sender_id();
 
     let (server, outcome_rx) = MtaSenderServer::bind(
@@ -553,23 +886,45 @@ pub(crate) async fn run_send_generic_mta(
         cancel.clone(),
         events_tx.clone(),
     )
-    .await?;
+    .await
+    .map_err(|e| (e, false))?;
+    let tcp_accepted_handle = server.tcp_accepted_handle();
 
     if cancel.is_cancelled() {
+        let accepted = tcp_accepted_handle.load(Ordering::Relaxed) > 0;
         server.shutdown();
-        return Err(TransferError::Cancelled);
+        return Err((TransferError::Cancelled, accepted));
     }
 
     let _ = events_tx.send(TransferEvent::Phase(TransferPhase::GattHandshake));
-    let peer_info = gatt_exchange_p2p_credentials(
+
+    let cache_key = xiaomi_warmup_cache_key(&peer, ble_addr);
+    if let Err(err) =
+        maybe_run_xiaomi_p2p_warmup(&peer, ble_addr, &cache_key, &wifi, server.port(), &cancel)
+            .await
+    {
+        let accepted = tcp_accepted_handle.load(Ordering::Relaxed) > 0;
+        server.shutdown();
+        return Err((err, accepted));
+    }
+
+    let peer_info = match gatt_exchange_p2p_credentials(
         ble_addr,
         sender_id,
         wifi.ssid.clone(),
-        wifi.psk,
+        wifi.psk.clone(),
         wifi.local_mac.clone(),
         server.port(),
     )
-    .await?;
+    .await
+    {
+        Ok(info) => info,
+        Err(err) => {
+            let accepted = tcp_accepted_handle.load(Ordering::Relaxed) > 0;
+            server.shutdown();
+            return Err((err, accepted));
+        }
+    };
 
     info!(
         peer = %peer.name,
@@ -579,14 +934,49 @@ pub(crate) async fn run_send_generic_mta(
     );
 
     let _ = events_tx.send(TransferEvent::Phase(TransferPhase::WaitingPeerConnect));
-    let heartbeat_guard = spawn_wait_heartbeat(&wifi.adapter_info, server.tcp_accepted_handle());
-    let wait_res = server.wait_for_completion(outcome_rx).await;
+    let bytes_sent = await_wss_transfer_completion(
+        &server,
+        outcome_rx,
+        &wifi,
+        peer.brand,
+        &cache_key,
+        ws_connect_timeout,
+    )
+    .await?;
+
+    Ok(TransferOutcomeInfo {
+        peer_p2p_mac: Some(peer_info.mac),
+        bytes_sent,
+    })
+}
+
+async fn await_wss_transfer_completion(
+    server: &MtaSenderServer,
+    outcome_rx: oneshot::Receiver<crate::http_sender::WsOutcome>,
+    wifi: &PreparedMtaWifi,
+    brand: OemBrand,
+    cache_key: &str,
+    ws_connect_timeout: Duration,
+) -> Result<u64, (TransferError, bool)> {
+    let tcp_accepted_handle = server.tcp_accepted_handle();
+    let heartbeat_guard =
+        spawn_wait_heartbeat(&wifi.adapter_info, Arc::clone(&tcp_accepted_handle));
+    let wait_res = server
+        .wait_for_completion_with_connect_timeout(outcome_rx, ws_connect_timeout)
+        .await;
     drop(heartbeat_guard);
 
-    let bytes_sent = match wait_res {
-        Ok(bytes) => bytes,
-        Err(TransferError::Timeout(msg)) if server.tcp_accepted_count() == 0 => {
-            return Err(diagnose_ws_timeout(
+    match wait_res {
+        Ok(bytes) => {
+            if brand == OemBrand::Xiaomi
+                && let Ok(mut cache) = xiaomi_warm_cache().lock()
+            {
+                record_warm_in_cache(&mut cache, cache_key, Instant::now());
+            }
+            Ok(bytes)
+        }
+        Err(TransferError::Timeout(msg)) if server.tcp_accepted_count() == 0 => Err((
+            diagnose_ws_timeout(
                 &msg,
                 &wifi.adapter_info,
                 &wifi.wfd_ap,
@@ -594,15 +984,14 @@ pub(crate) async fn run_send_generic_mta(
                 &wifi.local_mac,
                 &wifi.ssid,
             )
-            .await);
+            .await,
+            false,
+        )),
+        Err(err) => {
+            let accepted = tcp_accepted_handle.load(Ordering::Relaxed) > 0;
+            Err((err, accepted))
         }
-        Err(err) => return Err(err),
-    };
-
-    Ok(TransferOutcomeInfo {
-        peer_p2p_mac: Some(peer_info.mac),
-        bytes_sent,
-    })
+    }
 }
 
 pub(crate) async fn probe_windows_radios() -> RadioCheck {
@@ -1021,32 +1410,18 @@ mod tests {
     }
 
     #[test]
-    fn oplus_brands_default_to_concurrent_p2p_mac_while_others_stay_legacy_softap() {
-        for brand in [OemBrand::Oppo, OemBrand::OnePlus, OemBrand::Realme] {
-            assert_eq!(
-                select_mta_send_strategy(brand, None, None),
-                MtaSendStrategy {
-                    wfd_mode: WfdStartMode::P2pMacAutoGo,
-                    allow_empty_creds: true,
-                    reason: "oplus-p2p-mac-concurrent",
-                }
-            );
-        }
-
-        for brand in [OemBrand::Xiaomi, OemBrand::Vivo, OemBrand::GenericMta] {
-            assert_eq!(
-                select_mta_send_strategy(brand, None, None),
-                MtaSendStrategy {
-                    wfd_mode: WfdStartMode::LegacyCustom,
-                    allow_empty_creds: false,
-                    reason: "default-legacy-softap",
-                }
-            );
-        }
-
-        // Explicit env overrides always win over brand defaults.
+    fn mta_send_defaults_to_concurrent_p2p_mac_with_env_overrides() {
         assert_eq!(
-            select_mta_send_strategy(OemBrand::Oppo, Some(WfdStartMode::LegacyCustom), None),
+            select_mta_send_strategy(None, None),
+            MtaSendStrategy {
+                wfd_mode: WfdStartMode::P2pMacAutoGo,
+                allow_empty_creds: true,
+                reason: "mta-p2p-mac-concurrent",
+            }
+        );
+
+        assert_eq!(
+            select_mta_send_strategy(Some(WfdStartMode::LegacyCustom), None),
             MtaSendStrategy {
                 wfd_mode: WfdStartMode::LegacyCustom,
                 allow_empty_creds: false,
@@ -1054,22 +1429,26 @@ mod tests {
             }
         );
         assert_eq!(
-            select_mta_send_strategy(OemBrand::Oppo, None, Some(false)),
+            select_mta_send_strategy(None, Some(false)),
             MtaSendStrategy {
                 wfd_mode: WfdStartMode::P2pMacAutoGo,
                 allow_empty_creds: false,
-                reason: "oplus-p2p-mac-concurrent",
+                reason: "mta-p2p-mac-concurrent",
             }
         );
         assert_eq!(
-            select_mta_send_strategy(
-                OemBrand::Xiaomi,
-                Some(WfdStartMode::P2pMacAutoGo),
-                Some(true)
-            ),
+            select_mta_send_strategy(Some(WfdStartMode::P2pMacAutoGo), None),
             MtaSendStrategy {
                 wfd_mode: WfdStartMode::P2pMacAutoGo,
                 allow_empty_creds: true,
+                reason: "env-override",
+            }
+        );
+        assert_eq!(
+            select_mta_send_strategy(Some(WfdStartMode::P2pMacAutoGo), Some(false)),
+            MtaSendStrategy {
+                wfd_mode: WfdStartMode::P2pMacAutoGo,
+                allow_empty_creds: false,
                 reason: "env-override",
             }
         );
@@ -1119,5 +1498,107 @@ mod tests {
             true,
             &TransferError::Cancelled
         ));
+    }
+
+    #[test]
+    fn xiaomi_p2p_warmup_policy_gates_on_brand_mode_cache_and_env() {
+        assert!(should_run_xiaomi_p2p_warmup(
+            OemBrand::Xiaomi,
+            WfdStartMode::P2pMacAutoGo,
+            "",
+            false,
+            false
+        ));
+        assert!(!should_run_xiaomi_p2p_warmup(
+            OemBrand::Oppo,
+            WfdStartMode::P2pMacAutoGo,
+            "",
+            false,
+            false
+        ));
+        assert!(!should_run_xiaomi_p2p_warmup(
+            OemBrand::Xiaomi,
+            WfdStartMode::LegacyCustom,
+            "",
+            false,
+            false
+        ));
+        assert!(!should_run_xiaomi_p2p_warmup(
+            OemBrand::Xiaomi,
+            WfdStartMode::P2pMacAutoGo,
+            "DIRECT-XY",
+            false,
+            false
+        ));
+        assert!(!should_run_xiaomi_p2p_warmup(
+            OemBrand::Xiaomi,
+            WfdStartMode::P2pMacAutoGo,
+            "",
+            true,
+            false
+        ));
+        assert!(!should_run_xiaomi_p2p_warmup(
+            OemBrand::Xiaomi,
+            WfdStartMode::P2pMacAutoGo,
+            "",
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn xiaomi_fallback_only_allows_pre_wss_connection_failures() {
+        assert!(should_fallback_to_xiaomi_mishare(
+            &TransferError::Timeout("ws timeout".to_owned()),
+            false
+        ));
+        assert!(should_fallback_to_xiaomi_mishare(
+            &TransferError::Ble("0x9955 missing".to_owned()),
+            false
+        ));
+        assert!(should_fallback_to_xiaomi_mishare(
+            &TransferError::WifiDirect("aborted".to_owned()),
+            false
+        ));
+        assert!(!should_fallback_to_xiaomi_mishare(
+            &TransferError::Timeout("user accept timeout".to_owned()),
+            true
+        ));
+        assert!(!should_fallback_to_xiaomi_mishare(
+            &TransferError::Rejected,
+            false
+        ));
+        assert!(!should_fallback_to_xiaomi_mishare(
+            &TransferError::Cancelled,
+            false
+        ));
+        assert!(!should_fallback_to_xiaomi_mishare(
+            &TransferError::InvalidFiles("missing".to_owned()),
+            false
+        ));
+    }
+
+    #[test]
+    fn xiaomi_warm_cache_respects_ttl_and_prunes_stale_entries() {
+        let mut cache = HashMap::new();
+        let t0 = Instant::now();
+        record_warm_in_cache(&mut cache, "mi 10s", t0);
+
+        let t_within = t0 + Duration::from_secs(20);
+        assert!(is_warm_in_cache(&cache, "mi 10s", t_within));
+
+        let t_expired = t0 + XIAOMI_P2P_WARM_TTL + Duration::from_secs(1);
+        assert!(!is_warm_in_cache(&cache, "mi 10s", t_expired));
+
+        record_warm_in_cache(&mut cache, "xiaomi 15", t_expired);
+        assert!(!cache.contains_key("mi 10s"));
+        assert!(is_warm_in_cache(&cache, "xiaomi 15", t_expired));
+    }
+
+    #[test]
+    fn generated_warmup_ssid_uses_synthetic_direct_prefix() {
+        let ssid = generate_warmup_ssid();
+        assert!(ssid.starts_with("DIRECT-WU-"), "unexpected ssid: {ssid}");
+        assert_eq!(ssid.len(), "DIRECT-WU-001122".len());
     }
 }

@@ -126,16 +126,22 @@ pub fn parse_brand_service_data(uuid16: u16, payload: &[u8]) -> Option<BrandAdvI
         return None;
     }
     let high = ((uuid16 >> 8) & 0xFF) as u8;
-    if high != 0 && high != 1 {
+    let brand_id = (uuid16 & 0xFF) as u8;
+    let brand = OemBrand::from_mta_brand_id(brand_id);
+    // Standard MTA uses high byte 0x00 / 0x01; Xiaomi HyperOS extends high byte flags
+    // (e.g. 0x1B1E on Mi 10S where low byte 30=Xiaomi and bit 0=5GHz).
+    let is_standard = high == 0 || high == 1;
+    let is_known_oem_extended =
+        (high & 0xE0) == 0 && !matches!(brand, OemBrand::GenericMta | OemBrand::Unknown(_));
+    if !is_standard && !is_known_oem_extended {
         return None;
     }
-    let brand_id = (uuid16 & 0xFF) as u8;
     let mut random_prefix = [0u8; 6];
     random_prefix.copy_from_slice(payload);
     Some(BrandAdvInfo {
-        supports_5ghz: high == 1,
+        supports_5ghz: (high & 0x01) != 0,
         brand_id,
-        brand: OemBrand::from_mta_brand_id(brand_id),
+        brand,
         random_prefix,
     })
 }
@@ -463,6 +469,41 @@ mod tests {
         assert_eq!(sighting.brand_id, Some(10));
         assert_eq!(sighting.name, "OPPO R15");
         assert_eq!(sighting.sender_id, "7878");
+        assert!(sighting.supports_5ghz);
+    }
+
+    #[test]
+    fn parses_xiaomi_hyperos_extended_brand_flags_0x1b1e() {
+        let mut acc = BleSightingAccumulator::new();
+        let t0 = Instant::now();
+
+        let p1 = RawBleFrame {
+            ble_address: 0x6fd1_dcc6_285c,
+            rssi: -52,
+            local_name: None,
+            service_uuids: &[],
+            service_data_16: &[(0x1B1E, &[0x08, 0x80, 0x00, 0x00, 0x00, 0x00])],
+        };
+        assert!(acc.ingest(&p1, t0).is_none());
+
+        let sr_payload: [u8; 27] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x80, b'M', b'i', b' ', b'1', b'0', b'S', 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 1,
+        ];
+        let p2 = RawBleFrame {
+            ble_address: 0x6fd1_dcc6_285c,
+            rssi: -55,
+            local_name: None,
+            service_uuids: &[],
+            service_data_16: &[(SCAN_RESPONSE_SERVICE_DATA_UUID16, &sr_payload)],
+        };
+        let sighting = acc
+            .ingest(&p2, t0 + Duration::from_millis(15))
+            .expect("merged xiaomi hyperos sighting");
+        assert_eq!(sighting.brand, OemBrand::Xiaomi);
+        assert_eq!(sighting.brand_id, Some(30));
+        assert_eq!(sighting.name, "Mi 10S");
+        assert_eq!(sighting.sender_id, "0880");
         assert!(sighting.supports_5ghz);
     }
 }

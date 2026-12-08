@@ -35,7 +35,7 @@ use zenshare_mta::ws::WsMessage;
 use crate::adapter::{TransferCancelToken, TransferError, TransferEvent};
 use crate::tls::build_ephemeral_server_config;
 
-const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(35);
+pub(crate) const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(35);
 const USER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(45);
 const FINAL_STATUS_GRACE: Duration = Duration::from_secs(5);
 
@@ -262,13 +262,23 @@ impl MtaSenderServer {
     /// Wait for the peer to connect over WSS, accept, download the ZIP stream, and report completion.
     pub async fn wait_for_completion(
         &self,
+        outcome_rx: oneshot::Receiver<WsOutcome>,
+    ) -> Result<u64, TransferError> {
+        self.wait_for_completion_with_connect_timeout(outcome_rx, WS_CONNECT_TIMEOUT)
+            .await
+    }
+
+    /// Wait for the peer to connect over WSS within `connect_timeout`, accept, download the ZIP stream, and report completion.
+    pub async fn wait_for_completion_with_connect_timeout(
+        &self,
         mut outcome_rx: oneshot::Receiver<WsOutcome>,
+        connect_timeout: Duration,
     ) -> Result<u64, TransferError> {
         let cancel = &self.shared.cancel;
 
         tokio::select! {
             () = poll_cancelled(cancel) => return Err(TransferError::Cancelled),
-            res = tokio::time::timeout(WS_CONNECT_TIMEOUT, self.shared.ws_connected.notified()) => {
+            res = tokio::time::timeout(connect_timeout, self.shared.ws_connected.notified()) => {
                 if res.is_err() {
                     return Err(TransferError::Timeout("peer did not connect to WebSocket".to_owned()));
                 }

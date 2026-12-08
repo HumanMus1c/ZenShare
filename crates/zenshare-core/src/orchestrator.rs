@@ -126,7 +126,7 @@ struct InnerState {
     remembered: RememberedDeviceStore,
     history: TransferHistoryStore,
     live_peers: HashMap<String, LivePeer>,
-    oplus_mta_addrs: HashMap<String, (u64, Instant)>,
+    mta_addrs_by_name: HashMap<(OemBrand, String), (u64, Instant)>,
     discovery_handle: Option<DiscoveryHandle>,
     receiver_handle: Option<ReceiverHandle>,
     running_transfer: Option<RunningTransfer>,
@@ -156,34 +156,26 @@ fn ingest_live_peer_into_state(
     now_unix_ts: u64,
 ) {
     guard
-        .oplus_mta_addrs
+        .mta_addrs_by_name
         .retain(|_, (_, seen)| now_i.saturating_duration_since(*seen) <= PEER_STALE_TIMEOUT);
 
     if peer.key.starts_with("ble:")
-        && peer.brand == OemBrand::Xiaomi
-        && let Some(existing) = guard.live_peers.values_mut().find(|existing| {
-            existing.xiaomi_device_id.is_some()
-                && existing.name == peer.name
-                && now_i.saturating_duration_since(existing.seen_at) <= PEER_STALE_TIMEOUT
-        })
+        && (peer.brand == OemBrand::Xiaomi || is_oplus_brand(peer.brand))
     {
-        existing.seen_at = now_i;
-        if peer.rssi.is_some() {
-            existing.rssi = peer.rssi;
-        }
-        return;
-    }
-
-    if peer.key.starts_with("ble:") && is_oplus_brand(peer.brand) {
         if let Some(addr) = peer.ble_address {
             guard
-                .oplus_mta_addrs
-                .insert(peer.name.clone(), (addr, now_i));
+                .mta_addrs_by_name
+                .insert((peer.brand, peer.name.clone()), (addr, now_i));
         }
+        let target_is_xiaomi = peer.brand == OemBrand::Xiaomi;
         if let Some(existing) = guard.live_peers.values_mut().find(|existing| {
-            existing.protocol == ProtocolKind::OppoOShare
-                && existing.name == peer.name
+            existing.name == peer.name
                 && now_i.saturating_duration_since(existing.seen_at) <= PEER_STALE_TIMEOUT
+                && if target_is_xiaomi {
+                    existing.xiaomi_device_id.is_some()
+                } else {
+                    existing.protocol == ProtocolKind::OppoOShare
+                }
         }) {
             existing.seen_at = now_i;
             if peer.rssi.is_some() {
@@ -192,7 +184,7 @@ fn ingest_live_peer_into_state(
             if peer.ble_address.is_some() {
                 existing.ble_address = peer.ble_address;
             }
-            let changed_mem = guard.remembered.observe_sighting(
+            if guard.remembered.observe_sighting(
                 &existing.key,
                 &existing.name,
                 existing.brand,
@@ -200,8 +192,7 @@ fn ingest_live_peer_into_state(
                 existing.ble_address,
                 existing.supports_5ghz,
                 now_unix_ts,
-            );
-            if changed_mem {
+            ) {
                 let _ = guard.remembered.save();
             }
             return;
@@ -209,13 +200,31 @@ fn ingest_live_peer_into_state(
     }
 
     if peer.protocol == ProtocolKind::OppoOShare {
-        if let Some((mta_addr, seen)) = guard.oplus_mta_addrs.get(&peer.name)
-            && now_i.saturating_duration_since(*seen) <= PEER_STALE_TIMEOUT
+        if let Some((_, &(mta_addr, _))) = guard
+            .mta_addrs_by_name
+            .iter()
+            .filter(|((brand, name), (_, seen))| {
+                is_oplus_brand(*brand)
+                    && name == &peer.name
+                    && now_i.saturating_duration_since(*seen) <= PEER_STALE_TIMEOUT
+            })
+            .max_by_key(|(_, (_, seen))| *seen)
         {
-            peer.ble_address = Some(*mta_addr);
+            peer.ble_address = Some(mta_addr);
         }
         guard.live_peers.retain(|k, p| {
             !(k.starts_with("ble:") && is_oplus_brand(p.brand) && p.name == peer.name)
+        });
+    } else if peer.xiaomi_device_id.is_some() {
+        if let Some(&(mta_addr, seen)) = guard
+            .mta_addrs_by_name
+            .get(&(OemBrand::Xiaomi, peer.name.clone()))
+            && now_i.saturating_duration_since(seen) <= PEER_STALE_TIMEOUT
+        {
+            peer.ble_address = Some(mta_addr);
+        }
+        guard.live_peers.retain(|k, p| {
+            !(k.starts_with("ble:") && p.brand == OemBrand::Xiaomi && p.name == peer.name)
         });
     }
 
@@ -230,11 +239,6 @@ fn ingest_live_peer_into_state(
     );
     if changed_mem {
         let _ = guard.remembered.save();
-    }
-    if peer.xiaomi_device_id.is_some() {
-        guard.live_peers.retain(|k, p| {
-            !(k.starts_with("ble:") && p.brand == OemBrand::Xiaomi && p.name == peer.name)
-        });
     }
     guard.live_peers.insert(peer.key.clone(), peer);
 }
@@ -259,7 +263,7 @@ impl Orchestrator {
                 remembered,
                 history,
                 live_peers: HashMap::new(),
-                oplus_mta_addrs: HashMap::new(),
+                mta_addrs_by_name: HashMap::new(),
                 discovery_handle: None,
                 receiver_handle: None,
                 running_transfer: None,
@@ -1500,7 +1504,7 @@ mod tests {
             brand: OemBrand::Xiaomi,
             brand_id: Some(31),
             protocol: zenshare_mta::ProtocolKind::XiaomiMiShare,
-            ble_address: Some(0x5FC1_1122_3344),
+            ble_address: Some(0x75EF_C71D_B492),
             lan_address: None,
             xiaomi_device_id: Some(0xDAB7),
             supports_5ghz: true,
@@ -1508,7 +1512,7 @@ mod tests {
             seen_at: now,
         };
 
-        // Order 1: generic BLE arrives first, then Xiaomi MiShare 0x038F replaces it.
+        // Order 1: generic BLE arrives first, then Xiaomi MiShare 0x038F replaces it keeping MTA GATT MAC.
         {
             let mut guard = orch.inner.lock().await;
             ingest_live_peer_into_state(&mut guard, ble_peer.clone(), now, 100);
@@ -1516,18 +1520,24 @@ mod tests {
             assert_eq!(guard.live_peers.len(), 1);
             let surviving = guard.live_peers.get("mishare:dab7").expect("mishare key");
             assert_eq!(surviving.xiaomi_device_id, Some(0xDAB7));
+            assert_eq!(surviving.ble_address, Some(0x5FC1_1122_3344));
             assert_eq!(
                 surviving.protocol,
                 zenshare_mta::ProtocolKind::XiaomiMiShare
             );
 
-            // Order 2: generic BLE arrives again while fresh MiShare is already present.
+            // Order 2: MiShare arrived first in a fresh state, then generic BLE updates GATT MAC & RSSI.
+            guard.live_peers.clear();
+            guard.mta_addrs_by_name.clear();
+            ingest_live_peer_into_state(&mut guard, mishare_peer, now, 102);
             let mut ble_later = ble_peer;
             ble_later.rssi = Some(-45);
-            ingest_live_peer_into_state(&mut guard, ble_later, now + Duration::from_secs(1), 102);
+            ble_later.ble_address = Some(0x7711_2233_4455);
+            ingest_live_peer_into_state(&mut guard, ble_later, now + Duration::from_secs(1), 103);
             assert_eq!(guard.live_peers.len(), 1);
             let updated = guard.live_peers.get("mishare:dab7").expect("mishare key");
             assert_eq!(updated.xiaomi_device_id, Some(0xDAB7));
+            assert_eq!(updated.ble_address, Some(0x7711_2233_4455));
             assert_eq!(updated.rssi, Some(-45));
         }
     }
@@ -1598,7 +1608,7 @@ mod tests {
 
             // Order 2: OShare arrived earlier in a fresh state, then MTA updates GATT MAC & RSSI.
             guard.live_peers.clear();
-            guard.oplus_mta_addrs.clear();
+            guard.mta_addrs_by_name.clear();
             ingest_live_peer_into_state(&mut guard, oshare_peer, now, 102);
             let mut ble_later = ble_peer;
             ble_later.rssi = Some(-48);

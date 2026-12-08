@@ -680,11 +680,16 @@ async fn handle_send_direct(
     println!("Started direct transfer #{transfer_id}...");
 
     let mut last_phase = String::new();
+    let mut printed_hotspot = false;
     loop {
         let active = rx.borrow().active_transfer.clone();
         if let Some(active) = active
             && active.id == transfer_id
         {
+            if !printed_hotspot && let Some(ref hs) = active.hotspot {
+                println!("[Hotspot] ssid={} psk={}", hs.ssid, hs.psk);
+                printed_hotspot = true;
+            }
             let phase_name = format!("{:?}", active.phase);
             if phase_name != last_phase || active.phase == TransferPhase::Transferring {
                 println!(

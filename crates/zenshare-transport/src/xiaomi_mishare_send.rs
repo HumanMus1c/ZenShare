@@ -22,8 +22,8 @@ use crate::adapter::{
 };
 use crate::ble_bus::{BleAdvFrame, BleRadioBus};
 use crate::mta_windows::{
-    SendPath, diagnose_ws_timeout, probe_windows_radios, run_send_generic_mta, send_path_from_env,
-    spawn_wait_heartbeat, start_wfd_and_wait_adapter_with_mode,
+    diagnose_ws_timeout, probe_windows_radios, run_send_files, spawn_wait_heartbeat,
+    start_wfd_and_wait_adapter_with_mode,
 };
 use crate::windows_ble::{hex_encode, start_xiaomi_mishare_adv};
 use crate::windows_wfd::wfd_start_mode_from_env;
@@ -139,7 +139,9 @@ fn decode_xiaomi_mishare_ability(
                 brand: OemBrand::Xiaomi,
                 brand_id: Some(31),
                 protocol: ProtocolKind::XiaomiMiShare,
-                ble_address: Some(frame.ble_address),
+                // Keep `ble_address` unset here: the 0x038F advertiser RPA rotates independently and
+                // does not host GATT 0x9955; `orchestrator` merges the real MTA GATT address.
+                ble_address: None,
                 lan_address: None,
                 xiaomi_device_id: Some(sighting.device_id),
                 supports_5ghz: true,
@@ -461,23 +463,7 @@ impl ProtocolAdapter for XiaomiMiShareAdapter {
     ) -> BoxFuture<'_, Result<TransferOutcomeInfo, TransferError>> {
         let ble_bus = Arc::clone(&self.ble_bus);
         Box::pin(async move {
-            if send_path_from_env() == SendPath::PureMta {
-                return run_send_generic_mta(local_device_name, peer, paths, cancel, events_tx)
-                    .await;
-            }
-            let target_phone_id = peer.xiaomi_device_id.ok_or_else(|| {
-                TransferError::Ble("小米互传需要 0x038F 设备号，请重新扫描设备".to_owned())
-            })?;
-            run_send_xiaomi_mishare(
-                ble_bus,
-                local_device_name,
-                peer,
-                target_phone_id,
-                paths,
-                cancel,
-                events_tx,
-            )
-            .await
+            run_send_files(ble_bus, local_device_name, peer, paths, cancel, events_tx).await
         })
     }
 }

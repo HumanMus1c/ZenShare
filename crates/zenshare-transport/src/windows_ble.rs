@@ -534,6 +534,13 @@ pub async fn gatt_exchange_p2p_credentials(
     .map_err(|e| TransferError::Ble(format!("GATT worker panicked: {e}")))?
 }
 
+/// Connect via WinRT GATT to `ble_address` and read the peer's current `DeviceInfo` state.
+pub async fn gatt_read_peer_device_info(ble_address: u64) -> Result<DeviceInfo, TransferError> {
+    tokio::task::spawn_blocking(move || gatt_read_device_info_blocking(ble_address))
+        .await
+        .map_err(|e| TransferError::Ble(format!("GATT read worker panicked: {e}")))?
+}
+
 struct GattSessionGuard {
     session: Option<GattSession>,
     pdu_token: Option<i64>,
@@ -809,6 +816,17 @@ fn gatt_exchange_blocking(
     let _ = service.Close();
     let _ = device.Close();
     Ok(peer_info)
+}
+
+fn gatt_read_device_info_blocking(ble_address: u64) -> Result<DeviceInfo, TransferError> {
+    let (device, _) = open_ble_device(ble_address)?;
+    let session_guard = GattSessionGuard::open(&device);
+    let (service, _) = discover_mta_gatt_service(&device, ble_address, &session_guard)?;
+    let peer_info = read_peer_device_info(&service);
+    drop(session_guard);
+    let _ = service.Close();
+    let _ = device.Close();
+    peer_info
 }
 
 fn read_peer_device_info(service: &GattDeviceService) -> Result<DeviceInfo, TransferError> {
