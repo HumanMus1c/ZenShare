@@ -1,25 +1,31 @@
 //! Xiaomi MiShare (`0x038F` BLE + SoftAP/HTTPS `/api/1.0/*`) send adapter for Windows.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, info, warn};
+use zenshare_mta::ble::format_ble_mac;
 use zenshare_mta::xiaomi_mishare::{
-    MISHARE_HTTPS_PORT, XiaomiMiShareSessionParams, XiaomiMiShareVersion, build_cancel_packet,
-    build_transfer_request_packet, derive_session_credentials, sanitize_pc_short_name,
+    MISHARE_COMPANY_ID, MISHARE_HTTPS_PORT, XiaomiMiShareEvent, XiaomiMiShareResponse,
+    XiaomiMiShareSessionParams, XiaomiMiShareVersion, build_cancel_packet,
+    build_transfer_request_packet, derive_session_credentials, diagnose_manufacturer_payload,
+    parse_manufacturer_payload, sanitize_pc_short_name,
 };
-use zenshare_mta::{ProtocolKind, TransferPhase};
+use zenshare_mta::{OemBrand, ProtocolKind, TransferPhase};
 
 use crate::adapter::{
     BoxFuture, DiscoveryHandle, LivePeer, ProtocolAdapter, RadioCheck, TransferCancelToken,
     TransferError, TransferEvent, TransferOutcomeInfo,
 };
+use crate::ble_bus::{BleAdvFrame, BleRadioBus};
 use crate::mta_windows::{
     SendPath, diagnose_ws_timeout, probe_windows_radios, run_send_generic_mta, send_path_from_env,
     spawn_wait_heartbeat, start_wfd_and_wait_adapter_with_mode,
 };
-use crate::windows_ble::{start_xiaomi_mishare_adv, subscribe_xiaomi_mishare_responses};
+use crate::windows_ble::{hex_encode, start_xiaomi_mishare_adv};
 use crate::windows_wfd::wfd_start_mode_from_env;
 use crate::xiaomi_mishare_server::{XiaomiMiShareServer, prepare_mishare_files};
 
@@ -100,8 +106,80 @@ async fn send_xiaomi_cancel_burst(pc_device_id: u16, target_phone_id: u16, task_
     }
 }
 
+fn decode_xiaomi_mishare_ability(
+    frame: &BleAdvFrame,
+    seen_peers: &mut HashMap<String, (String, u64)>,
+) -> Option<LivePeer> {
+    for (company_id, bytes) in &frame.manufacturer_sections {
+        if *company_id != MISHARE_COMPANY_ID {
+            continue;
+        }
+        debug!(
+            ble_mac = %format_ble_mac(frame.ble_address),
+            payload = %hex_encode(bytes),
+            verdict = diagnose_manufacturer_payload(bytes),
+            "[SCAN] Xiaomi 0x038F ManufacturerData"
+        );
+        if let Some(XiaomiMiShareEvent::Ability(sighting)) = parse_manufacturer_payload(bytes) {
+            let key = format!("mishare:{:04x}", sighting.device_id);
+            let signature = (sighting.name.clone(), frame.ble_address);
+            if seen_peers.get(&key) != Some(&signature) {
+                seen_peers.insert(key.clone(), signature);
+                debug!(
+                    %key,
+                    name = %sighting.name,
+                    xiaomi_id = format_args!("0x{:04x}", sighting.device_id),
+                    rssi = frame.rssi,
+                    "[SCAN] Discovered MiShare peer"
+                );
+            }
+            return Some(LivePeer {
+                key,
+                name: sighting.name,
+                brand: OemBrand::Xiaomi,
+                brand_id: Some(31),
+                protocol: ProtocolKind::XiaomiMiShare,
+                ble_address: Some(frame.ble_address),
+                lan_address: None,
+                xiaomi_device_id: Some(sighting.device_id),
+                supports_5ghz: true,
+                rssi: Some(frame.rssi),
+                seen_at: frame.received_at,
+            });
+        }
+    }
+    None
+}
+
+fn extract_xiaomi_response(
+    frame: &BleAdvFrame,
+    pc_device_id: u16,
+    task_id: u16,
+) -> Option<XiaomiMiShareResponse> {
+    for (company_id, bytes) in &frame.manufacturer_sections {
+        if *company_id != MISHARE_COMPANY_ID {
+            continue;
+        }
+        if let Some(XiaomiMiShareEvent::Response(resp)) = parse_manufacturer_payload(bytes) {
+            info!(
+                phone_id = format_args!("{:04x}", resp.phone_device_id),
+                pc_id = format_args!("{:04x}", resp.target_pc_device_id),
+                task_id = format_args!("{:04x}", resp.task_id),
+                accepted = resp.accepted,
+                error_code = resp.error_code,
+                "[MISHARE-BLE] Received phone response frame"
+            );
+            if resp.target_pc_device_id == pc_device_id && resp.task_id == task_id {
+                return Some(resp);
+            }
+        }
+    }
+    None
+}
+
 /// Send files to a Xiaomi peer using the proprietary `0x038F` BLE + HTTPS `/api/1.0/*` protocol.
 pub(crate) async fn run_send_xiaomi_mishare(
+    ble_bus: Arc<BleRadioBus>,
     local_device_name: String,
     peer: LivePeer,
     target_phone_id: u16,
@@ -193,7 +271,7 @@ pub(crate) async fn run_send_xiaomi_mishare(
         return Err(TransferError::Cancelled);
     }
 
-    let mut resp_rx = subscribe_xiaomi_mishare_responses();
+    let mut resp_sub = ble_bus.subscribe().map_err(TransferError::Ble)?;
     let req_pkt = build_transfer_request_packet(&XiaomiMiShareSessionParams {
         pc_device_id,
         target_phone_device_id: target_phone_id,
@@ -232,32 +310,27 @@ pub(crate) async fn run_send_xiaomi_mishare(
                     Err(_) => Err(TransferError::Server("小米互传传输通道意外关闭".to_owned())),
                 };
             }
-            resp_res = resp_rx.recv(), if !accepted_ble && !connected_http => {
-                match resp_res {
-                    Ok(resp) if resp.target_pc_device_id == pc_device_id && resp.task_id == task_id => {
-                        adv_guard.take();
-                        if !resp.accepted {
-                            if resp.error_code == 0x10 {
-                                break Err(TransferError::Rejected);
-                            }
-                            break Err(TransferError::Ble(format!(
-                                "对端手机当前无法接收（响应码 0x{:02x}）",
-                                resp.error_code
-                            )));
+            maybe_frame = resp_sub.recv(), if !accepted_ble && !connected_http => {
+                if let Some(frame) = maybe_frame
+                    && let Some(resp) = extract_xiaomi_response(&frame, pc_device_id, task_id)
+                {
+                    adv_guard.take();
+                    if !resp.accepted {
+                        if resp.error_code == 0x10 {
+                            break Err(TransferError::Rejected);
                         }
-                        accepted_ble = true;
-                        deadline = tokio::time::Instant::now() + connect_timeout;
-                        let _ = events_tx.send(TransferEvent::Phase(TransferPhase::WaitingPeerConnect));
-                        info!(
-                            phone_id = format_args!("{:04x}", resp.phone_device_id),
-                            "[MISHARE] Phone accepted transfer, waiting for Wi-Fi join & HTTPS /api/1.0/fileinfo"
-                        );
+                        break Err(TransferError::Ble(format!(
+                            "对端手机当前无法接收（响应码 0x{:02x}）",
+                            resp.error_code
+                        )));
                     }
-                    Ok(_)
-                    | Err(
-                        tokio::sync::broadcast::error::RecvError::Lagged(_)
-                        | tokio::sync::broadcast::error::RecvError::Closed,
-                    ) => {}
+                    accepted_ble = true;
+                    deadline = tokio::time::Instant::now() + connect_timeout;
+                    let _ = events_tx.send(TransferEvent::Phase(TransferPhase::WaitingPeerConnect));
+                    info!(
+                        phone_id = format_args!("{:04x}", resp.phone_device_id),
+                        "[MISHARE] Phone accepted transfer, waiting for Wi-Fi join & HTTPS /api/1.0/fileinfo"
+                    );
                 }
             }
             () = &mut client_notified, if !connected_http => {
@@ -298,6 +371,7 @@ pub(crate) async fn run_send_xiaomi_mishare(
         }
     };
 
+    drop(resp_sub);
     drop(heartbeat_guard);
     if result.is_ok() {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -311,28 +385,33 @@ pub(crate) async fn run_send_xiaomi_mishare(
     })
 }
 
-/// Windows adapter for Xiaomi proprietary MiShare (`0x038F` BLE + HTTPS `/api/1.0/*`).
-///
-/// Discovery currently shares [`crate::mta_windows::MtaWindowsAdapter`]'s single WinRT BLE
-/// watcher (`supports_discovery() == false`) to avoid duplicate OS radio watchers before the shared
-/// BLE bus lands.
-#[derive(Debug, Default)]
-pub struct XiaomiMiShareAdapter;
+/// Windows adapter for Xiaomi proprietary MiShare (`0x038F` BLE discovery/response + HTTPS `/api/1.0/*`).
+#[derive(Debug)]
+pub struct XiaomiMiShareAdapter {
+    ble_bus: Arc<BleRadioBus>,
+}
+
+impl Default for XiaomiMiShareAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl XiaomiMiShareAdapter {
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self::with_ble_bus(BleRadioBus::windows_shared())
+    }
+
+    #[must_use]
+    pub const fn with_ble_bus(ble_bus: Arc<BleRadioBus>) -> Self {
+        Self { ble_bus }
     }
 }
 
 impl ProtocolAdapter for XiaomiMiShareAdapter {
     fn kind(&self) -> ProtocolKind {
         ProtocolKind::XiaomiMiShare
-    }
-
-    fn supports_discovery(&self) -> bool {
-        false
     }
 
     fn supports_receive(&self) -> bool {
@@ -345,10 +424,28 @@ impl ProtocolAdapter for XiaomiMiShareAdapter {
 
     fn start_discovery(
         &self,
-        _peer_tx: mpsc::UnboundedSender<LivePeer>,
+        peer_tx: mpsc::UnboundedSender<LivePeer>,
     ) -> BoxFuture<'_, Result<DiscoveryHandle, String>> {
-        Box::pin(async {
-            let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
+        let ble_bus = Arc::clone(&self.ble_bus);
+        Box::pin(async move {
+            let mut sub = ble_bus.subscribe()?;
+            let (stop_tx, mut stop_rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let mut seen_peers: HashMap<String, (String, u64)> = HashMap::new();
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        maybe_frame = sub.recv() => {
+                            let Some(frame) = maybe_frame else { break };
+                            if let Some(peer) = decode_xiaomi_mishare_ability(&frame, &mut seen_peers)
+                                && peer_tx.send(peer).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
             Ok(DiscoveryHandle::new(stop_tx))
         })
     }
@@ -362,6 +459,7 @@ impl ProtocolAdapter for XiaomiMiShareAdapter {
         cancel: TransferCancelToken,
         events_tx: mpsc::UnboundedSender<TransferEvent>,
     ) -> BoxFuture<'_, Result<TransferOutcomeInfo, TransferError>> {
+        let ble_bus = Arc::clone(&self.ble_bus);
         Box::pin(async move {
             if send_path_from_env() == SendPath::PureMta {
                 return run_send_generic_mta(local_device_name, peer, paths, cancel, events_tx)
@@ -371,6 +469,7 @@ impl ProtocolAdapter for XiaomiMiShareAdapter {
                 TransferError::Ble("小米互传需要 0x038F 设备号，请重新扫描设备".to_owned())
             })?;
             run_send_xiaomi_mishare(
+                ble_bus,
                 local_device_name,
                 peer,
                 target_phone_id,
@@ -422,5 +521,124 @@ mod tests {
             resolve_hotspot_credentials("ap_mishare_1234", "derived1", "", ""),
             ("ap_mishare_1234".to_owned(), "derived1".to_owned())
         );
+    }
+
+    fn make_oppo_frames() -> (BleAdvFrame, BleAdvFrame) {
+        let now = std::time::Instant::now();
+        let mut s1 = vec![0x0A, 0x01];
+        s1.extend_from_slice(b"X5uP0x");
+        let mut s2 = vec![0x03, 0x07];
+        s2.extend_from_slice(&[
+            0x77, 0x4b, 0x72, 0x5a, 0x30, 0x30, 0x78, 0x78, 0x78, 0x78, b'O', b'P', b'P', b'O',
+            b' ', b'R', b'1', b'5', 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let f1 = BleAdvFrame {
+            ble_address: 0x6ae5_121b_5e02,
+            rssi: -58,
+            local_name: None,
+            service_uuids: Vec::new(),
+            service_data_16_raw: vec![s1],
+            manufacturer_sections: Vec::new(),
+            received_at: now,
+        };
+        let f2 = BleAdvFrame {
+            ble_address: 0x6ae5_121b_5e02,
+            rssi: -61,
+            local_name: None,
+            service_uuids: Vec::new(),
+            service_data_16_raw: vec![s2],
+            manufacturer_sections: Vec::new(),
+            received_at: now,
+        };
+        (f1, f2)
+    }
+
+    fn make_mi10s_frame() -> BleAdvFrame {
+        BleAdvFrame {
+            ble_address: 0x43f6_fbd6_f837,
+            rssi: -52,
+            local_name: None,
+            service_uuids: Vec::new(),
+            service_data_16_raw: Vec::new(),
+            manufacturer_sections: vec![(
+                MISHARE_COMPANY_ID,
+                vec![
+                    0x12, 0x11, 0x00, 0x11, 0x12, 0x63, b'M', b'i', b' ', b'1', b'0', b'S', 0x24,
+                    0xb7, 0xda, 0x38, 0x48, 0x78, 0x00,
+                ],
+            )],
+            received_at: std::time::Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn composite_mta_and_xiaomi_share_one_ble_bus_and_decode_both_protocols() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let injector_slot: Arc<Mutex<Option<mpsc::UnboundedSender<BleAdvFrame>>>> =
+            Arc::new(Mutex::new(None));
+        let starts_c = Arc::clone(&starts);
+        let inj_c = Arc::clone(&injector_slot);
+
+        let bus = BleRadioBus::with_starter(Arc::new(move |tx| {
+            starts_c.fetch_add(1, Ordering::AcqRel);
+            *inj_c.lock().expect("lock") = Some(tx);
+            let (stop_tx, _stop_rx) = oneshot::channel();
+            Ok(DiscoveryHandle::new(stop_tx))
+        }));
+
+        let composite = crate::composite::CompositeAdapter::from_adapters(vec![
+            Arc::new(crate::mta_windows::MtaWindowsAdapter::with_ble_bus(
+                Arc::clone(&bus),
+            )),
+            Arc::new(XiaomiMiShareAdapter::with_ble_bus(Arc::clone(&bus))),
+        ]);
+
+        let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+        let disc = composite
+            .start_discovery(peer_tx)
+            .await
+            .expect("composite discovery starts");
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+        assert_eq!(bus.subscriber_count(), 2);
+
+        let raw_tx = injector_slot
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("injector");
+        let (oppo_1, oppo_2) = make_oppo_frames();
+        raw_tx.send(oppo_1).expect("oppo p1");
+        raw_tx.send(oppo_2).expect("oppo p2");
+        raw_tx.send(make_mi10s_frame()).expect("mi10s");
+
+        let p1 = tokio::time::timeout(Duration::from_secs(2), peer_rx.recv())
+            .await
+            .expect("first peer")
+            .expect("some");
+        let p2 = tokio::time::timeout(Duration::from_secs(2), peer_rx.recv())
+            .await
+            .expect("second peer")
+            .expect("some");
+        let peers = [p1, p2];
+        assert!(
+            peers
+                .iter()
+                .any(|p| p.protocol == ProtocolKind::Mta && p.name == "OPPO R15")
+        );
+        assert!(peers.iter().any(|p| {
+            p.protocol == ProtocolKind::XiaomiMiShare
+                && p.key == "mishare:dab7"
+                && p.xiaomi_device_id == Some(0xDAB7)
+        }));
+
+        drop(disc);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!bus.is_running());
+        assert_eq!(bus.subscriber_count(), 0);
     }
 }

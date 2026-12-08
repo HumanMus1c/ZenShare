@@ -3,6 +3,7 @@
 //! `--mock` scripted adapter, and extension stubs.
 
 pub mod adapter;
+pub mod ble_bus;
 pub mod composite;
 pub mod extensions;
 pub mod http_receiver;
@@ -34,6 +35,7 @@ pub use adapter::{
     ReceiverEvent, ReceiverHandle, TransferCancelToken, TransferError, TransferEvent,
     TransferOutcomeInfo,
 };
+pub use ble_bus::{BleAdvFrame, BleRadioBus, BleScanSubscription};
 pub use composite::CompositeAdapter;
 pub use lan_direct::LanDirectAdapter;
 #[cfg(target_os = "windows")]
@@ -41,13 +43,17 @@ pub use xiaomi_mishare_send::XiaomiMiShareAdapter;
 
 /// Build the default Windows multi-protocol adapter registry:
 /// MTA baseline (`MtaWindowsAdapter`), OEM proprietary enhancements (`XiaomiMiShareAdapter`),
-/// same-LAN fallback (`LanDirectAdapter`), and reserved slots (`HuaweiShareStubAdapter`).
+/// same-LAN fallback (`LanDirectAdapter`), and reserved slots (`HuaweiShareStubAdapter`),
+/// all sharing a single [`BleRadioBus`].
 #[cfg(target_os = "windows")]
 #[must_use]
 pub fn build_default_windows_adapter() -> Arc<dyn ProtocolAdapter> {
+    let ble_bus = BleRadioBus::windows_shared();
     Arc::new(CompositeAdapter::from_adapters(vec![
-        Arc::new(mta_windows::MtaWindowsAdapter::new()),
-        Arc::new(XiaomiMiShareAdapter::new()),
+        Arc::new(mta_windows::MtaWindowsAdapter::with_ble_bus(Arc::clone(
+            &ble_bus,
+        ))),
+        Arc::new(XiaomiMiShareAdapter::with_ble_bus(ble_bus)),
         Arc::new(LanDirectAdapter::new()),
         Arc::new(extensions::HuaweiShareStubAdapter),
     ]))

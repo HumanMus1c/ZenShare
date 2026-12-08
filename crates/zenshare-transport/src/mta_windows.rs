@@ -1,5 +1,6 @@
 //! Windows native MTA adapter wiring WinRT BLE + Wi-Fi Direct + TLS/WSS/HTTPS.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 use zenshare_mta::archive::collect_zip_inputs;
+use zenshare_mta::ble::{BleSightingAccumulator, format_ble_mac};
 use zenshare_mta::models::{
     P2pInfo, generate_random_psk, generate_random_ssid, generate_sender_id,
 };
@@ -18,11 +20,10 @@ use crate::adapter::{
     ReceiverConfig, ReceiverEvent, ReceiverHandle, TransferCancelToken, TransferError,
     TransferEvent, TransferOutcomeInfo,
 };
+use crate::ble_bus::{BleAdvFrame, BleRadioBus};
 use crate::http_receiver::run_mta_receive_session;
 use crate::http_sender::MtaSenderServer;
-use crate::windows_ble::{
-    gatt_exchange_p2p_credentials, probe_bluetooth_radio, start_ble_discovery,
-};
+use crate::windows_ble::{gatt_exchange_p2p_credentials, probe_bluetooth_radio};
 use crate::windows_ble_peripheral::{probe_bluetooth_peripheral, start_ble_receiver};
 use crate::windows_wfd::{
     HostWifiDirectInfo, WfdStartMode, WifiAdapterSnapshot, WinRtWifiDirectAp, list_wifi_adapters,
@@ -297,6 +298,7 @@ pub(crate) fn send_path_from_env() -> SendPath {
 }
 
 async fn run_send_files(
+    ble_bus: Arc<BleRadioBus>,
     local_device_name: String,
     peer: LivePeer,
     paths: Vec<PathBuf>,
@@ -325,6 +327,7 @@ async fn run_send_files(
 
     if let Some(target_phone_id) = xiaomi_target {
         return crate::xiaomi_mishare_send::run_send_xiaomi_mishare(
+            ble_bus,
             local_device_name,
             peer,
             target_phone_id,
@@ -618,13 +621,70 @@ pub(crate) async fn probe_windows_radios() -> RadioCheck {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct MtaWindowsAdapter;
+fn decode_mta_peer(
+    frame: &BleAdvFrame,
+    accumulator: &mut BleSightingAccumulator,
+    seen_peers: &mut HashMap<String, (String, bool)>,
+) -> Option<LivePeer> {
+    let parsed_pairs = frame.parsed_service_data_16();
+    let raw = frame.as_mta_raw_frame(&parsed_pairs);
+    let sighting = accumulator.ingest(&raw, frame.received_at)?;
+    let mac = format_ble_mac(sighting.ble_address);
+    let peer = LivePeer {
+        key: format!("ble:{mac}"),
+        name: sighting.name,
+        brand: sighting.brand,
+        brand_id: sighting.brand_id,
+        protocol: ProtocolKind::Mta,
+        ble_address: Some(sighting.ble_address),
+        lan_address: None,
+        xiaomi_device_id: None,
+        supports_5ghz: sighting.supports_5ghz,
+        rssi: Some(sighting.rssi),
+        seen_at: frame.received_at,
+    };
+    let signature = (peer.name.clone(), peer.supports_5ghz);
+    if seen_peers.get(&peer.key) != Some(&signature) {
+        seen_peers.insert(peer.key.clone(), signature);
+        let service_data_tags: Vec<String> = parsed_pairs
+            .iter()
+            .map(|(u16_id, payload)| format!("0x{u16_id:04x}:{}", payload.len()))
+            .collect();
+        debug!(
+            key = %peer.key,
+            name = %peer.name,
+            brand = ?peer.brand,
+            brand_id = ?peer.brand_id,
+            rssi = ?peer.rssi,
+            supports_5ghz = peer.supports_5ghz,
+            service_uuids = ?frame.service_uuids,
+            ?service_data_tags,
+            "[SCAN] Discovered MTA peer"
+        );
+    }
+    Some(peer)
+}
+
+#[derive(Debug)]
+pub struct MtaWindowsAdapter {
+    ble_bus: Arc<BleRadioBus>,
+}
+
+impl Default for MtaWindowsAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl MtaWindowsAdapter {
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self::with_ble_bus(BleRadioBus::windows_shared())
+    }
+
+    #[must_use]
+    pub const fn with_ble_bus(ble_bus: Arc<BleRadioBus>) -> Self {
+        Self { ble_bus }
     }
 }
 
@@ -641,7 +701,29 @@ impl ProtocolAdapter for MtaWindowsAdapter {
         &self,
         peer_tx: mpsc::UnboundedSender<LivePeer>,
     ) -> BoxFuture<'_, Result<DiscoveryHandle, String>> {
-        Box::pin(async move { start_ble_discovery(peer_tx) })
+        let ble_bus = Arc::clone(&self.ble_bus);
+        Box::pin(async move {
+            let mut sub = ble_bus.subscribe()?;
+            let (stop_tx, mut stop_rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let mut accumulator = BleSightingAccumulator::new();
+                let mut seen_peers: HashMap<String, (String, bool)> = HashMap::new();
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        maybe_frame = sub.recv() => {
+                            let Some(frame) = maybe_frame else { break };
+                            if let Some(peer) = decode_mta_peer(&frame, &mut accumulator, &mut seen_peers)
+                                && peer_tx.send(peer).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            Ok(DiscoveryHandle::new(stop_tx))
+        })
     }
 
     fn send_files(
@@ -653,7 +735,9 @@ impl ProtocolAdapter for MtaWindowsAdapter {
         cancel: TransferCancelToken,
         events_tx: mpsc::UnboundedSender<TransferEvent>,
     ) -> BoxFuture<'_, Result<TransferOutcomeInfo, TransferError>> {
+        let ble_bus = Arc::clone(&self.ble_bus);
         Box::pin(run_send_files(
+            ble_bus,
             local_device_name,
             peer,
             paths,
