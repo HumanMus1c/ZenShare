@@ -114,29 +114,6 @@ enum Commands {
         #[command(subcommand)]
         action: FirewallAction,
     },
-    /// Temporarily broadcast a WinRT Wi-Fi Direct group for air-interface diagnostics
-    WfdProbe {
-        #[arg(long, default_value_t = 12, help = "Seconds to hold the group open")]
-        secs: u64,
-        #[arg(
-            long,
-            default_value = "DIRECT-ZZ-P2PIE3",
-            help = "SoftAP SSID (legacy modes only)"
-        )]
-        ssid: String,
-        #[arg(
-            long,
-            default_value = "Test1234",
-            help = "SoftAP WPA2 passphrase (legacy modes only)"
-        )]
-        psk: String,
-        #[arg(
-            long,
-            default_value = "legacy-custom",
-            help = "WFD mode: legacy-custom | legacy-default | p2p-mac"
-        )]
-        mode: String,
-    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -202,10 +179,7 @@ async fn main() -> ExitCode {
     };
     let is_operational = matches!(
         cli.command,
-        Commands::Send { direct: true, .. }
-            | Commands::Receive { .. }
-            | Commands::Scan { .. }
-            | Commands::WfdProbe { .. }
+        Commands::Send { direct: true, .. } | Commands::Receive { .. } | Commands::Scan { .. }
     );
     if is_operational {
         let cfg = ConfigFile::load_or_default().map_or_else(|_| Config::default(), |(c, _)| c);
@@ -258,12 +232,6 @@ async fn run(command: Commands, source: DeviceSource) -> Result<()> {
         } => handle_receive(source, save_dir, auto_accept, simulate_mock).await?,
         Commands::ContextMenu { action } => handle_context_menu(action)?,
         Commands::Firewall { action } => handle_firewall(action)?,
-        Commands::WfdProbe {
-            secs,
-            ssid,
-            psk,
-            mode,
-        } => handle_wfd_probe(secs, &ssid, &psk, &mode).await?,
     }
     Ok(())
 }
@@ -993,54 +961,4 @@ fn handle_firewall(action: FirewallAction) -> Result<()> {
         },
     }
     Ok(())
-}
-
-async fn handle_wfd_probe(secs: u64, ssid: &str, psk: &str, mode: &str) -> Result<()> {
-    #[cfg(target_os = "windows")]
-    {
-        use zenshare_transport::windows_wfd::{
-            WfdStartMode, WinRtWifiDirectAp, list_wifi_adapters, wait_for_active_adapter_diff,
-        };
-
-        let start_mode = match mode.trim().to_ascii_lowercase().as_str() {
-            "p2p-mac" | "p2p" | "p2p-auto-go" => WfdStartMode::P2pMacAutoGo,
-            "legacy-default" => WfdStartMode::LegacyDefault,
-            _ => WfdStartMode::LegacyCustom,
-        };
-
-        let before = list_wifi_adapters();
-        let ap = WinRtWifiDirectAp::start_with_mode(ssid, psk, start_mode)
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?;
-        let info = wait_for_active_adapter_diff(&before, Duration::from_secs(5)).await;
-        let (status, actual_ssid_opt) = ap.status_snapshot();
-        let (cred_ssid, cred_psk) = ap.active_credentials();
-        println!("WFD mode:             {start_mode:?}");
-        println!("WFD publisher status: {status}");
-        println!("WFD active SSID:      {cred_ssid} (snapshot={actual_ssid_opt:?})");
-        println!("WFD adapter desc:     {:?}", info.adapter_desc);
-        println!("WFD GO BSSID MAC:     {:?}", info.p2p_mac);
-        println!("WFD Device MAC:       {:?}", info.p2p_device_mac);
-        println!("WFD IPv4s:            {:?}", info.ipv4_addrs);
-
-        if ap.should_omit_ssid_psk() {
-            match zenshare_transport::windows_wifi_sta::read_wfd_group_owner_credentials() {
-                Ok((go_ssid, go_psk)) => {
-                    println!("GO creds readback:    ssid={go_ssid} psk={go_psk}");
-                }
-                Err(err) => println!("GO creds readback:    FAILED ({err})"),
-            }
-        } else {
-            println!("GO creds readback:    n/a (legacy SoftAP, psk={cred_psk})");
-        }
-
-        tokio::time::sleep(Duration::from_secs(secs)).await;
-        drop(ap);
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (secs, ssid, psk, mode);
-        bail!("wfd-probe is Windows-only")
-    }
 }

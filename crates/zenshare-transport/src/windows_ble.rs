@@ -1081,12 +1081,6 @@ fn read_device_info_from_char(
     Ok(peer_info)
 }
 
-fn wfd_freq_from_env() -> Option<u32> {
-    zenshare_mta::runtime_env::get("ZENSHARE_WFD_FREQ")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&f| f > 0)
-}
-
 fn build_encrypted_p2p_payload(
     peer_info: &DeviceInfo,
     sender_id: &str,
@@ -1104,7 +1098,6 @@ fn build_encrypted_p2p_payload(
     };
 
     let compat_version = peer_info.cat_share.map(|_| CATSHARE_COMPAT_VERSION);
-    let freq = wfd_freq_from_env();
     let p2p_info = match &negotiated {
         Some((security, cipher)) => P2pInfo {
             id: Some(sender_id.to_owned()),
@@ -1112,8 +1105,8 @@ fn build_encrypted_p2p_payload(
             psk: cipher.encrypt(psk),
             mac: cipher.encrypt(local_p2p_mac),
             port: server_port,
-            frequency: freq,
-            freq,
+            frequency: None,
+            freq: None,
             key: Some(security.encoded_public_key()),
             cat_share: compat_version,
         },
@@ -1123,8 +1116,8 @@ fn build_encrypted_p2p_payload(
             psk: psk.to_owned(),
             mac: local_p2p_mac.to_owned(),
             port: server_port,
-            frequency: freq,
-            freq,
+            frequency: None,
+            freq: None,
             key: None,
             cat_share: compat_version,
         },

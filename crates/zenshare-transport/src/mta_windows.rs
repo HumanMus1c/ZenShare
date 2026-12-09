@@ -13,7 +13,7 @@ use zenshare_mta::ble::{BleSightingAccumulator, format_ble_mac};
 use zenshare_mta::models::{
     P2pInfo, generate_random_psk, generate_random_ssid, generate_sender_id,
 };
-use zenshare_mta::{OemBrand, ProtocolKind, TransferPhase, runtime_env};
+use zenshare_mta::{OemBrand, ProtocolKind, TransferPhase};
 
 use crate::adapter::{
     BoxFuture, DiscoveryHandle, IncomingTransferOffer, LivePeer, ProtocolAdapter, RadioCheck,
@@ -30,7 +30,7 @@ use crate::windows_wfd::{
     probe_wifi_direct_radio, query_arp_entries_for_adapter, query_recent_wlan_autoconfig_events,
     wait_for_active_adapter_diff, wait_for_wfd_adapters_down, wfd_start_mode_override_from_env,
 };
-use crate::windows_wifi_sta::{WifiStaSession, read_wfd_group_owner_credentials};
+use crate::windows_wifi_sta::WifiStaSession;
 
 pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -145,26 +145,7 @@ pub(crate) async fn diagnose_ws_timeout(
     ))
 }
 
-fn select_local_mac_with_mode(
-    adapter_info: &HostWifiDirectInfo,
-    mode_override: Option<&str>,
-) -> (&'static str, String) {
-    if let Some(mode) = mode_override {
-        if mode.eq_ignore_ascii_case("zero") {
-            return ("zero", "02:00:00:00:00:00".to_owned());
-        }
-        if mode.eq_ignore_ascii_case("bssid") {
-            if let Some(bssid) = &adapter_info.p2p_mac {
-                return ("bssid", bssid.clone());
-            }
-            let fallback = adapter_info
-                .p2p_device_mac
-                .clone()
-                .unwrap_or_else(|| "02:00:00:00:00:00".to_owned());
-            return ("bssid-fallback", fallback);
-        }
-    }
-
+fn select_local_mac(adapter_info: &HostWifiDirectInfo) -> (&'static str, String) {
     if let Some(dev_mac) = &adapter_info.p2p_device_mac {
         return ("device", dev_mac.clone());
     }
@@ -172,11 +153,6 @@ fn select_local_mac_with_mode(
         return ("bssid-fallback", bssid.clone());
     }
     ("zero-fallback", "02:00:00:00:00:00".to_owned())
-}
-
-fn select_local_mac(adapter_info: &HostWifiDirectInfo) -> (&'static str, String) {
-    let mode_override = std::env::var("ZENSHARE_WFD_MAC").ok();
-    select_local_mac_with_mode(adapter_info, mode_override.as_deref())
 }
 
 /// A stale Wi-Fi Direct adapter means the previous group is still tearing down;
@@ -440,7 +416,7 @@ async fn execute_xiaomi_prewarm_flow(
         .lock()
         .is_ok_and(|cache| is_warm_in_cache(&cache, cache_key, Instant::now()));
     if !is_warm
-        && !runtime_env::is_enabled(SKIP_WARMUP_ENV)
+        && !env_flag_enabled(SKIP_WARMUP_ENV)
         && let Err(err) = run_xiaomi_p2p_warmup(
             &gatt_session,
             cache_key,
@@ -526,12 +502,9 @@ async fn run_xiaomi_prewarm_task(
 }
 
 pub(crate) async fn prewarm_xiaomi_peer(ble_bus: Arc<BleRadioBus>, peer: LivePeer) {
-    let strategy = select_mta_send_strategy(
-        wfd_start_mode_override_from_env(),
-        parse_optional_bool_env("ZENSHARE_MTA_ALLOW_EMPTY_CREDS"),
-    );
+    let strategy = select_mta_send_strategy(wfd_start_mode_override_from_env());
     let send_path = send_path_from_env();
-    let skip_env = runtime_env::is_enabled(SKIP_WARMUP_ENV);
+    let skip_env = env_flag_enabled(SKIP_WARMUP_ENV);
     if !should_prewarm_xiaomi_peer(peer.brand, send_path, strategy.wfd_mode, skip_env) {
         return;
     }
@@ -814,14 +787,26 @@ async fn resolve_mta_ble_address(
     }
 }
 
-pub(crate) fn send_path_from_env() -> SendPath {
-    let raw = runtime_env::get(SEND_PATH_ENV);
-    let normalized = raw.as_deref().map(str::trim).map(str::to_ascii_lowercase);
+fn env_flag_enabled(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn parse_send_path(raw: Option<&str>) -> SendPath {
+    let normalized = raw.map(str::trim).map(str::to_ascii_lowercase);
     match normalized.as_deref() {
         Some("mta" | "pure-mta" | "pure_mta") => SendPath::PureMta,
         Some("mishare" | "mi-share" | "mi_share" | "xiaomi") => SendPath::XiaomiOnly,
         _ => SendPath::Auto,
     }
+}
+
+pub(crate) fn send_path_from_env() -> SendPath {
+    parse_send_path(std::env::var(SEND_PATH_ENV).ok().as_deref())
 }
 
 pub(crate) async fn run_send_files(
@@ -981,64 +966,36 @@ struct MtaSendStrategy {
     reason: &'static str,
 }
 
-fn parse_optional_bool_env(key: &str) -> Option<bool> {
-    let raw = runtime_env::get(key)?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    ))
-}
-
-fn select_mta_send_strategy(
-    wfd_mode_override: Option<WfdStartMode>,
-    allow_empty_override: Option<bool>,
-) -> MtaSendStrategy {
+fn select_mta_send_strategy(wfd_mode_override: Option<WfdStartMode>) -> MtaSendStrategy {
     match wfd_mode_override {
         Some(mode) => MtaSendStrategy {
             wfd_mode: mode,
-            allow_empty_creds: allow_empty_override.unwrap_or(mode.should_omit_ssid_psk()),
+            allow_empty_creds: mode.should_omit_ssid_psk(),
             reason: "env-override",
         },
         None => MtaSendStrategy {
             wfd_mode: WfdStartMode::P2pMacAutoGo,
-            allow_empty_creds: allow_empty_override.unwrap_or(true),
+            allow_empty_creds: true,
             reason: "mta-p2p-mac-concurrent",
         },
     }
 }
 
 /// Resolve the `(ssid, psk)` that will travel inside `P2pInfo`.
-async fn resolve_go_credentials(
+fn resolve_go_credentials(
     wfd_ap: &WinRtWifiDirectAp,
     omit_ssid_psk: bool,
-    allow_empty_creds: bool,
     strategy_reason: &'static str,
-) -> Result<(String, String), TransferError> {
+) -> (String, String) {
     if !omit_ssid_psk {
         let (ssid, psk) = wfd_ap.active_credentials();
-        return Ok((ssid.to_owned(), psk.to_owned()));
+        return (ssid.to_owned(), psk.to_owned());
     }
-    if allow_empty_creds {
-        debug!(
-            strategy = strategy_reason,
-            "[MTA] Skipping WFD profile lookup; proceeding with P2P device MAC concurrent group formation"
-        );
-        return Ok((String::new(), String::new()));
-    }
-    let creds = tokio::task::spawn_blocking(read_wfd_group_owner_credentials)
-        .await
-        .map_err(|e| TransferError::WifiDirect(format!("读取 P2P GO 凭据任务失败: {e}")))?;
-    match creds {
-        Ok((ssid, psk)) => Ok((ssid, psk)),
-        Err(err) => Err(TransferError::WifiDirect(format!(
-            "无法读取 P2P GO 凭据: {err}；请改用 ZENSHARE_WFD_MODE=legacy-custom，或设置 \
-             ZENSHARE_MTA_ALLOW_EMPTY_CREDS=1 试验 P2P MAC 组网"
-        ))),
-    }
+    debug!(
+        strategy = strategy_reason,
+        "[MTA] Skipping WFD profile lookup; proceeding with P2P device MAC concurrent group formation"
+    );
+    (String::new(), String::new())
 }
 
 /// MTA carries Wi-Fi credentials inside `P2pInfo`. The SoftAP arm needs real credentials, while
@@ -1050,8 +1007,7 @@ fn ensure_mta_credentials(ssid: &str, psk: &str, allow_empty: bool) -> Result<()
     if ssid.is_empty() || psk.is_empty() {
         return Err(TransferError::WifiDirect(
             "当前 Wi-Fi Direct 模式不提供 SSID/PSK，而 MTA 的 P2pInfo 必须携带真实凭据；\
-             请改用 ZENSHARE_WFD_MODE=legacy-custom，或设置 \
-             ZENSHARE_MTA_ALLOW_EMPTY_CREDS=1 试验 P2P MAC 组网"
+             请改用 ZENSHARE_WFD_MODE=legacy-custom"
                 .to_owned(),
         ));
     }
@@ -1067,10 +1023,7 @@ struct PreparedMtaWifi {
 }
 
 async fn prepare_mta_wifi_session(peer: &LivePeer) -> Result<PreparedMtaWifi, TransferError> {
-    let strategy = select_mta_send_strategy(
-        wfd_start_mode_override_from_env(),
-        parse_optional_bool_env("ZENSHARE_MTA_ALLOW_EMPTY_CREDS"),
-    );
+    let strategy = select_mta_send_strategy(wfd_start_mode_override_from_env());
     info!(
         peer = %peer.name,
         brand = ?peer.brand,
@@ -1086,13 +1039,7 @@ async fn prepare_mta_wifi_session(peer: &LivePeer) -> Result<PreparedMtaWifi, Tr
         start_wfd_and_wait_adapter_with_mode(&ssid, &psk, strategy.wfd_mode).await?;
     let wfd_mode = wfd_ap.mode();
     let omit_ssid_psk = wfd_ap.should_omit_ssid_psk();
-    let (actual_ssid, actual_psk) = resolve_go_credentials(
-        &wfd_ap,
-        omit_ssid_psk,
-        strategy.allow_empty_creds,
-        strategy.reason,
-    )
-    .await?;
+    let (actual_ssid, actual_psk) = resolve_go_credentials(&wfd_ap, omit_ssid_psk, strategy.reason);
 
     let (mac_mode, local_mac) = select_local_mac(&adapter_info);
     ensure_mta_credentials(&actual_ssid, &actual_psk, strategy.allow_empty_creds)?;
@@ -1246,7 +1193,7 @@ async fn maybe_run_xiaomi_p2p_warmup(
         wifi.wfd_ap.mode(),
         &wifi.ssid,
         is_warm,
-        runtime_env::is_enabled(SKIP_WARMUP_ENV),
+        env_flag_enabled(SKIP_WARMUP_ENV),
     ) {
         run_xiaomi_p2p_warmup(
             gatt_session,
@@ -1843,20 +1790,8 @@ mod tests {
             ..HostWifiDirectInfo::default()
         };
         assert_eq!(
-            select_local_mac_with_mode(&full, None),
+            select_local_mac(&full),
             ("device", "b0:a4:60:33:6d:dd".to_owned())
-        );
-        assert_eq!(
-            select_local_mac_with_mode(&full, Some("device")),
-            ("device", "b0:a4:60:33:6d:dd".to_owned())
-        );
-        assert_eq!(
-            select_local_mac_with_mode(&full, Some("bssid")),
-            ("bssid", "b2:a4:60:33:6d:dc".to_owned())
-        );
-        assert_eq!(
-            select_local_mac_with_mode(&full, Some("zero")),
-            ("zero", "02:00:00:00:00:00".to_owned())
         );
 
         let only_bssid = HostWifiDirectInfo {
@@ -1865,15 +1800,21 @@ mod tests {
             ..HostWifiDirectInfo::default()
         };
         assert_eq!(
-            select_local_mac_with_mode(&only_bssid, None),
+            select_local_mac(&only_bssid),
             ("bssid-fallback", "b2:a4:60:33:6d:dc".to_owned())
+        );
+
+        let empty = HostWifiDirectInfo::default();
+        assert_eq!(
+            select_local_mac(&empty),
+            ("zero-fallback", "02:00:00:00:00:00".to_owned())
         );
     }
 
     #[test]
     fn mta_send_defaults_to_concurrent_p2p_mac_with_env_overrides() {
         assert_eq!(
-            select_mta_send_strategy(None, None),
+            select_mta_send_strategy(None),
             MtaSendStrategy {
                 wfd_mode: WfdStartMode::P2pMacAutoGo,
                 allow_empty_creds: true,
@@ -1882,7 +1823,7 @@ mod tests {
         );
 
         assert_eq!(
-            select_mta_send_strategy(Some(WfdStartMode::LegacyCustom), None),
+            select_mta_send_strategy(Some(WfdStartMode::LegacyCustom)),
             MtaSendStrategy {
                 wfd_mode: WfdStartMode::LegacyCustom,
                 allow_empty_creds: false,
@@ -1890,26 +1831,10 @@ mod tests {
             }
         );
         assert_eq!(
-            select_mta_send_strategy(None, Some(false)),
-            MtaSendStrategy {
-                wfd_mode: WfdStartMode::P2pMacAutoGo,
-                allow_empty_creds: false,
-                reason: "mta-p2p-mac-concurrent",
-            }
-        );
-        assert_eq!(
-            select_mta_send_strategy(Some(WfdStartMode::P2pMacAutoGo), None),
+            select_mta_send_strategy(Some(WfdStartMode::P2pMacAutoGo)),
             MtaSendStrategy {
                 wfd_mode: WfdStartMode::P2pMacAutoGo,
                 allow_empty_creds: true,
-                reason: "env-override",
-            }
-        );
-        assert_eq!(
-            select_mta_send_strategy(Some(WfdStartMode::P2pMacAutoGo), Some(false)),
-            MtaSendStrategy {
-                wfd_mode: WfdStartMode::P2pMacAutoGo,
-                allow_empty_creds: false,
                 reason: "env-override",
             }
         );
@@ -1926,28 +1851,17 @@ mod tests {
             ensure_mta_credentials("DIRECT-AB-123456", "", false),
             Err(TransferError::WifiDirect(_))
         ));
-        // The P2P-MAC experiment explicitly opts out of the credential requirement.
+        // Concurrent P2P-MAC carries empty SSID/PSK and connects via GO P2P MAC.
         assert!(ensure_mta_credentials("", "", true).is_ok());
     }
 
     #[test]
     fn send_path_override_parses_and_clears() {
-        assert_eq!(send_path_from_env(), SendPath::Auto);
-
-        runtime_env::set(SEND_PATH_ENV, Some("  Pure-MTA  ".to_owned())).expect("set mta");
-        assert_eq!(send_path_from_env(), SendPath::PureMta);
-
-        runtime_env::set(SEND_PATH_ENV, Some("MiShare".to_owned())).expect("set mishare");
-        assert_eq!(send_path_from_env(), SendPath::XiaomiOnly);
-
-        runtime_env::set(SEND_PATH_ENV, Some("auto".to_owned())).expect("set auto");
-        assert_eq!(send_path_from_env(), SendPath::Auto);
-
-        runtime_env::set(SEND_PATH_ENV, Some("unknown".to_owned())).expect("set unknown");
-        assert_eq!(send_path_from_env(), SendPath::Auto);
-
-        runtime_env::set(SEND_PATH_ENV, None).expect("clear");
-        assert_eq!(send_path_from_env(), SendPath::Auto);
+        assert_eq!(parse_send_path(None), SendPath::Auto);
+        assert_eq!(parse_send_path(Some("  Pure-MTA  ")), SendPath::PureMta);
+        assert_eq!(parse_send_path(Some("MiShare")), SendPath::XiaomiOnly);
+        assert_eq!(parse_send_path(Some("auto")), SendPath::Auto);
+        assert_eq!(parse_send_path(Some("unknown")), SendPath::Auto);
     }
 
     #[test]

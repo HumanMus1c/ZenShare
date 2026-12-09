@@ -10,9 +10,9 @@ use tracing::{debug, info, warn};
 use zenshare_mta::ble::format_ble_mac;
 use zenshare_mta::xiaomi_mishare::{
     MISHARE_COMPANY_ID, MISHARE_HTTPS_PORT, XiaomiMiShareEvent, XiaomiMiShareResponse,
-    XiaomiMiShareSessionParams, XiaomiMiShareVersion, build_cancel_packet,
-    build_transfer_request_packet, derive_session_credentials, diagnose_manufacturer_payload,
-    parse_manufacturer_payload, sanitize_pc_short_name,
+    XiaomiMiShareSessionParams, build_cancel_packet, build_transfer_request_packet,
+    derive_ap_password, derive_ap_ssid, diagnose_manufacturer_payload, parse_manufacturer_payload,
+    sanitize_pc_short_name,
 };
 use zenshare_mta::{OemBrand, ProtocolKind, TransferPhase};
 
@@ -30,20 +30,9 @@ use crate::windows_wfd::wfd_start_mode_from_env;
 use crate::xiaomi_mishare_server::{XiaomiMiShareServer, prepare_mishare_files};
 
 /// v1 requires a human to unlock the phone, open the MiShare notification and
-/// optionally scan the hotspot QR, so its wait windows are intentionally longer
-/// than the v2 experiment (which the phone drives automatically).
+/// optionally scan the hotspot QR, so its wait windows allow human interaction.
 const MISHARE_V1_ACCEPT_TIMEOUT: Duration = Duration::from_secs(120);
 const MISHARE_V1_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
-const MISHARE_V2_ACCEPT_TIMEOUT: Duration = Duration::from_secs(45);
-const MISHARE_V2_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// `(accept_timeout, connect_timeout)` for the MiShare version under test.
-const fn mishare_wait_timeouts(version: XiaomiMiShareVersion) -> (Duration, Duration) {
-    match version {
-        XiaomiMiShareVersion::V1SoftAp => (MISHARE_V1_ACCEPT_TIMEOUT, MISHARE_V1_CONNECT_TIMEOUT),
-        XiaomiMiShareVersion::V2WifiP2p => (MISHARE_V2_ACCEPT_TIMEOUT, MISHARE_V2_CONNECT_TIMEOUT),
-    }
-}
 
 /// Prefer the OS-confirmed SoftAP credentials so the QR never advertises a
 /// requested SSID/PSK that Windows silently replaced.
@@ -76,24 +65,11 @@ fn random_mishare_session_ids() -> (u16, u16, u16) {
 }
 
 fn mishare_port_from_env() -> u16 {
-    zenshare_mta::runtime_env::get("ZENSHARE_MISHARE_PORT")
+    std::env::var("ZENSHARE_MISHARE_PORT")
+        .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(MISHARE_HTTPS_PORT)
-}
-
-fn mishare_channel_from_env() -> u8 {
-    zenshare_mta::runtime_env::get("ZENSHARE_MISHARE_CHANNEL")
-        .and_then(|v| v.trim().parse::<u8>().ok())
-        .unwrap_or(0)
-}
-
-fn mishare_version_from_env() -> XiaomiMiShareVersion {
-    if zenshare_mta::runtime_env::is_enabled("ZENSHARE_MISHARE_V2") {
-        XiaomiMiShareVersion::V2WifiP2p
-    } else {
-        XiaomiMiShareVersion::V1SoftAp
-    }
 }
 
 async fn send_xiaomi_cancel_burst(pc_device_id: u16, target_phone_id: u16, task_id: u16) {
@@ -200,9 +176,8 @@ pub(crate) async fn run_send_xiaomi_mishare(
 
     let (pc_device_id, task_id, nonce) = random_mishare_session_ids();
     let short_name = sanitize_pc_short_name(&local_device_name);
-    let version = mishare_version_from_env();
-    let (ssid, psk) = derive_session_credentials(pc_device_id, &short_name, nonce, version);
-    let channel = mishare_channel_from_env();
+    let ssid = derive_ap_ssid(pc_device_id);
+    let psk = derive_ap_password(pc_device_id, &short_name, nonce);
     let https_port = mishare_port_from_env();
 
     let _ = events_tx.send(TransferEvent::Phase(TransferPhase::StartingWifiDirect));
@@ -223,21 +198,19 @@ pub(crate) async fn run_send_xiaomi_mishare(
     let (actual_ssid, actual_psk) = wfd_ap.active_credentials();
     let (hotspot_ssid, hotspot_psk) =
         resolve_hotspot_credentials(&ssid, &psk, actual_ssid, actual_psk);
-    if version == XiaomiMiShareVersion::V1SoftAp {
-        if hotspot_ssid != ssid {
-            warn!(
-                requested_ssid = %ssid,
-                actual_ssid = %hotspot_ssid,
-                "[MISHARE] Windows SoftAP SSID differs from the MiShare-derived value; phone auto-join will fail, QR advertises the actual SSID"
-            );
-        }
-        if hotspot_psk != psk {
-            warn!(
-                requested_psk_len = psk.len(),
-                actual_psk_len = hotspot_psk.len(),
-                "[MISHARE] Windows SoftAP passphrase differs from the MiShare-derived value; phone auto-join will fail, QR advertises the actual passphrase"
-            );
-        }
+    if hotspot_ssid != ssid {
+        warn!(
+            requested_ssid = %ssid,
+            actual_ssid = %hotspot_ssid,
+            "[MISHARE] Windows SoftAP SSID differs from the MiShare-derived value; phone auto-join will fail, QR advertises the actual SSID"
+        );
+    }
+    if hotspot_psk != psk {
+        warn!(
+            requested_psk_len = psk.len(),
+            actual_psk_len = hotspot_psk.len(),
+            "[MISHARE] Windows SoftAP passphrase differs from the MiShare-derived value; phone auto-join will fail, QR advertises the actual passphrase"
+        );
     }
 
     info!(
@@ -245,9 +218,7 @@ pub(crate) async fn run_send_xiaomi_mishare(
         phone_id = format_args!("{target_phone_id:04x}"),
         pc_id = format_args!("{pc_device_id:04x}"),
         task_id = format_args!("{task_id:04x}"),
-        ?version,
         ?wfd_mode,
-        channel,
         %hotspot_ssid,
         https_port = server.port(),
         ipv4s = ?adapter_info.ipv4_addrs,
@@ -256,17 +227,15 @@ pub(crate) async fn run_send_xiaomi_mishare(
 
     // Emit the QR only once both the hotspot and the HTTPS server are ready: an
     // earlier event would show credentials for a transfer that is already dying.
-    if version == XiaomiMiShareVersion::V1SoftAp {
-        info!(
-            ssid = %hotspot_ssid,
-            port = server.port(),
-            "[MISHARE] v1 hotspot QR credentials available"
-        );
-        let _ = events_tx.send(TransferEvent::Hotspot {
-            ssid: hotspot_ssid.clone(),
-            psk: hotspot_psk.clone(),
-        });
-    }
+    info!(
+        ssid = %hotspot_ssid,
+        port = server.port(),
+        "[MISHARE] v1 hotspot QR credentials available"
+    );
+    let _ = events_tx.send(TransferEvent::Hotspot {
+        ssid: hotspot_ssid.clone(),
+        psk: hotspot_psk.clone(),
+    });
 
     if cancel.is_cancelled() {
         server.shutdown();
@@ -281,8 +250,7 @@ pub(crate) async fn run_send_xiaomi_mishare(
         nonce,
         short_name,
         file_count,
-        channel,
-        version,
+        channel: 0,
     });
     let mut adv_guard = Some(
         tokio::task::spawn_blocking(move || start_xiaomi_mishare_adv(&req_pkt))
@@ -298,7 +266,8 @@ pub(crate) async fn run_send_xiaomi_mishare(
 
     let mut accepted_ble = false;
     let mut connected_http = false;
-    let (accept_timeout, connect_timeout) = mishare_wait_timeouts(version);
+    let accept_timeout = MISHARE_V1_ACCEPT_TIMEOUT;
+    let connect_timeout = MISHARE_V1_CONNECT_TIMEOUT;
     let mut deadline = tokio::time::Instant::now() + accept_timeout;
     let mut poll_tick = tokio::time::interval(Duration::from_millis(150));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -482,13 +451,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v1_waits_longer_than_v2_for_human_actions() {
-        let (v1_accept, v1_connect) = mishare_wait_timeouts(XiaomiMiShareVersion::V1SoftAp);
-        let (v2_accept, v2_connect) = mishare_wait_timeouts(XiaomiMiShareVersion::V2WifiP2p);
-        assert!(v1_accept > v2_accept);
-        assert!(v1_connect > v2_connect);
-        assert_eq!(v1_accept, Duration::from_secs(120));
-        assert_eq!(v1_connect, Duration::from_secs(90));
+    fn v1_wait_timeouts_allow_human_actions() {
+        assert_eq!(MISHARE_V1_ACCEPT_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(MISHARE_V1_CONNECT_TIMEOUT, Duration::from_secs(90));
     }
 
     #[test]
