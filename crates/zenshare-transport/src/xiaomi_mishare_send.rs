@@ -466,6 +466,15 @@ impl ProtocolAdapter for XiaomiMiShareAdapter {
             run_send_files(ble_bus, local_device_name, peer, paths, cancel, events_tx).await
         })
     }
+
+    fn prewarm_peer(&self, peer: LivePeer) -> BoxFuture<'_, ()> {
+        let ble_bus = Arc::clone(&self.ble_bus);
+        Box::pin(crate::mta_windows::prewarm_xiaomi_peer(ble_bus, peer))
+    }
+
+    fn cancel_prewarm(&self, peer_key: Option<String>) -> BoxFuture<'_, ()> {
+        Box::pin(crate::mta_windows::cancel_xiaomi_prewarm(peer_key))
+    }
 }
 
 #[cfg(test)]

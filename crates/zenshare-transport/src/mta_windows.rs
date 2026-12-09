@@ -287,7 +287,15 @@ const SEND_PATH_ENV: &str = "ZENSHARE_SEND_PATH";
 /// Opt out of Stage 1 synthetic P2P warmup for Xiaomi peers (`1`/`true`/`yes`/`on`).
 const SKIP_WARMUP_ENV: &str = "ZENSHARE_MTA_SKIP_WARMUP";
 /// Lifetime during which a Xiaomi peer's `WifiP2pService.mPeers` entry is assumed warm.
-const XIAOMI_P2P_WARM_TTL: Duration = Duration::from_secs(40);
+const XIAOMI_P2P_WARM_TTL: Duration = Duration::from_secs(60);
+/// Maximum duration to hold an idle pre-warmed WFD AP + GATT session awaiting Send.
+const XIAOMI_PREWARM_HOLD_TTL: Duration = Duration::from_secs(30);
+/// Maximum time a Send waits for an in-flight background pre-warm to finish Stage 1.
+const XIAOMI_PREWARM_WAIT_TIMEOUT: Duration = Duration::from_secs(16);
+/// Bounded wait when tearing down an in-flight pre-warm session before starting another.
+const XIAOMI_PREWARM_CANCEL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Dummy port written during Stage 1 pre-warm (no listener is bound until Send starts).
+const WARMUP_DUMMY_PORT: u16 = 11321;
 const XIAOMI_WARMUP_WAIT: Duration = Duration::from_millis(9900);
 const XIAOMI_WARMUP_POLL_TIMEOUT: Duration = Duration::from_millis(4500);
 const XIAOMI_WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -296,6 +304,7 @@ const XIAOMI_MTA_FALLBACK_WS_TIMEOUT: Duration = Duration::from_secs(15);
 const MTA_BLE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 static XIAOMI_P2P_WARM_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static XIAOMI_PREWARM: OnceLock<XiaomiPrewarmCoordinator> = OnceLock::new();
 
 fn xiaomi_warm_cache() -> &'static Mutex<HashMap<String, Instant>> {
     XIAOMI_P2P_WARM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -319,6 +328,396 @@ fn is_warm_in_cache(cache: &HashMap<String, Instant>, key: &str, now: Instant) -
 fn record_warm_in_cache(cache: &mut HashMap<String, Instant>, key: &str, now: Instant) {
     cache.retain(|_, seen| now.saturating_duration_since(*seen) < XIAOMI_P2P_WARM_TTL);
     cache.insert(key.to_owned(), now);
+}
+
+fn invalidate_warm_in_cache(cache: &mut HashMap<String, Instant>, key: &str) -> bool {
+    cache.remove(key).is_some()
+}
+
+const fn should_prewarm_xiaomi_peer(
+    brand: OemBrand,
+    send_path: SendPath,
+    wfd_mode: WfdStartMode,
+    skip_env: bool,
+) -> bool {
+    matches!(brand, OemBrand::Xiaomi)
+        && !matches!(send_path, SendPath::XiaomiOnly)
+        && wfd_mode.should_omit_ssid_psk()
+        && !skip_env
+}
+
+struct PrewarmBundle {
+    wifi: PreparedMtaWifi,
+    gatt_session: MtaGattSession,
+    ble_addr: u64,
+    ready_at: Instant,
+}
+
+enum PrewarmState {
+    InFlight {
+        done_tx: tokio::sync::watch::Sender<bool>,
+    },
+    Ready(Box<PrewarmBundle>),
+}
+
+struct PrewarmEntry {
+    id: u64,
+    cache_key: String,
+    peer_key: String,
+    cancel: TransferCancelToken,
+    state: PrewarmState,
+}
+
+#[derive(Default)]
+struct XiaomiPrewarmCoordinator {
+    slot: tokio::sync::Mutex<Option<PrewarmEntry>>,
+    next_id: AtomicU64,
+}
+
+fn xiaomi_prewarm_coordinator() -> &'static XiaomiPrewarmCoordinator {
+    XIAOMI_PREWARM.get_or_init(XiaomiPrewarmCoordinator::default)
+}
+
+struct PrewarmSignalGuard(Option<tokio::sync::watch::Sender<bool>>);
+
+impl Drop for PrewarmSignalGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+async fn teardown_prewarm_entry(entry: PrewarmEntry) {
+    entry.cancel.cancel();
+    match entry.state {
+        PrewarmState::Ready(bundle) => {
+            drop(bundle);
+        }
+        PrewarmState::InFlight { done_tx } => {
+            let mut rx = done_tx.subscribe();
+            if !*rx.borrow() {
+                let _ = tokio::time::timeout(XIAOMI_PREWARM_CANCEL_TIMEOUT, rx.changed()).await;
+            }
+        }
+    }
+}
+
+async fn execute_xiaomi_prewarm_flow(
+    ble_bus: &Arc<BleRadioBus>,
+    peer: &LivePeer,
+    cache_key: &str,
+    cancel: &TransferCancelToken,
+) -> Option<PrewarmBundle> {
+    let ble_addr = resolve_mta_ble_address(ble_bus, peer, MTA_BLE_RESOLVE_TIMEOUT, cancel).await?;
+    if cancel.is_cancelled() {
+        return None;
+    }
+
+    let (wifi_res, gatt_res) = tokio::join!(
+        prepare_mta_wifi_session(peer),
+        MtaGattSession::open(ble_addr)
+    );
+    let wifi = match wifi_res {
+        Ok(w) => w,
+        Err(err) => {
+            debug!(peer = %peer.name, error = %err, "[PREWARM] WFD preparation failed");
+            return None;
+        }
+    };
+    let gatt_session = match gatt_res {
+        Ok(g) => g,
+        Err(err) => {
+            debug!(peer = %peer.name, error = %err, "[PREWARM] GATT open failed");
+            return None;
+        }
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+
+    let is_warm = xiaomi_warm_cache()
+        .lock()
+        .is_ok_and(|cache| is_warm_in_cache(&cache, cache_key, Instant::now()));
+    if !is_warm
+        && !runtime_env::is_enabled(SKIP_WARMUP_ENV)
+        && let Err(err) = run_xiaomi_p2p_warmup(
+            &gatt_session,
+            cache_key,
+            &wifi.local_mac,
+            WARMUP_DUMMY_PORT,
+            cancel,
+        )
+        .await
+    {
+        debug!(peer = %peer.name, error = %err, "[PREWARM] Stage 1 warmup aborted");
+        return None;
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+
+    Some(PrewarmBundle {
+        wifi,
+        gatt_session,
+        ble_addr,
+        ready_at: Instant::now(),
+    })
+}
+
+fn spawn_prewarm_expiry_timer(id: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(XIAOMI_PREWARM_HOLD_TTL).await;
+        let coord = xiaomi_prewarm_coordinator();
+        let expired = {
+            let mut slot = coord.slot.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|e| e.id == id && matches!(e.state, PrewarmState::Ready(_)))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = expired {
+            info!(
+                cache_key = %entry.cache_key,
+                "[PREWARM] Dropping unclaimed pre-warmed WFD AP + GATT session after TTL"
+            );
+            drop(entry);
+        }
+    });
+}
+
+async fn run_xiaomi_prewarm_task(
+    id: u64,
+    ble_bus: Arc<BleRadioBus>,
+    peer: LivePeer,
+    cache_key: String,
+    cancel: TransferCancelToken,
+    done_tx: tokio::sync::watch::Sender<bool>,
+) {
+    let signal_guard = PrewarmSignalGuard(Some(done_tx.clone()));
+    let bundle_opt = execute_xiaomi_prewarm_flow(&ble_bus, &peer, &cache_key, &cancel).await;
+
+    let coord = xiaomi_prewarm_coordinator();
+    let mut ready_installed = false;
+    {
+        let mut slot = coord.slot.lock().await;
+        if slot.as_ref().is_some_and(|e| e.id == id) {
+            if let Some(bundle) = bundle_opt
+                && !cancel.is_cancelled()
+            {
+                if let Some(entry) = slot.as_mut() {
+                    entry.state = PrewarmState::Ready(Box::new(bundle));
+                    ready_installed = true;
+                }
+            } else {
+                let _ = slot.take();
+            }
+        }
+    }
+    drop(signal_guard);
+    if ready_installed {
+        info!(peer = %peer.name, %cache_key, "[PREWARM] Ready for instant Stage 2 claim");
+        spawn_prewarm_expiry_timer(id);
+    }
+}
+
+pub(crate) async fn prewarm_xiaomi_peer(ble_bus: Arc<BleRadioBus>, peer: LivePeer) {
+    let strategy = select_mta_send_strategy(
+        wfd_start_mode_override_from_env(),
+        parse_optional_bool_env("ZENSHARE_MTA_ALLOW_EMPTY_CREDS"),
+    );
+    let send_path = send_path_from_env();
+    let skip_env = runtime_env::is_enabled(SKIP_WARMUP_ENV);
+    if !should_prewarm_xiaomi_peer(peer.brand, send_path, strategy.wfd_mode, skip_env) {
+        return;
+    }
+
+    let cache_key = xiaomi_warmup_cache_key(&peer, peer.ble_address.unwrap_or(0));
+    let coord = xiaomi_prewarm_coordinator();
+    let stale_to_teardown = {
+        let mut slot = coord.slot.lock().await;
+        match slot.as_ref() {
+            Some(entry) if entry.cache_key == cache_key => match &entry.state {
+                PrewarmState::InFlight { .. } => return,
+                PrewarmState::Ready(bundle)
+                    if bundle.ready_at.elapsed() < XIAOMI_PREWARM_HOLD_TTL =>
+                {
+                    return;
+                }
+                PrewarmState::Ready(_) => slot.take(),
+            },
+            Some(_) => slot.take(),
+            None => None,
+        }
+    };
+    if let Some(old) = stale_to_teardown {
+        teardown_prewarm_entry(old).await;
+    }
+
+    let id = coord.next_id.fetch_add(1, Ordering::AcqRel) + 1;
+    let cancel = TransferCancelToken::new();
+    let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+    {
+        let mut slot = coord.slot.lock().await;
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some(PrewarmEntry {
+            id,
+            cache_key: cache_key.clone(),
+            peer_key: peer.key.clone(),
+            cancel: cancel.clone(),
+            state: PrewarmState::InFlight {
+                done_tx: done_tx.clone(),
+            },
+        });
+    }
+
+    info!(peer = %peer.name, %cache_key, "[PREWARM] Started background Xiaomi Stage 1 warmup");
+    tokio::spawn(run_xiaomi_prewarm_task(
+        id, ble_bus, peer, cache_key, cancel, done_tx,
+    ));
+}
+
+pub(crate) async fn cancel_xiaomi_prewarm(peer_key: Option<String>) {
+    let coord = xiaomi_prewarm_coordinator();
+    let removed = {
+        let mut slot = coord.slot.lock().await;
+        let matches = slot.as_ref().is_some_and(|entry| {
+            peer_key
+                .as_ref()
+                .is_none_or(|target| entry.peer_key == *target)
+        });
+        if matches { slot.take() } else { None }
+    };
+    if let Some(entry) = removed {
+        debug!(peer_key = %entry.peer_key, "[PREWARM] Cancelling Xiaomi pre-warm session");
+        teardown_prewarm_entry(entry).await;
+    }
+}
+
+enum ClaimDecision {
+    Ready(Box<PrewarmBundle>),
+    WaitInFlight {
+        id: u64,
+        prewarm_cancel: TransferCancelToken,
+        done_rx: tokio::sync::watch::Receiver<bool>,
+    },
+    CleanupOther(PrewarmEntry),
+    None,
+}
+
+async fn await_inflight_prewarm(
+    id: u64,
+    prewarm_cancel: TransferCancelToken,
+    mut done_rx: tokio::sync::watch::Receiver<bool>,
+    send_cancel: &TransferCancelToken,
+) {
+    let deadline = tokio::time::Instant::now() + XIAOMI_PREWARM_WAIT_TIMEOUT;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    while !*done_rx.borrow() {
+        if send_cancel.is_cancelled() {
+            prewarm_cancel.cancel();
+            let coord = xiaomi_prewarm_coordinator();
+            let cancelled = {
+                let mut slot = coord.slot.lock().await;
+                if slot.as_ref().is_some_and(|e| e.id == id) {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = cancelled {
+                teardown_prewarm_entry(entry).await;
+            }
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            warn!(id, "[PREWARM] Timed out awaiting in-flight Stage 1 warmup");
+            prewarm_cancel.cancel();
+            return;
+        }
+        tokio::select! {
+            res = done_rx.changed() => {
+                if res.is_err() {
+                    return;
+                }
+            }
+            _ = tick.tick() => {}
+        }
+    }
+}
+
+async fn claim_or_await_prewarm(
+    cache_key: &str,
+    send_cancel: &TransferCancelToken,
+) -> Option<PrewarmBundle> {
+    let coord = xiaomi_prewarm_coordinator();
+    let decision = {
+        let mut slot = coord.slot.lock().await;
+        match slot.as_ref() {
+            None => ClaimDecision::None,
+            Some(entry) if entry.cache_key != cache_key => slot
+                .take()
+                .map_or(ClaimDecision::None, ClaimDecision::CleanupOther),
+            Some(entry) => match &entry.state {
+                PrewarmState::Ready(bundle)
+                    if bundle.ready_at.elapsed() < XIAOMI_PREWARM_HOLD_TTL =>
+                {
+                    match slot.take().map(|e| e.state) {
+                        Some(PrewarmState::Ready(b)) => ClaimDecision::Ready(b),
+                        _ => ClaimDecision::None,
+                    }
+                }
+                PrewarmState::Ready(_) => slot
+                    .take()
+                    .map_or(ClaimDecision::None, ClaimDecision::CleanupOther),
+                PrewarmState::InFlight { done_tx } => ClaimDecision::WaitInFlight {
+                    id: entry.id,
+                    prewarm_cancel: entry.cancel.clone(),
+                    done_rx: done_tx.subscribe(),
+                },
+            },
+        }
+    };
+
+    match decision {
+        ClaimDecision::Ready(bundle) => Some(*bundle),
+        ClaimDecision::CleanupOther(old) => {
+            teardown_prewarm_entry(old).await;
+            None
+        }
+        ClaimDecision::WaitInFlight {
+            id,
+            prewarm_cancel,
+            done_rx,
+        } => {
+            info!(%cache_key, "[PREWARM] Joining in-flight background Stage 1 warmup");
+            await_inflight_prewarm(id, prewarm_cancel, done_rx, send_cancel).await;
+            let mut slot = coord.slot.lock().await;
+            let matches_fresh = slot.as_ref().is_some_and(|e| {
+                e.id == id
+                    && matches!(
+                        &e.state,
+                        PrewarmState::Ready(b) if b.ready_at.elapsed() < XIAOMI_PREWARM_HOLD_TTL
+                    )
+            });
+            if !matches_fresh {
+                return None;
+            }
+            match slot.take().map(|e| e.state) {
+                Some(PrewarmState::Ready(b)) => Some(*b),
+                _ => None,
+            }
+        }
+        ClaimDecision::None => None,
+    }
 }
 
 fn should_run_xiaomi_p2p_warmup(
@@ -493,9 +892,17 @@ async fn run_send_xiaomi_auto(
     cancel: TransferCancelToken,
     events_tx: mpsc::UnboundedSender<TransferEvent>,
 ) -> Result<TransferOutcomeInfo, TransferError> {
-    if let Some(ble_addr) =
+    let cache_key = xiaomi_warmup_cache_key(&peer, peer.ble_address.unwrap_or(0));
+    let prewarmed = claim_or_await_prewarm(&cache_key, &cancel).await;
+    if cancel.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+    let ble_addr = if let Some(ref bundle) = prewarmed {
+        Some(bundle.ble_addr)
+    } else {
         resolve_mta_ble_address(&ble_bus, &peer, MTA_BLE_RESOLVE_TIMEOUT, &cancel).await
-    {
+    };
+    if let Some(ble_addr) = ble_addr {
         let mut mta_peer = peer.clone();
         mta_peer.ble_address = Some(ble_addr);
         let connect_timeout = if peer.xiaomi_device_id.is_some() {
@@ -510,6 +917,7 @@ async fn run_send_xiaomi_auto(
             cancel.clone(),
             events_tx.clone(),
             connect_timeout,
+            prewarmed,
         )
         .await
         {
@@ -816,6 +1224,7 @@ pub(crate) async fn run_send_generic_mta(
         cancel,
         events_tx,
         WS_CONNECT_TIMEOUT,
+        None,
     )
     .await
     .map_err(|(err, _)| err)
@@ -851,6 +1260,27 @@ async fn maybe_run_xiaomi_p2p_warmup(
     Ok(())
 }
 
+async fn acquire_mta_wifi_and_gatt(
+    peer: &LivePeer,
+    ble_addr: u64,
+    prewarmed: Option<PrewarmBundle>,
+) -> Result<(PreparedMtaWifi, MtaGattSession), TransferError> {
+    if let Some(bundle) = prewarmed {
+        info!(
+            peer = %peer.name,
+            prewarm_age_ms = bundle.ready_at.elapsed().as_millis(),
+            "[MTA] Reusing pre-warmed WFD AP + GATT session"
+        );
+        return Ok((bundle.wifi, bundle.gatt_session));
+    }
+    cancel_xiaomi_prewarm(None).await;
+    let (wifi_res, gatt_res) = tokio::join!(
+        prepare_mta_wifi_session(peer),
+        MtaGattSession::open(ble_addr)
+    );
+    Ok((wifi_res?, gatt_res?))
+}
+
 async fn run_send_generic_mta_with_options(
     local_device_name: String,
     peer: LivePeer,
@@ -858,6 +1288,7 @@ async fn run_send_generic_mta_with_options(
     cancel: TransferCancelToken,
     events_tx: mpsc::UnboundedSender<TransferEvent>,
     ws_connect_timeout: Duration,
+    prewarmed: Option<PrewarmBundle>,
 ) -> Result<TransferOutcomeInfo, (TransferError, bool)> {
     let Some(ble_addr) = peer.ble_address else {
         return Err((
@@ -875,12 +1306,9 @@ async fn run_send_generic_mta_with_options(
     }
 
     let _ = events_tx.send(TransferEvent::Phase(TransferPhase::StartingWifiDirect));
-    let (wifi_res, gatt_res) = tokio::join!(
-        prepare_mta_wifi_session(&peer),
-        MtaGattSession::open(ble_addr)
-    );
-    let wifi = wifi_res.map_err(|e| (e, false))?;
-    let gatt_session = gatt_res.map_err(|e| (e, false))?;
+    let (wifi, gatt_session) = acquire_mta_wifi_and_gatt(&peer, ble_addr, prewarmed)
+        .await
+        .map_err(|e| (e, false))?;
     let sender_id = generate_sender_id();
 
     let (server, outcome_rx) = MtaSenderServer::bind(
@@ -991,18 +1419,26 @@ async fn await_wss_transfer_completion(
             }
             Ok(bytes)
         }
-        Err(TransferError::Timeout(msg)) if server.tcp_accepted_count() == 0 => Err((
-            diagnose_ws_timeout(
-                &msg,
-                &wifi.adapter_info,
-                &wifi.wfd_ap,
-                server.port(),
-                &wifi.local_mac,
-                &wifi.ssid,
-            )
-            .await,
-            false,
-        )),
+        Err(TransferError::Timeout(msg)) if server.tcp_accepted_count() == 0 => {
+            if brand == OemBrand::Xiaomi
+                && let Ok(mut cache) = xiaomi_warm_cache().lock()
+                && invalidate_warm_in_cache(&mut cache, cache_key)
+            {
+                debug!(%cache_key, "[MTA] Invalidated Xiaomi P2P warm cache after WSS connect timeout");
+            }
+            Err((
+                diagnose_ws_timeout(
+                    &msg,
+                    &wifi.adapter_info,
+                    &wifi.wfd_ap,
+                    server.port(),
+                    &wifi.local_mac,
+                    &wifi.ssid,
+                )
+                .await,
+                false,
+            ))
+        }
         Err(err) => {
             let accepted = tcp_accepted_handle.load(Ordering::Relaxed) > 0;
             Err((err, accepted))
@@ -1149,6 +1585,15 @@ impl ProtocolAdapter for MtaWindowsAdapter {
             cancel,
             events_tx,
         ))
+    }
+
+    fn prewarm_peer(&self, peer: LivePeer) -> BoxFuture<'_, ()> {
+        let ble_bus = Arc::clone(&self.ble_bus);
+        Box::pin(prewarm_xiaomi_peer(ble_bus, peer))
+    }
+
+    fn cancel_prewarm(&self, peer_key: Option<String>) -> BoxFuture<'_, ()> {
+        Box::pin(cancel_xiaomi_prewarm(peer_key))
     }
 
     fn start_receiver(
@@ -1598,9 +2043,10 @@ mod tests {
     fn xiaomi_warm_cache_respects_ttl_and_prunes_stale_entries() {
         let mut cache = HashMap::new();
         let t0 = Instant::now();
+        assert_eq!(XIAOMI_P2P_WARM_TTL, Duration::from_secs(60));
         record_warm_in_cache(&mut cache, "mi 10s", t0);
 
-        let t_within = t0 + Duration::from_secs(20);
+        let t_within = t0 + Duration::from_secs(45);
         assert!(is_warm_in_cache(&cache, "mi 10s", t_within));
 
         let t_expired = t0 + XIAOMI_P2P_WARM_TTL + Duration::from_secs(1);
@@ -1609,6 +2055,49 @@ mod tests {
         record_warm_in_cache(&mut cache, "xiaomi 15", t_expired);
         assert!(!cache.contains_key("mi 10s"));
         assert!(is_warm_in_cache(&cache, "xiaomi 15", t_expired));
+
+        assert!(invalidate_warm_in_cache(&mut cache, "xiaomi 15"));
+        assert!(!invalidate_warm_in_cache(&mut cache, "xiaomi 15"));
+    }
+
+    #[test]
+    fn xiaomi_prewarm_policy_only_allows_xiaomi_concurrent_p2p() {
+        assert!(should_prewarm_xiaomi_peer(
+            OemBrand::Xiaomi,
+            SendPath::Auto,
+            WfdStartMode::P2pMacAutoGo,
+            false
+        ));
+        assert!(should_prewarm_xiaomi_peer(
+            OemBrand::Xiaomi,
+            SendPath::PureMta,
+            WfdStartMode::P2pMacAutoGo,
+            false
+        ));
+        assert!(!should_prewarm_xiaomi_peer(
+            OemBrand::Xiaomi,
+            SendPath::XiaomiOnly,
+            WfdStartMode::P2pMacAutoGo,
+            false
+        ));
+        assert!(!should_prewarm_xiaomi_peer(
+            OemBrand::Oppo,
+            SendPath::Auto,
+            WfdStartMode::P2pMacAutoGo,
+            false
+        ));
+        assert!(!should_prewarm_xiaomi_peer(
+            OemBrand::Xiaomi,
+            SendPath::Auto,
+            WfdStartMode::LegacyCustom,
+            false
+        ));
+        assert!(!should_prewarm_xiaomi_peer(
+            OemBrand::Xiaomi,
+            SendPath::Auto,
+            WfdStartMode::P2pMacAutoGo,
+            true
+        ));
     }
 
     #[test]

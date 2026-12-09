@@ -82,6 +82,12 @@ enum Commands {
             help = "Seconds to wait for target discovery in --direct mode"
         )]
         wait_secs: u64,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Seconds to pre-warm target peer before starting --direct transfer"
+        )]
+        prewarm_secs: u64,
     },
     /// Listen as an MTA receiver (BLE GATT + Wi-Fi Direct STA + HTTPS/WSS download)
     Receive {
@@ -243,7 +249,8 @@ async fn run(command: Commands, source: DeviceSource) -> Result<()> {
             to,
             direct,
             wait_secs,
-        } => handle_send(source, paths, to, direct, wait_secs).await?,
+            prewarm_secs,
+        } => handle_send(source, paths, to, direct, wait_secs, prewarm_secs).await?,
         Commands::Receive {
             save_dir,
             auto_accept,
@@ -573,6 +580,7 @@ async fn handle_send(
     to: Option<String>,
     direct: bool,
     wait_secs: u64,
+    prewarm_secs: u64,
 ) -> Result<()> {
     let canonical: Vec<PathBuf> = paths
         .into_iter()
@@ -591,7 +599,7 @@ async fn handle_send(
     let Some(target_query) = to else {
         bail!("--direct mode requires --to <peer>");
     };
-    handle_send_direct(source, canonical, &target_query, wait_secs).await
+    handle_send_direct(source, canonical, &target_query, wait_secs, prewarm_secs).await
 }
 
 fn handle_send_wake(source: DeviceSource, canonical: Vec<PathBuf>) -> Result<()> {
@@ -621,11 +629,42 @@ fn handle_send_wake(source: DeviceSource, canonical: Vec<PathBuf>) -> Result<()>
     Ok(())
 }
 
+async fn find_online_peer_key(
+    rx: &mut tokio::sync::watch::Receiver<zenshare_core::model::AppSnapshot>,
+    target_query: &str,
+    wait_secs: u64,
+) -> Option<String> {
+    let find_deadline = Instant::now() + Duration::from_secs(wait_secs);
+    while Instant::now() < find_deadline {
+        let found = {
+            let snap = rx.borrow();
+            snap.peers
+                .iter()
+                .find(|p| {
+                    p.presence == PeerPresence::Online
+                        && (p.key.eq_ignore_ascii_case(target_query)
+                            || p.display_name().eq_ignore_ascii_case(target_query)
+                            || p.name.eq_ignore_ascii_case(target_query))
+                })
+                .map(|p| p.key.clone())
+        };
+        if found.is_some() {
+            return found;
+        }
+        let remaining = find_deadline.saturating_duration_since(Instant::now());
+        if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+            break;
+        }
+    }
+    None
+}
+
 async fn handle_send_direct(
     source: DeviceSource,
     canonical: Vec<PathBuf>,
     target_query: &str,
     wait_secs: u64,
+    prewarm_secs: u64,
 ) -> Result<()> {
     let adapter = build_adapter(source);
     let (cfg, cfg_file) = ConfigFile::load_or_default()?;
@@ -646,37 +685,28 @@ async fn handle_send_direct(
     orch.set_scanning(true).await;
 
     let mut rx = obs.subscribe();
-    let find_deadline = Instant::now() + Duration::from_secs(wait_secs);
-    let mut peer_key = None;
-    while Instant::now() < find_deadline {
-        let found = {
-            let snap = rx.borrow();
-            snap.peers
-                .iter()
-                .find(|p| {
-                    p.presence == PeerPresence::Online
-                        && (p.key.eq_ignore_ascii_case(target_query)
-                            || p.display_name().eq_ignore_ascii_case(target_query)
-                            || p.name.eq_ignore_ascii_case(target_query))
-                })
-                .map(|p| p.key.clone())
-        };
-        if let Some(k) = found {
-            peer_key = Some(k);
-            break;
-        }
-        let remaining = find_deadline.saturating_duration_since(Instant::now());
-        if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
-            break;
-        }
-    }
-
-    let Some(peer_key) = peer_key else {
+    let Some(peer_key) = find_online_peer_key(&mut rx, target_query, wait_secs).await else {
         orch.stop_discovery().await;
         bail!("target peer '{target_query}' not found online");
     };
 
-    let transfer_id = orch.send_files(peer_key, canonical).await?;
+    if prewarm_secs > 0 {
+        println!("[PREWARM] Pre-warming peer {peer_key} for {prewarm_secs}s...");
+        orch.prewarm_peer(peer_key.clone()).await;
+        tokio::time::sleep(Duration::from_secs(prewarm_secs)).await;
+    }
+
+    let send_peer_key = if prewarm_secs > 0 {
+        // Re-resolve after pre-warming because an initial `ble:...` key can be promoted
+        // to `mishare:...` / `oshare:...` by deduplication while the pre-warm runs.
+        find_online_peer_key(&mut rx, target_query, 3)
+            .await
+            .unwrap_or(peer_key)
+    } else {
+        peer_key
+    };
+
+    let transfer_id = orch.send_files(send_peer_key, canonical).await?;
     println!("Started direct transfer #{transfer_id}...");
 
     let mut last_phase = String::new();

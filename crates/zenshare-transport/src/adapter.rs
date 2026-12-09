@@ -249,4 +249,14 @@ pub trait ProtocolAdapter: Send + Sync {
     fn trigger_mock_incoming(&self) -> Result<(), String> {
         Err("not in mock mode".to_owned())
     }
+
+    /// Opportunistically prepare underlying transport/P2P state while the user picks files.
+    fn prewarm_peer(&self, _peer: LivePeer) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Cancel an in-flight or held background pre-warm session (`None` cancels any active session).
+    fn cancel_prewarm(&self, _peer_key: Option<String>) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }

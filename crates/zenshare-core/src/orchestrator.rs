@@ -369,6 +369,9 @@ impl Orchestrator {
                 None
             }
         };
+        if accept && tx_opt.is_some() {
+            self.adapter.cancel_prewarm(None).await;
+        }
         self.observable.set_incoming_prompt(None);
         let delivered = tx_opt.is_some_and(|tx| tx.send(accept).is_ok());
         info!(
@@ -482,6 +485,31 @@ impl Orchestrator {
         self.observable.set_peers(merged);
     }
 
+    /// Opportunistically pre-warm `peer_key` in the background while no transfer is running.
+    pub async fn prewarm_peer(&self, peer_key: String) {
+        let peer_opt = {
+            let guard = self.inner.lock().await;
+            if guard.running_transfer.is_some() {
+                None
+            } else {
+                guard.live_peers.get(&peer_key).cloned()
+            }
+        };
+        if let Some(peer) = peer_opt {
+            debug!(
+                peer_key = %peer.key,
+                peer_name = %peer.name,
+                "[PREWARM] Requesting adapter pre-warm"
+            );
+            self.adapter.prewarm_peer(peer).await;
+        }
+    }
+
+    /// Cancel an in-flight or held background pre-warm session (`None` cancels any active session).
+    pub async fn cancel_prewarm(&self, peer_key: Option<String>) {
+        self.adapter.cancel_prewarm(peer_key).await;
+    }
+
     /// Start sending `paths` to `peer_key`.
     pub async fn send_files(
         &self,
@@ -527,6 +555,10 @@ impl Orchestrator {
                 peer_display,
             )
         };
+
+        if peer.brand != OemBrand::Xiaomi {
+            self.adapter.cancel_prewarm(None).await;
+        }
 
         self.observable.set_pending_intent(None);
 
@@ -1619,5 +1651,122 @@ mod tests {
             assert_eq!(updated.ble_address, Some(0x7711_2233_4455));
             assert_eq!(updated.rssi, Some(-48));
         }
+    }
+
+    struct PrewarmSpyAdapter {
+        prewarm_calls: Arc<std::sync::atomic::AtomicUsize>,
+        cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ProtocolAdapter for PrewarmSpyAdapter {
+        fn kind(&self) -> ProtocolKind {
+            ProtocolKind::Mta
+        }
+        fn probe_radios(&self) -> zenshare_transport::adapter::BoxFuture<'_, RadioCheck> {
+            Box::pin(async { RadioCheck::default() })
+        }
+        fn start_discovery(
+            &self,
+            _tx: mpsc::UnboundedSender<LivePeer>,
+        ) -> zenshare_transport::adapter::BoxFuture<'_, Result<DiscoveryHandle, String>> {
+            Box::pin(async {
+                let (stop_tx, _stop_rx) = oneshot::channel();
+                Ok(DiscoveryHandle::new(stop_tx))
+            })
+        }
+        fn send_files(
+            &self,
+            _name: String,
+            _peer: LivePeer,
+            _paths: Vec<PathBuf>,
+            _p5: bool,
+            _c: TransferCancelToken,
+            _ev: mpsc::UnboundedSender<TransferEvent>,
+        ) -> zenshare_transport::adapter::BoxFuture<
+            '_,
+            Result<zenshare_transport::TransferOutcomeInfo, TransferError>,
+        > {
+            Box::pin(async { Ok(zenshare_transport::TransferOutcomeInfo::default()) })
+        }
+        fn prewarm_peer(&self, _peer: LivePeer) -> zenshare_transport::adapter::BoxFuture<'_, ()> {
+            self.prewarm_calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async {})
+        }
+        fn cancel_prewarm(
+            &self,
+            _peer_key: Option<String>,
+        ) -> zenshare_transport::adapter::BoxFuture<'_, ()> {
+            self.cancel_calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn prewarm_peer_skips_when_busy_and_forwards_when_idle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::default();
+        let cfg_file = ConfigFile::load_or_default_at(dir.path().join("config.toml"))
+            .expect("config")
+            .1;
+        let mem = RememberedDeviceStore::load_or_default_at(dir.path().join("devices.toml"))
+            .expect("mem");
+        let hist = TransferHistoryStore::load_or_default_at(dir.path().join("history.toml"))
+            .expect("hist");
+        let obs = Arc::new(ObservableState::new(
+            "0.1.0-test".to_owned(),
+            cfg.clone(),
+            Vec::new(),
+        ));
+        let prewarm_calls = Arc::new(AtomicUsize::new(0));
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let orch = Orchestrator::new(
+            Arc::new(PrewarmSpyAdapter {
+                prewarm_calls: Arc::clone(&prewarm_calls),
+                cancel_calls: Arc::clone(&cancel_calls),
+            }),
+            obs,
+            cfg,
+            cfg_file,
+            mem,
+            hist,
+            None,
+        );
+
+        let peer = LivePeer {
+            key: "mishare:1234".to_owned(),
+            name: "Mi 10S".to_owned(),
+            brand: OemBrand::Xiaomi,
+            brand_id: Some(30),
+            protocol: ProtocolKind::Mta,
+            ble_address: Some(0x1122_3344_5566),
+            lan_address: None,
+            xiaomi_device_id: Some(0x1234),
+            supports_5ghz: true,
+            rssi: Some(-55),
+            seen_at: Instant::now(),
+        };
+        {
+            let mut guard = orch.inner.lock().await;
+            guard.live_peers.insert(peer.key.clone(), peer);
+            guard.running_transfer = Some(RunningTransfer {
+                id: 99,
+                cancel: TransferCancelToken::new(),
+            });
+        }
+
+        orch.prewarm_peer("mishare:1234".to_owned()).await;
+        assert_eq!(prewarm_calls.load(Ordering::Acquire), 0);
+
+        {
+            let mut guard = orch.inner.lock().await;
+            guard.running_transfer = None;
+        }
+        orch.prewarm_peer("mishare:1234".to_owned()).await;
+        assert_eq!(prewarm_calls.load(Ordering::Acquire), 1);
+
+        orch.cancel_prewarm(Some("mishare:1234".to_owned())).await;
+        assert_eq!(cancel_calls.load(Ordering::Acquire), 1);
     }
 }

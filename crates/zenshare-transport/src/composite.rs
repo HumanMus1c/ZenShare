@@ -267,6 +267,23 @@ impl ProtocolAdapter for CompositeAdapter {
         }
     }
 
+    fn prewarm_peer(&self, peer: LivePeer) -> BoxFuture<'_, ()> {
+        if let Some(adapter) = self.adapters.iter().find(|a| a.kind() == peer.protocol) {
+            adapter.prewarm_peer(peer)
+        } else {
+            Box::pin(async {})
+        }
+    }
+
+    fn cancel_prewarm(&self, peer_key: Option<String>) -> BoxFuture<'_, ()> {
+        let adapters = self.adapters.clone();
+        Box::pin(async move {
+            for adapter in adapters {
+                adapter.cancel_prewarm(peer_key.clone()).await;
+            }
+        })
+    }
+
     fn start_receiver(
         &self,
         config: ReceiverConfig,
@@ -444,6 +461,8 @@ mod tests {
         receivable: bool,
         fail_discovery: bool,
         send_calls: Arc<std::sync::atomic::AtomicUsize>,
+        prewarm_calls: Arc<std::sync::atomic::AtomicUsize>,
+        cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl ProtocolAdapter for RecordingAdapter {
@@ -490,6 +509,14 @@ mod tests {
                 })
             })
         }
+        fn prewarm_peer(&self, _peer: LivePeer) -> BoxFuture<'_, ()> {
+            self.prewarm_calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async {})
+        }
+        fn cancel_prewarm(&self, _peer_key: Option<String>) -> BoxFuture<'_, ()> {
+            self.cancel_calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async {})
+        }
     }
 
     fn test_peer(protocol: ProtocolKind) -> LivePeer {
@@ -515,6 +542,10 @@ mod tests {
         let mta_calls = Arc::new(AtomicUsize::new(0));
         let mishare_calls = Arc::new(AtomicUsize::new(0));
         let mishare_calls_replaced = Arc::new(AtomicUsize::new(0));
+        let mta_prewarm = Arc::new(AtomicUsize::new(0));
+        let mishare_prewarm = Arc::new(AtomicUsize::new(0));
+        let mta_cancel = Arc::new(AtomicUsize::new(0));
+        let mishare_cancel = Arc::new(AtomicUsize::new(0));
 
         let composite = CompositeAdapter::from_adapters(vec![
             Arc::new(RecordingAdapter {
@@ -523,6 +554,8 @@ mod tests {
                 receivable: false,
                 fail_discovery: true,
                 send_calls: Arc::clone(&mta_calls),
+                prewarm_calls: Arc::clone(&mta_prewarm),
+                cancel_calls: Arc::clone(&mta_cancel),
             }),
             Arc::new(RecordingAdapter {
                 kind: ProtocolKind::XiaomiMiShare,
@@ -530,6 +563,8 @@ mod tests {
                 receivable: false,
                 fail_discovery: false,
                 send_calls: Arc::clone(&mishare_calls),
+                prewarm_calls: Arc::new(AtomicUsize::new(0)),
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
             }),
             Arc::new(crate::extensions::HuaweiShareStubAdapter),
         ])
@@ -539,6 +574,8 @@ mod tests {
             receivable: false,
             fail_discovery: false,
             send_calls: Arc::clone(&mishare_calls_replaced),
+            prewarm_calls: Arc::clone(&mishare_prewarm),
+            cancel_calls: Arc::clone(&mishare_cancel),
         }));
 
         assert_eq!(
@@ -598,5 +635,15 @@ mod tests {
         assert!(
             matches!(unregistered_err, TransferError::Server(msg) if msg.contains("OppoOShare"))
         );
+
+        composite
+            .prewarm_peer(test_peer(ProtocolKind::XiaomiMiShare))
+            .await;
+        assert_eq!(mishare_prewarm.load(Ordering::Acquire), 1);
+        assert_eq!(mta_prewarm.load(Ordering::Acquire), 0);
+
+        composite.cancel_prewarm(None).await;
+        assert_eq!(mishare_cancel.load(Ordering::Acquire), 1);
+        assert_eq!(mta_cancel.load(Ordering::Acquire), 1);
     }
 }

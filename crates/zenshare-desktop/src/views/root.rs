@@ -26,7 +26,7 @@ use zenshare_core::model::{
 };
 use zenshare_core::observable::ObservableState;
 use zenshare_core::orchestrator::Orchestrator;
-use zenshare_mta::{ReceiveHealth, ScanHealth, TransferPhase};
+use zenshare_mta::{OemBrand, PeerPresence, ReceiveHealth, ScanHealth, TransferPhase};
 
 use crate::i18n::phase_label_for_direction;
 use crate::theme::Theme;
@@ -225,9 +225,16 @@ impl ZenShareRoot {
 
     fn apply_snapshot(&mut self, snap: AppSnapshot, cx: &mut Context<Self>) {
         let prev_appearance = self.config.appearance;
+        let had_pending_intent = self.pending_intent.is_some();
         self.status = snap.status;
         self.peers = snap.peers;
         self.pending_intent = snap.pending_intent;
+        if !had_pending_intent
+            && self.pending_intent.is_some()
+            && let Some(peer_key) = sole_online_xiaomi_peer_key(&self.peers)
+        {
+            self.trigger_prewarm(peer_key);
+        }
         self.incoming_prompt = snap.incoming_prompt;
         self.active_transfer = snap.active_transfer;
         let next_hotspot = self
@@ -293,7 +300,36 @@ impl ZenShareRoot {
         None
     }
 
-    pub fn pick_local_files(cx: &mut Context<Self>) {
+    fn trigger_prewarm(&self, peer_key: String) {
+        if self.demo
+            || self
+                .active_transfer
+                .as_ref()
+                .is_some_and(|t| !t.phase.is_terminal())
+        {
+            return;
+        }
+        let orch = self.orchestrator.clone();
+        self.rt.spawn(async move {
+            orch.prewarm_peer(peer_key).await;
+        });
+    }
+
+    fn cancel_prewarm(&self, peer_key: Option<String>) {
+        if self.demo {
+            return;
+        }
+        let orch = self.orchestrator.clone();
+        self.rt.spawn(async move {
+            orch.cancel_prewarm(peer_key).await;
+        });
+    }
+
+    pub fn pick_local_files(&self, cx: &mut Context<Self>) {
+        let prewarmed_key = sole_online_xiaomi_peer_key(&self.peers);
+        if let Some(ref key) = prewarmed_key {
+            self.trigger_prewarm(key.clone());
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -320,6 +356,10 @@ impl ZenShareRoot {
                     view.active_tab = NavTab::Devices;
                     cx.notify();
                 });
+            } else if let Some(key) = prewarmed_key {
+                let _ = this.update(app, |view, _cx| {
+                    view.cancel_prewarm(Some(key));
+                });
             }
         })
         .detach();
@@ -333,6 +373,7 @@ impl ZenShareRoot {
             self.observable.set_pending_intent(None);
             self.pending_intent = None;
         }
+        self.cancel_prewarm(None);
         cx.notify();
     }
 
@@ -356,6 +397,7 @@ impl ZenShareRoot {
             return;
         }
 
+        self.trigger_prewarm(peer_key.clone());
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -372,6 +414,10 @@ impl ZenShareRoot {
                     view.toast = None;
                     view.dispatch_send(peer_key, picked, cx);
                     cx.notify();
+                });
+            } else {
+                let _ = this.update(app, |view, _cx| {
+                    view.cancel_prewarm(Some(peer_key));
                 });
             }
         })
@@ -1294,8 +1340,8 @@ impl ZenShareRoot {
                             .outline()
                             .small()
                             .label("选文件")
-                            .on_click(cx.listener(|_this, _, _, cx| {
-                                Self::pick_local_files(cx);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_local_files(cx);
                             })),
                     )
                     .child(
@@ -1707,10 +1753,40 @@ fn hotspot_qr_panel(
         )
 }
 
+fn sole_online_xiaomi_peer_key(peers: &[PeerRecord]) -> Option<String> {
+    let mut online = peers.iter().filter(|p| p.presence == PeerPresence::Online);
+    let first = online.next()?;
+    if online.next().is_some() || first.brand != OemBrand::Xiaomi {
+        return None;
+    }
+    Some(first.key.clone())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::hotspot_qr_phase;
-    use zenshare_mta::TransferPhase;
+    use super::{hotspot_qr_phase, sole_online_xiaomi_peer_key};
+    use zenshare_core::model::PeerRecord;
+    use zenshare_mta::{OemBrand, PeerPresence, ProtocolKind, TransferPhase};
+
+    fn sample_peer(key: &str, brand: OemBrand, presence: PeerPresence) -> PeerRecord {
+        PeerRecord {
+            key: key.to_owned(),
+            name: "Phone".to_owned(),
+            alias: None,
+            brand,
+            brand_id: None,
+            protocol: ProtocolKind::Mta,
+            lan_address: None,
+            presence,
+            supports_5ghz: true,
+            rssi: None,
+            pinned: false,
+            remembered: false,
+            last_seen_unix: 0,
+            last_transfer_unix: None,
+            transfer_count: 0,
+        }
+    }
 
     #[test]
     fn hotspot_qr_is_visible_while_the_phone_joins() {
@@ -1718,5 +1794,22 @@ mod tests {
         assert!(hotspot_qr_phase(&TransferPhase::WaitingPeerConnect));
         assert!(!hotspot_qr_phase(&TransferPhase::Transferring));
         assert!(!hotspot_qr_phase(&TransferPhase::Completed));
+    }
+
+    #[test]
+    fn sole_online_xiaomi_peer_only_matches_unique_online_xiaomi() {
+        let mi_online = sample_peer("mishare:1", OemBrand::Xiaomi, PeerPresence::Online);
+        let oppo_offline = sample_peer("oshare:2", OemBrand::Oppo, PeerPresence::Offline);
+        let oppo_online = sample_peer("oshare:3", OemBrand::Oppo, PeerPresence::Online);
+
+        assert_eq!(
+            sole_online_xiaomi_peer_key(&[mi_online.clone(), oppo_offline]),
+            Some("mishare:1".to_owned())
+        );
+        assert_eq!(
+            sole_online_xiaomi_peer_key(&[mi_online, oppo_online.clone()]),
+            None
+        );
+        assert_eq!(sole_online_xiaomi_peer_key(&[oppo_online]), None);
     }
 }
