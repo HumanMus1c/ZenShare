@@ -14,7 +14,7 @@ use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEScanningMode,
 };
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
-    GattCommunicationStatus, GattDeviceService, GattSession, GattWriteOption,
+    GattCharacteristic, GattCommunicationStatus, GattDeviceService, GattSession, GattWriteOption,
 };
 use windows::Devices::Bluetooth::{
     BluetoothAdapter, BluetoothAddressType, BluetoothCacheMode, BluetoothLEDevice,
@@ -511,6 +511,270 @@ pub fn format_manufacturer_sections(sections: &[(u16, Vec<u8>)]) -> Vec<String> 
         .collect()
 }
 
+/// Credentials delivered over MTA GATT `CHAR_P2P`.
+#[derive(Debug, Clone)]
+pub struct GattP2pCredentials {
+    pub sender_id: String,
+    pub ssid: String,
+    pub psk: String,
+    pub local_p2p_mac: String,
+    pub server_port: u16,
+}
+
+enum GattSessionCmd {
+    ReadDeviceInfo {
+        reply: tokio::sync::oneshot::Sender<Result<DeviceInfo, TransferError>>,
+    },
+    WriteP2pCredentials {
+        creds: GattP2pCredentials,
+        grace: Duration,
+        reply: tokio::sync::oneshot::Sender<Result<DeviceInfo, TransferError>>,
+    },
+}
+
+struct OpenGattHandles {
+    ble_address: u64,
+    device: BluetoothLEDevice,
+    session_guard: GattSessionGuard,
+    service: GattDeviceService,
+    status_char: GattCharacteristic,
+    p2p_char: GattCharacteristic,
+    peer_info: DeviceInfo,
+}
+
+impl OpenGattHandles {
+    fn connect(ble_address: u64) -> Result<Self, TransferError> {
+        let t0 = Instant::now();
+        let (device, requested_addr_type) = open_ble_device(ble_address)?;
+        let connect_ms = t0.elapsed().as_millis();
+        debug!(
+            ble_mac = %format_ble_mac(ble_address),
+            ?requested_addr_type,
+            conn_status = ?device.ConnectionStatus().ok(),
+            addr_type = ?device.BluetoothAddressType().ok(),
+            connect_ms,
+            "[BLE] Connected BluetoothLEDevice"
+        );
+
+        let session_guard = GattSessionGuard::open(&device);
+        let max_pdu_initial = session_guard.current_pdu();
+
+        let (service, discover_ms) =
+            discover_mta_gatt_service(&device, ble_address, &session_guard)?;
+        let max_pdu_after_discover = session_guard.current_pdu();
+
+        let status_char = resolve_characteristic(&service, CHAR_STATUS_UUID, "CHAR_STATUS")?;
+        let p2p_char = resolve_characteristic(&service, CHAR_P2P_UUID, "CHAR_P2P")?;
+
+        let t_read = Instant::now();
+        let peer_info = read_device_info_from_char(&status_char)?;
+        let read_ms = t_read.elapsed().as_millis();
+        let max_pdu_after_read = session_guard.current_pdu();
+
+        if max_pdu_after_read == Some(23) {
+            session_guard.wait_for_mtu_upgrade(Duration::from_millis(400));
+        }
+        let max_pdu_at_open = session_guard.current_pdu();
+        info!(
+            ble_mac = %format_ble_mac(ble_address),
+            ?max_pdu_initial,
+            ?max_pdu_after_discover,
+            ?max_pdu_after_read,
+            ?max_pdu_at_open,
+            connect_ms,
+            discover_ms,
+            read_ms,
+            "[BLE] Opened persistent MTA GATT session"
+        );
+
+        Ok(Self {
+            ble_address,
+            device,
+            session_guard,
+            service,
+            status_char,
+            p2p_char,
+            peer_info,
+        })
+    }
+
+    fn reconnect(&mut self) -> Result<(), TransferError> {
+        let _ = self.service.Close();
+        let _ = self.device.Close();
+        *self = Self::connect(self.ble_address)?;
+        Ok(())
+    }
+}
+
+impl Drop for OpenGattHandles {
+    fn drop(&mut self) {
+        let _ = self.service.Close();
+        let _ = self.device.Close();
+    }
+}
+
+/// Reusable WinRT GATT `0x9955` session kept open across warmup writes, status polls, and Stage 2.
+pub struct MtaGattSession {
+    cmd_tx: Option<std::sync::mpsc::Sender<GattSessionCmd>>,
+}
+
+impl Drop for MtaGattSession {
+    fn drop(&mut self) {
+        drop(self.cmd_tx.take());
+    }
+}
+
+impl MtaGattSession {
+    /// Open a persistent BLE GATT `0x9955` connection, resolving `CHAR_STATUS`, `CHAR_P2P`, and initial `DeviceInfo`.
+    pub async fn open(ble_address: u64) -> Result<Self, TransferError> {
+        let (open_tx, open_rx) = tokio::sync::oneshot::channel();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<GattSessionCmd>();
+        std::thread::Builder::new()
+            .name("mta-gatt-session".to_owned())
+            .spawn(move || run_gatt_session_worker(ble_address, open_tx, &cmd_rx))
+            .map_err(|e| TransferError::Ble(format!("启动 GATT 会话线程失败: {e}")))?;
+
+        open_rx
+            .await
+            .map_err(|_| TransferError::Ble("GATT 会话线程提前退出".to_owned()))??;
+        Ok(Self {
+            cmd_tx: Some(cmd_tx),
+        })
+    }
+
+    /// Read the peer's current `DeviceInfo` on the open handle (reconnecting once if dropped).
+    pub async fn read_device_info(&self) -> Result<DeviceInfo, TransferError> {
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| TransferError::Ble("GATT 会话已关闭".to_owned()))?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(GattSessionCmd::ReadDeviceInfo { reply: reply_tx })
+            .map_err(|_| TransferError::Ble("GATT 会话线程已断开".to_owned()))?;
+        reply_rx
+            .await
+            .map_err(|_| TransferError::Ble("读取 GATT DeviceInfo 响应丢失".to_owned()))?
+    }
+
+    /// Encrypt and write `P2pInfo` directly on the open `CHAR_P2P` handle (reconnecting once if dropped).
+    pub async fn write_p2p_credentials(
+        &self,
+        creds: GattP2pCredentials,
+        grace: Duration,
+    ) -> Result<DeviceInfo, TransferError> {
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| TransferError::Ble("GATT 会话已关闭".to_owned()))?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(GattSessionCmd::WriteP2pCredentials {
+            creds,
+            grace,
+            reply: reply_tx,
+        })
+        .map_err(|_| TransferError::Ble("GATT 会话线程已断开".to_owned()))?;
+        reply_rx
+            .await
+            .map_err(|_| TransferError::Ble("写入 GATT P2pInfo 响应丢失".to_owned()))?
+    }
+}
+
+fn run_gatt_session_worker(
+    ble_address: u64,
+    open_tx: tokio::sync::oneshot::Sender<Result<(), TransferError>>,
+    cmd_rx: &std::sync::mpsc::Receiver<GattSessionCmd>,
+) {
+    let mut handles = match OpenGattHandles::connect(ble_address) {
+        Ok(h) => {
+            let _ = open_tx.send(Ok(()));
+            h
+        }
+        Err(err) => {
+            let _ = open_tx.send(Err(err));
+            return;
+        }
+    };
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            GattSessionCmd::ReadDeviceInfo { reply } => {
+                let res = match read_device_info_from_char(&handles.status_char) {
+                    Ok(info) => {
+                        let merged = merge_polled_device_info(&handles.peer_info, info);
+                        handles.peer_info = merged.clone();
+                        Ok(merged)
+                    }
+                    Err(err) => {
+                        debug!(
+                            error = %err,
+                            "[BLE] In-place CHAR_STATUS read failed; reconnecting once"
+                        );
+                        handles.reconnect().map(|()| handles.peer_info.clone())
+                    }
+                };
+                let _ = reply.send(res);
+            }
+            GattSessionCmd::WriteP2pCredentials {
+                creds,
+                grace,
+                reply,
+            } => {
+                let res = write_with_reconnect(&mut handles, &creds, grace);
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
+fn merge_polled_device_info(cached: &DeviceInfo, mut polled: DeviceInfo) -> DeviceInfo {
+    if polled.mac.is_empty() && !cached.mac.is_empty() {
+        polled.mac.clone_from(&cached.mac);
+    }
+    if polled.key.is_none() && cached.key.is_some() {
+        polled.key.clone_from(&cached.key);
+    }
+    polled
+}
+
+fn write_with_reconnect(
+    handles: &mut OpenGattHandles,
+    creds: &GattP2pCredentials,
+    grace: Duration,
+) -> Result<DeviceInfo, TransferError> {
+    let first_attempt = try_encrypt_and_write(handles, creds);
+    match first_attempt {
+        Ok(()) => {}
+        Err(err) => {
+            debug!(
+                error = %err,
+                "[BLE] In-place CHAR_P2P write failed; reconnecting once"
+            );
+            handles.reconnect()?;
+            try_encrypt_and_write(handles, creds)?;
+        }
+    }
+    if !grace.is_zero() {
+        std::thread::sleep(grace);
+    }
+    Ok(handles.peer_info.clone())
+}
+
+fn try_encrypt_and_write(
+    handles: &OpenGattHandles,
+    creds: &GattP2pCredentials,
+) -> Result<(), TransferError> {
+    let max_pdu_at_write = handles.session_guard.current_pdu();
+    let p2p_json = build_encrypted_p2p_payload(
+        &handles.peer_info,
+        &creds.sender_id,
+        &creds.ssid,
+        &creds.psk,
+        &creds.local_p2p_mac,
+        creds.server_port,
+    )?;
+    write_p2p_to_char(&handles.p2p_char, &p2p_json, max_pdu_at_write)
+}
+
 /// Connect via WinRT GATT to `ble_address`, read `DeviceInfo`, and write encrypted `P2pInfo`.
 pub async fn gatt_exchange_p2p_credentials(
     ble_address: u64,
@@ -520,25 +784,19 @@ pub async fn gatt_exchange_p2p_credentials(
     local_p2p_mac: String,
     server_port: u16,
 ) -> Result<DeviceInfo, TransferError> {
-    tokio::task::spawn_blocking(move || {
-        gatt_exchange_blocking(
-            ble_address,
-            &sender_id,
-            &ssid,
-            &psk,
-            &local_p2p_mac,
-            server_port,
+    let session = MtaGattSession::open(ble_address).await?;
+    session
+        .write_p2p_credentials(
+            GattP2pCredentials {
+                sender_id,
+                ssid,
+                psk,
+                local_p2p_mac,
+                server_port,
+            },
+            Duration::from_millis(150),
         )
-    })
-    .await
-    .map_err(|e| TransferError::Ble(format!("GATT worker panicked: {e}")))?
-}
-
-/// Connect via WinRT GATT to `ble_address` and read the peer's current `DeviceInfo` state.
-pub async fn gatt_read_peer_device_info(ble_address: u64) -> Result<DeviceInfo, TransferError> {
-    tokio::task::spawn_blocking(move || gatt_read_device_info_blocking(ble_address))
         .await
-        .map_err(|e| TransferError::Ble(format!("GATT read worker panicked: {e}")))?
 }
 
 struct GattSessionGuard {
@@ -756,108 +1014,40 @@ fn discover_mta_gatt_service(
     )))
 }
 
-fn gatt_exchange_blocking(
-    ble_address: u64,
-    sender_id: &str,
-    ssid: &str,
-    psk: &str,
-    local_p2p_mac: &str,
-    server_port: u16,
-) -> Result<DeviceInfo, TransferError> {
-    let t0 = Instant::now();
-    let (device, requested_addr_type) = open_ble_device(ble_address)?;
-    let connect_ms = t0.elapsed().as_millis();
-    debug!(
-        ble_mac = %format_ble_mac(ble_address),
-        ?requested_addr_type,
-        conn_status = ?device.ConnectionStatus().ok(),
-        addr_type = ?device.BluetoothAddressType().ok(),
-        connect_ms,
-        "[BLE] Connected BluetoothLEDevice"
-    );
-
-    let session_guard = GattSessionGuard::open(&device);
-    let max_pdu_initial = session_guard.current_pdu();
-
-    let (service, discover_ms) = discover_mta_gatt_service(&device, ble_address, &session_guard)?;
-    let max_pdu_after_discover = session_guard.current_pdu();
-
-    let t_read = Instant::now();
-    let peer_info = read_peer_device_info(&service)?;
-    let read_ms = t_read.elapsed().as_millis();
-    let max_pdu_after_read = session_guard.current_pdu();
-
-    if max_pdu_after_read == Some(23) {
-        session_guard.wait_for_mtu_upgrade(Duration::from_millis(400));
-    }
-    let max_pdu_at_write = session_guard.current_pdu();
-
-    let p2p_json =
-        build_encrypted_p2p_payload(&peer_info, sender_id, ssid, psk, local_p2p_mac, server_port)?;
-    info!(
-        payload_bytes = p2p_json.len(),
-        ?max_pdu_initial,
-        ?max_pdu_after_discover,
-        ?max_pdu_after_read,
-        ?max_pdu_at_write,
-        connect_ms,
-        discover_ms,
-        read_ms,
-        %sender_id,
-        %local_p2p_mac,
-        server_port,
-        "[BLE] Prepared encrypted GATT P2pInfo payload"
-    );
-    write_p2p_credentials(&service, &p2p_json, max_pdu_at_write)?;
-    // Give Windows GATT stack & peer BLE controller a short grace window before tearing down the link.
-    std::thread::sleep(Duration::from_millis(150));
-
-    drop(session_guard);
-    let _ = service.Close();
-    let _ = device.Close();
-    Ok(peer_info)
-}
-
-fn gatt_read_device_info_blocking(ble_address: u64) -> Result<DeviceInfo, TransferError> {
-    let (device, _) = open_ble_device(ble_address)?;
-    let session_guard = GattSessionGuard::open(&device);
-    let (service, _) = discover_mta_gatt_service(&device, ble_address, &session_guard)?;
-    let peer_info = read_peer_device_info(&service);
-    drop(session_guard);
-    let _ = service.Close();
-    let _ = device.Close();
-    peer_info
-}
-
-fn read_peer_device_info(service: &GattDeviceService) -> Result<DeviceInfo, TransferError> {
-    let status_chars = service
+fn resolve_characteristic(
+    service: &GattDeviceService,
+    uuid: Uuid,
+    label: &str,
+) -> Result<GattCharacteristic, TransferError> {
+    let chars = service
         .GetCharacteristicsForUuidWithCacheModeAsync(
-            uuid_to_guid(CHAR_STATUS_UUID),
+            uuid_to_guid(uuid),
             BluetoothCacheMode::Uncached,
         )
-        .map_err(|e| TransferError::Ble(format!("GetCharacteristicsWithCacheMode(0x9954): {e}")))?
+        .map_err(|e| TransferError::Ble(format!("GetCharacteristicsWithCacheMode({label}): {e}")))?
         .join()
-        .map_err(|e| TransferError::Ble(format!("获取 STATUS 特征失败: {e}")))?;
-    let char_status = status_chars
+        .map_err(|e| TransferError::Ble(format!("获取 {label} 特征失败: {e}")))?;
+    let status = chars
         .Status()
-        .map_err(|e| TransferError::Ble(format!("STATUS Characteristics status: {e}")))?;
-    if char_status != GattCommunicationStatus::Success {
+        .map_err(|e| TransferError::Ble(format!("{label} Characteristics status: {e}")))?;
+    if status != GattCommunicationStatus::Success {
         return Err(TransferError::Ble(format!(
-            "获取 STATUS 特征状态异常: {char_status:?}"
+            "获取 {label} 特征状态异常: {status:?}"
         )));
     }
-    let status_vec = status_chars
+    let vec = chars
         .Characteristics()
-        .map_err(|e| TransferError::Ble(format!("STATUS Characteristics: {e}")))?;
-    if status_vec.Size().unwrap_or(0) == 0 {
-        return Err(TransferError::Ble(
-            "未找到 MTA CHAR_STATUS (0x9954)".to_owned(),
-        ));
+        .map_err(|e| TransferError::Ble(format!("{label} Characteristics: {e}")))?;
+    if vec.Size().unwrap_or(0) == 0 {
+        return Err(TransferError::Ble(format!("未找到 MTA {label} ({uuid})")));
     }
-    let status_char = status_vec
-        .GetAt(0)
-        .map_err(|e| TransferError::Ble(format!("STATUS GetAt(0): {e}")))?;
+    vec.GetAt(0)
+        .map_err(|e| TransferError::Ble(format!("{label} GetAt(0): {e}")))
+}
 
+fn read_device_info_from_char(
+    status_char: &GattCharacteristic,
+) -> Result<DeviceInfo, TransferError> {
     let read_res = status_char
         .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
         .map_err(|e| TransferError::Ble(format!("ReadValueAsync: {e}")))?
@@ -973,38 +1163,11 @@ fn build_encrypted_p2p_payload(
     Ok(json_bytes)
 }
 
-fn write_p2p_credentials(
-    service: &GattDeviceService,
+fn write_p2p_to_char(
+    p2p_char: &GattCharacteristic,
     p2p_json: &[u8],
     max_pdu_at_write: Option<u16>,
 ) -> Result<(), TransferError> {
-    let p2p_chars = service
-        .GetCharacteristicsForUuidWithCacheModeAsync(
-            uuid_to_guid(CHAR_P2P_UUID),
-            BluetoothCacheMode::Uncached,
-        )
-        .map_err(|e| TransferError::Ble(format!("GetCharacteristicsWithCacheMode(0x9953): {e}")))?
-        .join()
-        .map_err(|e| TransferError::Ble(format!("获取 P2P 特征失败: {e}")))?;
-    let char_status = p2p_chars
-        .Status()
-        .map_err(|e| TransferError::Ble(format!("P2P Characteristics status: {e}")))?;
-    if char_status != GattCommunicationStatus::Success {
-        return Err(TransferError::Ble(format!(
-            "获取 P2P 特征状态异常: {char_status:?}"
-        )));
-    }
-    let p2p_vec = p2p_chars
-        .Characteristics()
-        .map_err(|e| TransferError::Ble(format!("P2P Characteristics: {e}")))?;
-    if p2p_vec.Size().unwrap_or(0) == 0 {
-        return Err(TransferError::Ble(
-            "未找到 MTA CHAR_P2P (0x9953)".to_owned(),
-        ));
-    }
-    let p2p_char = p2p_vec
-        .GetAt(0)
-        .map_err(|e| TransferError::Ble(format!("P2P GetAt(0): {e}")))?;
     debug!(
         props = ?p2p_char.CharacteristicProperties().ok(),
         "[BLE] CHAR_P2P properties"
@@ -1093,5 +1256,26 @@ mod tests {
 
         remember_addr_type(addr, BluetoothAddressType::Random);
         assert_eq!(lookup_addr_type(addr), Some(BluetoothAddressType::Random));
+    }
+
+    #[test]
+    fn merge_polled_device_info_preserves_cached_mac_and_key() {
+        let cached = DeviceInfo {
+            state: 0,
+            key: Some("cached-key".to_owned()),
+            mac: "3e:b8:0b:53:ea:57".to_owned(),
+            cat_share: None,
+        };
+        let busy_poll = DeviceInfo {
+            state: 1,
+            key: None,
+            mac: String::new(),
+            cat_share: None,
+        };
+
+        let merged = merge_polled_device_info(&cached, busy_poll);
+        assert_eq!(merged.state, 1);
+        assert_eq!(merged.mac, "3e:b8:0b:53:ea:57");
+        assert_eq!(merged.key.as_deref(), Some("cached-key"));
     }
 }

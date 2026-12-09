@@ -23,9 +23,7 @@ use crate::adapter::{
 use crate::ble_bus::{BleAdvFrame, BleRadioBus};
 use crate::http_receiver::run_mta_receive_session;
 use crate::http_sender::{MtaSenderServer, WS_CONNECT_TIMEOUT};
-use crate::windows_ble::{
-    gatt_exchange_p2p_credentials, gatt_read_peer_device_info, probe_bluetooth_radio,
-};
+use crate::windows_ble::{GattP2pCredentials, MtaGattSession, probe_bluetooth_radio};
 use crate::windows_ble_peripheral::{probe_bluetooth_peripheral, start_ble_receiver};
 use crate::windows_wfd::{
     HostWifiDirectInfo, WfdStartMode, WifiAdapterSnapshot, WinRtWifiDirectAp, list_wifi_adapters,
@@ -249,11 +247,9 @@ pub(crate) async fn start_wfd_and_wait_adapter_with_mode(
         );
         adapter_info = wait_for_active_adapter_diff(&before_adapters, Duration::from_secs(5)).await;
     }
-    let (after_adapters, wlan_events) = tokio::task::spawn_blocking(|| {
-        (list_wifi_adapters(), query_recent_wlan_autoconfig_events(6))
-    })
-    .await
-    .unwrap_or_default();
+    let after_adapters = tokio::task::spawn_blocking(list_wifi_adapters)
+        .await
+        .unwrap_or_default();
     if let Some(if_idx) = adapter_info.if_index
         && let Some(latest) = after_adapters.iter().find(|a| a.if_index == if_idx)
     {
@@ -271,7 +267,6 @@ pub(crate) async fn start_wfd_and_wait_adapter_with_mode(
         );
     }
     debug!(adapters = ?summarize_adapters(&after_adapters), "[WIFI] Adapter snapshot after Start()");
-    debug!(?wlan_events, "[WIFI] WLAN-AutoConfig events after Start()");
     Ok((wfd_ap, adapter_info))
 }
 
@@ -293,9 +288,10 @@ const SEND_PATH_ENV: &str = "ZENSHARE_SEND_PATH";
 const SKIP_WARMUP_ENV: &str = "ZENSHARE_MTA_SKIP_WARMUP";
 /// Lifetime during which a Xiaomi peer's `WifiP2pService.mPeers` entry is assumed warm.
 const XIAOMI_P2P_WARM_TTL: Duration = Duration::from_secs(40);
-const XIAOMI_WARMUP_WAIT: Duration = Duration::from_millis(9500);
+const XIAOMI_WARMUP_WAIT: Duration = Duration::from_millis(9900);
 const XIAOMI_WARMUP_POLL_TIMEOUT: Duration = Duration::from_millis(4500);
-const XIAOMI_WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const XIAOMI_WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const STAGE2_GATT_GRACE: Duration = Duration::from_millis(60);
 const XIAOMI_MTA_FALLBACK_WS_TIMEOUT: Duration = Duration::from_secs(15);
 const MTA_BLE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -368,7 +364,7 @@ async fn sleep_cancellable(
         if now >= deadline {
             return Ok(());
         }
-        let step = (deadline - now).min(Duration::from_millis(200));
+        let step = (deadline - now).min(Duration::from_millis(100));
         tokio::time::sleep(step).await;
     }
 }
@@ -618,21 +614,18 @@ async fn resolve_go_credentials(
         let (ssid, psk) = wfd_ap.active_credentials();
         return Ok((ssid.to_owned(), psk.to_owned()));
     }
-    // `p2p-mac` lets Windows generate the GO SSID/PSK; read the profile when exposed by the driver,
-    // or fall back to empty credentials + P2P device MAC when allowed by strategy (e.g. OPLUS B2).
+    if allow_empty_creds {
+        debug!(
+            strategy = strategy_reason,
+            "[MTA] Skipping WFD profile lookup; proceeding with P2P device MAC concurrent group formation"
+        );
+        return Ok((String::new(), String::new()));
+    }
     let creds = tokio::task::spawn_blocking(read_wfd_group_owner_credentials)
         .await
         .map_err(|e| TransferError::WifiDirect(format!("读取 P2P GO 凭据任务失败: {e}")))?;
     match creds {
         Ok((ssid, psk)) => Ok((ssid, psk)),
-        Err(err) if allow_empty_creds => {
-            info!(
-                error = %err,
-                strategy = strategy_reason,
-                "[MTA] WFD GO profile credentials omitted; proceeding with P2P device MAC concurrent group formation"
-            );
-            Ok((String::new(), String::new()))
-        }
         Err(err) => Err(TransferError::WifiDirect(format!(
             "无法读取 P2P GO 凭据: {err}；请改用 ZENSHARE_WFD_MODE=legacy-custom，或设置 \
              ZENSHARE_MTA_ALLOW_EMPTY_CREDS=1 试验 P2P MAC 组网"
@@ -735,7 +728,7 @@ async fn prepare_mta_wifi_session(peer: &LivePeer) -> Result<PreparedMtaWifi, Tr
 }
 
 async fn run_xiaomi_p2p_warmup(
-    ble_addr: u64,
+    gatt_session: &MtaGattSession,
     cache_key: &str,
     local_mac: &str,
     server_port: u16,
@@ -748,17 +741,20 @@ async fn run_xiaomi_p2p_warmup(
         %warmup_ssid,
         %local_mac,
         server_port,
-        "[MTA] Stage 1: sending synthetic FAST P2P warmup to populate Xiaomi mPeers cache"
+        "[MTA] Stage 1: sending synthetic FAST P2P warmup on open GATT session"
     );
-    gatt_exchange_p2p_credentials(
-        ble_addr,
-        warmup_sender_id,
-        warmup_ssid,
-        warmup_psk,
-        local_mac.to_owned(),
-        server_port,
-    )
-    .await?;
+    gatt_session
+        .write_p2p_credentials(
+            GattP2pCredentials {
+                sender_id: warmup_sender_id,
+                ssid: warmup_ssid,
+                psk: warmup_psk,
+                local_p2p_mac: local_mac.to_owned(),
+                server_port,
+            },
+            Duration::ZERO,
+        )
+        .await?;
 
     sleep_cancellable(XIAOMI_WARMUP_WAIT, cancel).await?;
 
@@ -768,7 +764,7 @@ async fn run_xiaomi_p2p_warmup(
         if cancel.is_cancelled() {
             return Err(TransferError::Cancelled);
         }
-        match gatt_read_peer_device_info(ble_addr).await {
+        match gatt_session.read_device_info().await {
             Ok(info) if info.state == 0 => {
                 info!(
                     state = info.state,
@@ -827,7 +823,7 @@ pub(crate) async fn run_send_generic_mta(
 
 async fn maybe_run_xiaomi_p2p_warmup(
     peer: &LivePeer,
-    ble_addr: u64,
+    gatt_session: &MtaGattSession,
     cache_key: &str,
     wifi: &PreparedMtaWifi,
     server_port: u16,
@@ -843,7 +839,14 @@ async fn maybe_run_xiaomi_p2p_warmup(
         is_warm,
         runtime_env::is_enabled(SKIP_WARMUP_ENV),
     ) {
-        run_xiaomi_p2p_warmup(ble_addr, cache_key, &wifi.local_mac, server_port, cancel).await?;
+        run_xiaomi_p2p_warmup(
+            gatt_session,
+            cache_key,
+            &wifi.local_mac,
+            server_port,
+            cancel,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -872,9 +875,12 @@ async fn run_send_generic_mta_with_options(
     }
 
     let _ = events_tx.send(TransferEvent::Phase(TransferPhase::StartingWifiDirect));
-    let wifi = prepare_mta_wifi_session(&peer)
-        .await
-        .map_err(|e| (e, false))?;
+    let (wifi_res, gatt_res) = tokio::join!(
+        prepare_mta_wifi_session(&peer),
+        MtaGattSession::open(ble_addr)
+    );
+    let wifi = wifi_res.map_err(|e| (e, false))?;
+    let gatt_session = gatt_res.map_err(|e| (e, false))?;
     let sender_id = generate_sender_id();
 
     let (server, outcome_rx) = MtaSenderServer::bind(
@@ -899,24 +905,33 @@ async fn run_send_generic_mta_with_options(
     let _ = events_tx.send(TransferEvent::Phase(TransferPhase::GattHandshake));
 
     let cache_key = xiaomi_warmup_cache_key(&peer, ble_addr);
-    if let Err(err) =
-        maybe_run_xiaomi_p2p_warmup(&peer, ble_addr, &cache_key, &wifi, server.port(), &cancel)
-            .await
+    if let Err(err) = maybe_run_xiaomi_p2p_warmup(
+        &peer,
+        &gatt_session,
+        &cache_key,
+        &wifi,
+        server.port(),
+        &cancel,
+    )
+    .await
     {
         let accepted = tcp_accepted_handle.load(Ordering::Relaxed) > 0;
         server.shutdown();
         return Err((err, accepted));
     }
 
-    let peer_info = match gatt_exchange_p2p_credentials(
-        ble_addr,
-        sender_id,
-        wifi.ssid.clone(),
-        wifi.psk.clone(),
-        wifi.local_mac.clone(),
-        server.port(),
-    )
-    .await
+    let peer_info = match gatt_session
+        .write_p2p_credentials(
+            GattP2pCredentials {
+                sender_id,
+                ssid: wifi.ssid.clone(),
+                psk: wifi.psk.clone(),
+                local_p2p_mac: wifi.local_mac.clone(),
+                server_port: server.port(),
+            },
+            STAGE2_GATT_GRACE,
+        )
+        .await
     {
         Ok(info) => info,
         Err(err) => {
@@ -925,6 +940,7 @@ async fn run_send_generic_mta_with_options(
             return Err((err, accepted));
         }
     };
+    drop(gatt_session);
 
     info!(
         peer = %peer.name,

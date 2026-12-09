@@ -691,33 +691,6 @@ impl WinRtWifiDirectAp {
         Ok(ap)
     }
 
-    /// Resolve the actual P2P GO SSID from WLAN-AutoConfig events, retrying briefly because
-    /// the event log can lag behind the publisher `Started` status.
-    async fn resolve_actual_p2p_ssid(&self) -> Option<String> {
-        let attempts = if self.mode == WfdStartMode::P2pMacAutoGo {
-            10
-        } else {
-            1
-        };
-        for attempt in 0..attempts {
-            let events = tokio::task::spawn_blocking(|| query_recent_wlan_autoconfig_events(8))
-                .await
-                .unwrap_or_default();
-            if let Some(val) = extract_active_wfd_ssid(&events) {
-                info!(
-                    actual_ssid = %val,
-                    attempt,
-                    "[WIFI] Resolved actual P2P GO SSID from WLAN-AutoConfig events"
-                );
-                return Some(val);
-            }
-            if attempt + 1 < attempts {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        }
-        None
-    }
-
     async fn wait_until_started(
         &mut self,
         ssid: &str,
@@ -756,27 +729,12 @@ impl WinRtWifiDirectAp {
                         }
                         (s, p)
                     } else {
+                        self.active_ssid.clear();
                         self.active_psk.clear();
-                        let actual = self.resolve_actual_p2p_ssid().await;
-                        if let Some(val) = &actual {
-                            self.active_ssid.clone_from(val);
-                        } else {
-                            self.active_ssid.clear();
-                        }
-                        (actual, None)
+                        (None, None)
                     };
                     let actual_psk_len = actual_psk.as_ref().map(String::len);
                     let actual_psk_matches = actual_psk.as_deref() == Some(passphrase);
-                    if self.mode == WfdStartMode::P2pMacAutoGo
-                        && let Some(actual) = actual_ssid.as_deref()
-                        && actual != ssid
-                    {
-                        warn!(
-                            requested_ssid = ssid,
-                            actual_ssid = actual,
-                            "[WIFI] Windows P2P GO SSID differs from MiShare-derived SSID; phone group-join cannot find it"
-                        );
-                    }
                     let is_go = adv.IsAutonomousGroupOwnerEnabled().ok();
                     let disc = adv.ListenStateDiscoverability().ok();
                     let ie_count = adv.InformationElements().and_then(|v| v.Size()).ok();

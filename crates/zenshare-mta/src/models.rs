@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct DeviceInfo {
     pub state: i32,
     pub key: Option<String>,
+    #[serde(default)]
     pub mac: String,
     #[serde(rename = "catShare", default)]
     pub cat_share: Option<i32>,
@@ -170,5 +171,16 @@ mod tests {
         assert!(compat_json.contains("\"catShare\":1"));
         assert!(compat_json.contains("\"frequency\":2437"));
         assert!(compat_json.contains("\"freq\":2437"));
+    }
+
+    #[test]
+    fn device_info_busy_payload_allows_missing_mac() {
+        let busy_json = r#"{"state":1,"reason":0,"key":"MFkwEwYHKoZIzj0CAQY=","frequency":5180}"#;
+        let info: DeviceInfo =
+            serde_json::from_str(busy_json).expect("deserialize busy DeviceInfo");
+        assert_eq!(info.state, 1);
+        assert_eq!(info.mac, "");
+        assert_eq!(info.key.as_deref(), Some("MFkwEwYHKoZIzj0CAQY="));
+        assert_eq!(info.cat_share, None);
     }
 }
