@@ -110,7 +110,10 @@ fn peers_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl Into
     let mishare_peers: Vec<_> = root
         .peers
         .iter()
-        .filter(|peer| peer.key.starts_with("mishare:"))
+        .filter(|peer| {
+            peer.protocol == zenshare_mta::ProtocolKind::XiaomiMiShare
+                || peer.key.starts_with("mishare:")
+        })
         .collect();
 
     let mut group = GroupBox::new()

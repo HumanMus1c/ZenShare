@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod context_menu;
+pub mod device_identity;
 pub mod device_memory;
 pub mod device_merge;
 pub mod device_source;

@@ -30,7 +30,9 @@ pub struct RadioStatus {
 }
 
 /// Transport protocol family for a discovered or remembered peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub enum ProtocolKind {
     #[default]
     Mta,

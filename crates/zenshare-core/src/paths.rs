@@ -9,6 +9,7 @@ const APP_DIR: &str = "zenshare";
 pub const CONFIG_FILE: &str = "config.toml";
 pub const DEVICES_FILE: &str = "devices.toml";
 pub const HISTORY_FILE: &str = "history.toml";
+pub const LAN_IDENTITY_FILE: &str = "lan-identity.json";
 
 /// Optional environment override used in tests and isolated invocations.
 pub const CONFIG_DIR_ENV: &str = "ZENSHARE_CONFIG_DIR";
@@ -124,6 +125,11 @@ pub fn devices_path() -> Result<PathBuf, PathsError> {
 /// Full path to `history.toml`.
 pub fn history_path() -> Result<PathBuf, PathsError> {
     Ok(config_dir()?.join(HISTORY_FILE))
+}
+
+/// Full path to `lan-identity.json`.
+pub fn lan_identity_path() -> Result<PathBuf, PathsError> {
+    Ok(config_dir()?.join(LAN_IDENTITY_FILE))
 }
 
 /// Default directory for incoming transfers (`~/Downloads/ZenShare` fallback).

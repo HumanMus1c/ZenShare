@@ -1,8 +1,11 @@
 //! Ephemeral self-signed TLS configuration (`rcgen` + `rustls`) for MTA HTTPS/WSS.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use ring::digest::{SHA256, digest};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -10,6 +13,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as RustlsError, ServerConfig, SignatureScheme,
 };
+use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 static CRYPTO_INIT: OnceLock<()> = OnceLock::new();
 
@@ -19,12 +24,13 @@ pub fn ensure_rustls_provider() {
     });
 }
 
-/// Build an ephemeral TLS server config plus its lowercase hex SHA-256 certificate fingerprint.
-pub fn build_ephemeral_server_config_with_fingerprint(
-    extra_ips: &[std::net::IpAddr],
-) -> Result<(Arc<ServerConfig>, String), String> {
-    ensure_rustls_provider();
+#[derive(Serialize, Deserialize)]
+struct PersistedTlsIdentity {
+    cert_der_b64: String,
+    key_der_b64: String,
+}
 
+fn generate_self_signed_der(extra_ips: &[std::net::IpAddr]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut params =
         CertificateParams::new(vec!["localhost".to_owned(), "zenshare.local".to_owned()])
             .map_err(|e| format!("cert params failed: {e}"))?;
@@ -55,20 +61,111 @@ pub fn build_ephemeral_server_config_with_fingerprint(
         .self_signed(&key_pair)
         .map_err(|e| format!("self-sign failed: {e}"))?;
 
-    let cert_der: CertificateDer<'static> = cert.der().clone();
-    let hash = digest(&SHA256, cert_der.as_ref());
+    Ok((cert.der().to_vec(), key_pair.serialize_der()))
+}
+
+fn server_config_from_der(
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+) -> Result<(Arc<ServerConfig>, String), String> {
+    ensure_rustls_provider();
+
+    let hash = digest(&SHA256, &cert_der);
     let mut fingerprint = String::with_capacity(hash.as_ref().len() * 2);
     for byte in hash.as_ref() {
         let _ = write!(fingerprint, "{byte:02x}");
     }
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
+    let cert = CertificateDer::from(cert_der);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
+        .with_single_cert(vec![cert], key)
         .map_err(|e| format!("rustls ServerConfig failed: {e}"))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((Arc::new(config), fingerprint))
+}
+
+fn persist_tls_identity(path: &Path, cert_der: &[u8], key_der: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {} failed: {e}", parent.display()))?;
+    }
+    let doc = PersistedTlsIdentity {
+        cert_der_b64: BASE64.encode(cert_der),
+        key_der_b64: BASE64.encode(key_der),
+    };
+    let json = serde_json::to_vec_pretty(&doc).map_err(|e| format!("serialize failed: {e}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lan-identity.json");
+    let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp_path, json)
+        .map_err(|e| format!("write {} failed: {e}", tmp_path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            if let Err(err2) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("rename to {} failed: {err2}", path.display()));
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("rename to {} failed: {err}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn load_persisted_tls_identity(path: &Path) -> Result<(Arc<ServerConfig>, String), String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
+    let doc: PersistedTlsIdentity =
+        serde_json::from_str(&raw).map_err(|e| format!("json parse failed: {e}"))?;
+    let cert_der = BASE64
+        .decode(doc.cert_der_b64.trim())
+        .map_err(|e| format!("cert base64 decode failed: {e}"))?;
+    let key_der = BASE64
+        .decode(doc.key_der_b64.trim())
+        .map_err(|e| format!("key base64 decode failed: {e}"))?;
+    server_config_from_der(cert_der, key_der)
+}
+
+/// Load a persisted self-signed LAN TLS identity from `identity_path`, or generate and save one.
+pub fn load_or_create_persistent_server_config(
+    identity_path: &Path,
+) -> Result<(Arc<ServerConfig>, String), String> {
+    if identity_path.exists() {
+        match load_persisted_tls_identity(identity_path) {
+            Ok(pair) => return Ok(pair),
+            Err(err) => {
+                warn!(
+                    path = %identity_path.display(),
+                    error = %err,
+                    "[LAN-TLS] Persisted TLS identity invalid; regenerating"
+                );
+            }
+        }
+    }
+
+    let (cert_der, key_der) = generate_self_signed_der(&[])?;
+    let (cfg, fingerprint) = server_config_from_der(cert_der.clone(), key_der.clone())?;
+    if let Err(err) = persist_tls_identity(identity_path, &cert_der, &key_der) {
+        warn!(
+            path = %identity_path.display(),
+            error = %err,
+            "[LAN-TLS] Failed persisting TLS identity; continuing with in-memory key"
+        );
+    }
+    Ok((cfg, fingerprint))
+}
+
+/// Build an ephemeral TLS server config plus its lowercase hex SHA-256 certificate fingerprint.
+pub fn build_ephemeral_server_config_with_fingerprint(
+    extra_ips: &[std::net::IpAddr],
+) -> Result<(Arc<ServerConfig>, String), String> {
+    let (cert_der, key_der) = generate_self_signed_der(extra_ips)?;
+    server_config_from_der(cert_der, key_der)
 }
 
 /// Build an ephemeral TLS server config accepting SANs for loopback and Windows Wi-Fi Direct (`192.168.137.1`).
@@ -177,5 +274,33 @@ mod tests {
 
         assert_eq!(client_proto, Some(rustls::ProtocolVersion::TLSv1_2));
         assert_eq!(server_proto, Some(rustls::ProtocolVersion::TLSv1_2));
+    }
+
+    #[test]
+    fn persistent_server_config_reuses_fingerprint_across_loads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id_path = dir.path().join("nested").join("lan-identity.json");
+
+        let (_cfg1, fp1) = load_or_create_persistent_server_config(&id_path).expect("first create");
+        assert!(id_path.exists());
+        assert_eq!(fp1.len(), 64);
+
+        let (_cfg2, fp2) = load_or_create_persistent_server_config(&id_path).expect("second load");
+        assert_eq!(fp1, fp2);
+    }
+
+    #[test]
+    fn persistent_server_config_recovers_from_corrupt_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id_path = dir.path().join("lan-identity.json");
+        std::fs::write(&id_path, b"{not valid json").expect("write corrupt");
+
+        let (_cfg1, fp1) =
+            load_or_create_persistent_server_config(&id_path).expect("recover and regenerate");
+        assert_eq!(fp1.len(), 64);
+
+        let (_cfg2, fp2) =
+            load_or_create_persistent_server_config(&id_path).expect("reload regenerated");
+        assert_eq!(fp1, fp2);
     }
 }

@@ -52,6 +52,16 @@ pub use xiaomi_mishare_send::XiaomiMiShareAdapter;
 #[cfg(target_os = "windows")]
 #[must_use]
 pub fn build_default_windows_adapter() -> Arc<dyn ProtocolAdapter> {
+    build_default_windows_adapter_with_lan_identity(None)
+}
+
+/// Build the default Windows multi-protocol adapter registry while persisting the
+/// LocalSend v2 LAN TLS identity at `lan_identity_path` (when provided).
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn build_default_windows_adapter_with_lan_identity(
+    lan_identity_path: Option<std::path::PathBuf>,
+) -> Arc<dyn ProtocolAdapter> {
     let ble_bus = BleRadioBus::windows_shared();
     Arc::new(CompositeAdapter::from_adapters(vec![
         Arc::new(mta_windows::MtaWindowsAdapter::with_ble_bus(Arc::clone(
@@ -59,7 +69,7 @@ pub fn build_default_windows_adapter() -> Arc<dyn ProtocolAdapter> {
         ))),
         Arc::new(XiaomiMiShareAdapter::with_ble_bus(Arc::clone(&ble_bus))),
         Arc::new(OppoOShareAdapter::with_ble_bus(ble_bus)),
-        Arc::new(LanDirectAdapter::new()),
+        Arc::new(LanDirectAdapter::with_identity_path(lan_identity_path)),
         Arc::new(extensions::HuaweiShareStubAdapter),
     ]))
 }

@@ -206,11 +206,15 @@ fn build_adapter(source: DeviceSource) -> Arc<dyn ProtocolAdapter> {
     }
     #[cfg(target_os = "windows")]
     {
-        zenshare_transport::build_default_windows_adapter()
+        zenshare_transport::build_default_windows_adapter_with_lan_identity(
+            paths::lan_identity_path().ok(),
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Arc::new(LanDirectAdapter::new())
+        Arc::new(LanDirectAdapter::with_identity_path(
+            paths::lan_identity_path().ok(),
+        ))
     }
 }
 

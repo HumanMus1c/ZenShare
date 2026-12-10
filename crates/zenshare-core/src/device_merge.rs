@@ -27,13 +27,13 @@ pub fn merge_peers<S: std::hash::BuildHasher>(
 ) -> Vec<PeerRecord> {
     let mut records = Vec::new();
 
-    for peer in live.values() {
+    for (logical_key, peer) in live {
         if now_instant.saturating_duration_since(peer.seen_at) > stale_after {
             continue;
         }
-        let mem = remembered.get(&peer.key);
+        let mem = remembered.get(logical_key);
         records.push(PeerRecord {
-            key: peer.key.clone(),
+            key: logical_key.clone(),
             name: peer.name.clone(),
             alias: mem.and_then(|m| m.alias.clone()),
             brand: peer.brand,

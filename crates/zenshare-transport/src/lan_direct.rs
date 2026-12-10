@@ -37,7 +37,10 @@ use crate::lan_protocol::{
     infer_brand_from_lan_info, parse_query_params, percent_encode_query_value,
     sanitize_lan_relative_path,
 };
-use crate::tls::{build_ephemeral_server_config_with_fingerprint, build_mta_client_config};
+use crate::tls::{
+    build_ephemeral_server_config_with_fingerprint, build_mta_client_config,
+    load_or_create_persistent_server_config,
+};
 
 const MULTICAST_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 const OFFER_DECISION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -266,15 +269,22 @@ impl LanDirectAdapter {
     /// Construct a production LAN adapter bound on `0.0.0.0` (preferred port `ZENSHARE_LAN_PORT` or `53317`).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_identity_path(None)
+    }
+
+    /// Construct a production LAN adapter bound on `0.0.0.0` with an optional persisted TLS identity path.
+    #[must_use]
+    pub fn with_identity_path(identity_path: Option<PathBuf>) -> Self {
         let preferred_port = std::env::var("ZENSHARE_LAN_PORT")
             .ok()
             .and_then(|v| v.trim().parse::<u16>().ok())
             .filter(|&p| p > 0)
             .unwrap_or(LOCALSEND_DEFAULT_PORT);
-        Self::with_test_options(
+        Self::with_options(
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             Some(preferred_port),
             true,
+            identity_path,
         )
     }
 
@@ -285,12 +295,37 @@ impl LanDirectAdapter {
         preferred_port: Option<u16>,
         enable_multicast: bool,
     ) -> Self {
+        Self::with_options(bind_ip, preferred_port, enable_multicast, None)
+    }
+
+    fn with_options(
+        bind_ip: IpAddr,
+        preferred_port: Option<u16>,
+        enable_multicast: bool,
+        identity_path: Option<PathBuf>,
+    ) -> Self {
         let local_ips: Vec<IpAddr> = list_host_lan_ipv4s().into_iter().map(IpAddr::V4).collect();
-        let (tls_server_config, fingerprint) =
-            build_ephemeral_server_config_with_fingerprint(&local_ips).unwrap_or_else(|e| {
-                // Fallback without extra IPs cannot practically fail with ring installed.
-                panic!("failed initializing LAN TLS certificate: {e}");
-            });
+        let (tls_server_config, fingerprint) = match identity_path {
+            Some(path) => match load_or_create_persistent_server_config(&path) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "[LAN-TLS] Persistent identity unavailable; falling back to ephemeral certificate"
+                    );
+                    build_ephemeral_server_config_with_fingerprint(&local_ips).unwrap_or_else(|e| {
+                        panic!("failed initializing LAN TLS certificate: {e}");
+                    })
+                }
+            },
+            None => {
+                build_ephemeral_server_config_with_fingerprint(&local_ips).unwrap_or_else(|e| {
+                    // Fallback without extra IPs cannot practically fail with ring installed.
+                    panic!("failed initializing LAN TLS certificate: {e}");
+                })
+            }
+        };
 
         Self {
             shared: Arc::new(LanShared {
@@ -309,6 +344,12 @@ impl LanDirectAdapter {
                 enable_multicast,
             }),
         }
+    }
+
+    /// SHA-256 certificate fingerprint advertised by this LAN adapter.
+    #[must_use]
+    pub fn fingerprint(&self) -> &str {
+        &self.shared.fingerprint
     }
 
     /// Currently bound HTTPS receiver TCP port (`0` when receiver is inactive).
@@ -1757,5 +1798,16 @@ mod tests {
         let rx_res = rx_driver.await.expect("rx join");
         assert!(matches!(res, Err(TransferError::Cancelled)));
         assert!(matches!(rx_res, Err(TransferError::Cancelled)));
+    }
+
+    #[test]
+    fn lan_adapter_persists_fingerprint_across_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id_path = dir.path().join("lan-identity.json");
+
+        let first = LanDirectAdapter::with_identity_path(Some(id_path.clone()));
+        let second = LanDirectAdapter::with_identity_path(Some(id_path));
+        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(first.fingerprint().len(), 64);
     }
 }
