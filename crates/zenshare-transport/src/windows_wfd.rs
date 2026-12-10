@@ -97,17 +97,15 @@ const SUPPORTED_CONFIG_METHODS: &[WiFiDirectConfigurationMethod] = &[
 
 /// Pairing kinds we are willing to handle for an unattended transfer.
 ///
-/// `ProvidePin` is deliberately excluded. It is a *negotiation* input, separate from
-/// the advertisement's `SupportedConfigurationMethods` (narrowing that list aborts
-/// the publisher — see `SUPPORTED_CONFIG_METHODS`). Including `ProvidePin` made the
-/// phone negotiate PIN mode; with no PIN to supply, WinRT returned
-/// `DevicePairingResultStatus::Failed (19)` after ~9s and `FromIdAsync` failed, so the
-/// peer never joined and the transfer fell back to the V1 hotspot. Advertising only
-/// `ConfirmOnly` / `DisplayPin` / `ConfirmPinMatch` steers Windows to PBC (Just Works),
-/// which completes without user input.
+/// This list must stay a superset of what the peer may request. Removing
+/// `ProvidePin` made WinRT answer `DevicePairingResultStatus::RequiredHandlerNotRegistered
+/// (16)` before our handler could run (measured 2026-12-11), which was worse than the
+/// earlier `Failed (19)`. The actual unattended decision is made in
+/// [`pairing_answer`], and the preference order below steers negotiation to PBC.
 const PAIRING_KINDS: DevicePairingKinds = DevicePairingKinds(
     DevicePairingKinds::ConfirmOnly.0
         | DevicePairingKinds::DisplayPin.0
+        | DevicePairingKinds::ProvidePin.0
         | DevicePairingKinds::ConfirmPinMatch.0,
 );
 
@@ -268,6 +266,9 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation) -> bool {
         warn!(error = %err, "[WIFI] SetPreferredPairingProcedure(Invitation) failed");
     }
     if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
+        // Preference order (not the advertisement) decides WPS negotiation. Listing
+        // PushButton first steers the peer to PBC/Just Works; the other methods stay
+        // available as fallback so a PIN-only peer is not rejected outright.
         for &method in SUPPORTED_CONFIG_METHODS {
             if let Err(err) = methods.Append(method) {
                 warn!(?method, error = %err, "[WIFI] Failed to append PreferenceOrderedConfigurationMethod");
@@ -1767,16 +1768,15 @@ mod tests {
     }
 
     #[test]
-    fn pairing_kinds_exclude_provide_pin_for_unattended_pairing() {
-        // Regression guard: keeping ProvidePin made the phone negotiate PIN mode and
-        // WinRT returned Failed(19), forcing the V1 hotspot fallback.
+    fn pairing_kinds_cover_every_peer_request() {
+        // Regression guard in both directions:
+        // - omitting ProvidePin -> WinRT returns RequiredHandlerNotRegistered(16)
+        // - including it -> handler decides via pairing_answer() (empty PIN => Accept)
+        // Either way the peer must never hit an unhandled kind.
         assert!(PAIRING_KINDS.contains(DevicePairingKinds::ConfirmOnly));
         assert!(PAIRING_KINDS.contains(DevicePairingKinds::DisplayPin));
+        assert!(PAIRING_KINDS.contains(DevicePairingKinds::ProvidePin));
         assert!(PAIRING_KINDS.contains(DevicePairingKinds::ConfirmPinMatch));
-        assert!(
-            !PAIRING_KINDS.contains(DevicePairingKinds::ProvidePin),
-            "ProvidePin must not be requested; PBC keeps first pairing unattended"
-        );
     }
 
     #[test]

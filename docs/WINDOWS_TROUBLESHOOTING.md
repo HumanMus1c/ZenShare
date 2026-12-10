@@ -215,6 +215,50 @@ P2P 模式 `Drop` 后（`14:32:20.843` GO stopped），仅 1.1s 后 V1 就启动
 - 手机侧 P2P MAC 会轮换（观察到 `b2:25:0c:32:1f:dc` / `ee:c8:b6:5a:65:b7` / `be:31:24:12:c9:a2`），而 PC 侧持久组 SSID 固定为 `DIRECT-WIHUMANMUSICmsGI`。持久组按 SSID 绑定，因此首次配对成功后，后续不同 MAC 仍可 REINVOKE。
 - 该修复仍需真机确认：若手机固件强制 PIN（拒绝 PBC），则 `kinds` 收窄后会以 `ConnectionRejected` / `NotReadyToPair` 结束。届时只有三条路：手机侧手动配对一次、UI 提示用户首次配对，或引入 Linux wpa_supplicant helper。
 
+## 9. 对照实测：同一版本下 Mi 10S 不切网、15 Pro 必切网（持久组决定）
+
+### 实测数据（2026-12-11 00:01，同一台 PC、同一版本）
+
+用 `adb shell dumpsys wifip2p` 直接读取手机侧状态：
+
+| 设备 | Serial | 型号 | 持久组 | numPersistentGroup |
+|---|---|---|---|---|
+| Mi 10S | `bf5e576` | M2102J2SC | `DIRECT-WIHUMANMUSICmsGI` | **1** |
+| Xiaomi 15 Pro | `a8eddb1f` | 2410DPN6CC | `<none>` | **0** |
+
+对应传输行为（同一版本 `b2613eb`，15:17 与 15:23 两次实测）：
+
+| | Mi 10S | Xiaomi 15 Pro |
+|---|---|---|
+| 配对结果 | `19` Failed **也失败** | `16` RequiredHandlerNotRegistered |
+| `FromIdAsync` | **成功**（Connected） | **失败** |
+| ARP 邻居 | `192.168.137.76 (3e:b8:...)` | 空 |
+| 结果 | 140 MB 成功，不切网 | 回退 V1 热点，切网 |
+
+### 结论
+
+**决定因素是手机侧是否已有 Wi-Fi Direct 持久组，与文件、协议、代码路径无关。**
+
+- 有持久组：Windows 可直接 `FromIdAsync` 打开设备，配对回调失败与否都不影响，手机用持久组凭据静默入组（REINVOKE），主网不动。
+- 无持久组：必须现场完成 WPS 配对。配对不成立时 `FromIdAsync` 失败，只能回退 V1 SoftAP。
+
+### 首次配对的两种失败码
+
+| 场景 | WinRT 返回 | 原因 |
+|---|---|---|
+| `kinds` 不含 `ProvidePin` | `16` RequiredHandlerNotRegistered | 手机请求的 kind 未注册，回调根本不执行 |
+| `kinds` 含 `ProvidePin`，空 PIN 用 `Accept()` | `19` Failed | 手机协商为 PIN 模式，但双方没有可交换的 PIN |
+
+因此 `kinds` 必须包含 `ProvidePin`（否则 16），实际决策交给 `pairing_answer`。但**这台手机的 MiShare 强制 PIN 交互**，空 PIN 无法完成首次配对。
+
+### 可行的解决路径
+
+1. **手机侧手动配对一次**：在「WLAN 直连」里连接 PC 的 `DIRECT-WIHUMANMUSICmsGI`，按提示输入 PIN，成功后持久组落盘，之后永久生效。
+2. **恢复 `ZENSHARE_WFD_PIN` / `PIN_FILE`**：由外部（脚本/UI）读出手机显示的 PIN 再 `AcceptWithPin`，实现半自动首次配对。
+3. **UI 引导**：首次配对时提示用户按手机弹窗完成确认。
+
+注意：`「仅同账号设备」` 是另一个独立坑——小米互传接收范围默认为此，PC 不同账号时手机不会响应。需在互传设置里改为「所有人（10分钟）」。自动化脚本已能通过 uiautomator + `input tap` 完成这一步。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
