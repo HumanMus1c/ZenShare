@@ -423,7 +423,7 @@ fn protocol_group(root: &ZenShareRoot, cx: &App) -> impl IntoElement {
         .title("协议引擎与状态")
         .child(info_row(
             "电脑 → 手机（免装 App）",
-            "原生互传联盟 MTA 并发 P2P 优先（冷态自动预热不切主网），自动回退小米 0x038F V1",
+            "原生互传联盟 MTA 并发 P2P 优先；已配对的手机冷态预热后不切主网，未配对的手机首次会改用小米 0x038F V1 热点（主 Wi-Fi 短暂切换，完成一次配对后即可免热点）",
             cx,
         ))
         .child(info_row(

@@ -1482,6 +1482,19 @@ impl ZenShareRoot {
                         )
                     }),
             )
+            .when(
+                active.direction == TransferDirection::Send
+                    && active.phase == TransferPhase::WaitingPeerConnect,
+                |el| {
+                    el.child(
+                        div()
+                            .mt(px(2.0))
+                            .text_xs()
+                            .text_color(Theme::text_muted(cx))
+                            .child(crate::i18n::translate("hotspot.hint_pair_prompt")),
+                    )
+                },
+            )
             .when(hotspot_qr_phase(&active.phase), |el| {
                 el.when_some(hotspot_qr, |el, qr| {
                     el.child(hotspot_qr_panel(qr, firewall_allowed, cx))
@@ -1569,6 +1582,12 @@ fn hotspot_qr_panel(
                         .text_xs()
                         .text_color(Theme::text_muted(cx))
                         .child(crate::i18n::translate("hotspot.hint_accept")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::text_muted(cx))
+                        .child(crate::i18n::translate("hotspot.hint_first_pair")),
                 )
                 .when(!firewall_allowed, |el| {
                     el.child(
