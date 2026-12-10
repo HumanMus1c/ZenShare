@@ -82,11 +82,34 @@ pub fn wfd_start_mode_from_env() -> WfdStartMode {
     wfd_start_mode_override_from_env().unwrap_or(WfdStartMode::LegacyCustom)
 }
 
-const SUPPORTED_CONFIG_METHODS: &[WiFiDirectConfigurationMethod] = &[
-    WiFiDirectConfigurationMethod::PushButton,
-    WiFiDirectConfigurationMethod::DisplayPin,
-    WiFiDirectConfigurationMethod::ProvidePin,
-];
+/// WPS configuration methods advertised for a given start mode.
+///
+/// `P2pMacAutoGo` is an unattended, first-pairing path: Xiaomi peers send an empty
+/// `P2pInfo` and connect by P2P device MAC. Advertising PIN methods here makes the
+/// peer negotiate `ProvidePin`, which previously landed in `Unhandled` and failed
+/// custom pairing with `DevicePairingResultStatus(17)`. Push-button only steers the
+/// peer to `ConfirmOnly` (Just Works), letting the first pairing succeed and create
+/// the persistent group that later `REINVOKE` transfers depend on.
+fn supported_config_methods(mode: WfdStartMode) -> &'static [WiFiDirectConfigurationMethod] {
+    match mode {
+        WfdStartMode::P2pMacAutoGo => &[WiFiDirectConfigurationMethod::PushButton],
+        WfdStartMode::LegacyCustom => &[
+            WiFiDirectConfigurationMethod::PushButton,
+            WiFiDirectConfigurationMethod::DisplayPin,
+            WiFiDirectConfigurationMethod::ProvidePin,
+        ],
+    }
+}
+
+/// Pairing kinds requested from WinRT. Kept broad so peers that still fall back to
+/// PIN negotiation can be accepted by [`handle_custom_pairing_requested`] instead of
+/// being rejected before the handler runs.
+const PAIRING_KINDS: DevicePairingKinds = DevicePairingKinds(
+    DevicePairingKinds::ConfirmOnly.0
+        | DevicePairingKinds::DisplayPin.0
+        | DevicePairingKinds::ProvidePin.0
+        | DevicePairingKinds::ConfirmPinMatch.0,
+);
 
 fn configure_advertisement_settings(
     adv: &WiFiDirectAdvertisement,
@@ -102,7 +125,7 @@ fn configure_advertisement_settings(
 
     match adv.SupportedConfigurationMethods() {
         Ok(methods) => {
-            for &method in SUPPORTED_CONFIG_METHODS {
+            for &method in supported_config_methods(mode) {
                 if let Err(err) = methods.Append(method) {
                     warn!(?method, error = %err, "[WIFI] Failed to append configuration method");
                 }
@@ -160,19 +183,64 @@ pub struct WinRtWifiDirectAp {
     active_psk: String,
 }
 
+/// Decide how to answer a WinRT custom-pairing request.
+///
+/// This is kept as a pure function so the no-PIN policy can be unit tested. The
+/// empty-PIN case is the important one: Xiaomi MiShare sends `P2pInfo` with empty
+/// SSID/PSK and connects by P2P MAC. Even when WinRT surfaces `ProvidePin`, the peer
+/// has not actually shown a PIN for us to type, so answering with an empty string
+/// (or plain `Accept`) is the only way to complete the first pairing and persist the
+/// group. Rejecting here previously produced `DevicePairingResultStatus(17)` and
+/// forced the transfer to fall back to the 0x038F SoftAP (hotspot switch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairingAnswer {
+    Accept,
+    AcceptWithProvidedPin,
+    Reject,
+}
+
+fn pairing_answer(kind: Option<DevicePairingKinds>, pin_is_empty: bool) -> PairingAnswer {
+    match kind {
+        Some(k) if k.contains(DevicePairingKinds::ConfirmOnly) => PairingAnswer::Accept,
+        Some(k) if k.contains(DevicePairingKinds::DisplayPin) => PairingAnswer::Accept,
+        Some(k) if k.contains(DevicePairingKinds::ConfirmPinMatch) => PairingAnswer::Accept,
+        // ProvidePin with a real PIN should be honored; an empty PIN means the peer
+        // expects an unattended Just-Works style confirmation, so accept it too.
+        Some(k) if k.contains(DevicePairingKinds::ProvidePin) => {
+            if pin_is_empty {
+                PairingAnswer::Accept
+            } else {
+                PairingAnswer::AcceptWithProvidedPin
+            }
+        }
+        _ => PairingAnswer::Reject,
+    }
+}
+
 fn handle_custom_pairing_requested(args: &DevicePairingRequestedEventArgs) {
     let deferral = args.GetDeferral().ok();
     let kind = args.PairingKind().ok();
     let pin = args.Pin().ok().map(|s| s.to_string_lossy());
     info!(?kind, ?pin, "[WIFI] CustomPairing PairingRequested");
-    match kind {
-        Some(DevicePairingKinds::ConfirmOnly | DevicePairingKinds::DisplayPin) => {
+    let answer = pairing_answer(kind, pin.as_ref().is_none_or(String::is_empty));
+    match answer {
+        PairingAnswer::Accept => {
             if let Err(err) = args.Accept() {
-                warn!(error = %err, "[WIFI] CustomPairing Accept failed");
+                warn!(?answer, error = %err, "[WIFI] CustomPairing Accept failed");
+            } else {
+                info!(?answer, "[WIFI] CustomPairing accepted");
             }
         }
-        other => {
-            warn!(?other, "[WIFI] Unhandled PairingKind in CustomPairing");
+        PairingAnswer::AcceptWithProvidedPin => {
+            let supplied = pin.clone().unwrap_or_default();
+            if let Err(err) = args.AcceptWithPin(&HSTRING::from(supplied.as_str())) {
+                warn!(?answer, error = %err, "[WIFI] CustomPairing AcceptWithPin failed");
+            } else {
+                info!(?answer, "[WIFI] CustomPairing accepted with provided PIN");
+            }
+        }
+        PairingAnswer::Reject => {
+            warn!(?kind, "[WIFI] Unhandled PairingKind in CustomPairing");
         }
     }
     if let Some(d) = deferral {
@@ -200,7 +268,9 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation) -> bool {
         warn!(error = %err, "[WIFI] SetPreferredPairingProcedure(Invitation) failed");
     }
     if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
-        for &method in SUPPORTED_CONFIG_METHODS {
+        // PBC-only is deliberate: P2P-MAC pairing is unattended and must not require
+        // a PIN the user cannot see or type. See supported_config_methods().
+        for &method in supported_config_methods(WfdStartMode::P2pMacAutoGo) {
             if let Err(err) = methods.Append(method) {
                 warn!(?method, error = %err, "[WIFI] Failed to append PreferenceOrderedConfigurationMethod");
             }
@@ -217,12 +287,9 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation) -> bool {
         ))
         .ok();
 
-    let kinds = DevicePairingKinds::ConfirmOnly
-        | DevicePairingKinds::DisplayPin
-        | DevicePairingKinds::ProvidePin;
     let paired = match custom
         .PairWithProtectionLevelAndSettingsAsync(
-            kinds,
+            PAIRING_KINDS,
             DevicePairingProtectionLevel::Default,
             &params,
         )
@@ -1636,6 +1703,53 @@ mod tests {
         assert_eq!(
             parse_wfd_start_mode_override(Some("P2P-MAC")),
             Some(WfdStartMode::P2pMacAutoGo)
+        );
+    }
+
+    #[test]
+    fn p2p_mac_mode_advertises_push_button_only() {
+        assert_eq!(
+            supported_config_methods(WfdStartMode::P2pMacAutoGo),
+            &[WiFiDirectConfigurationMethod::PushButton]
+        );
+        assert_eq!(
+            supported_config_methods(WfdStartMode::LegacyCustom),
+            &[
+                WiFiDirectConfigurationMethod::PushButton,
+                WiFiDirectConfigurationMethod::DisplayPin,
+                WiFiDirectConfigurationMethod::ProvidePin,
+            ]
+        );
+    }
+
+    #[test]
+    fn pairing_answer_accepts_empty_pin_provide_pin() {
+        // This is the Xiaomi 15 Pro failure: ProvidePin(4) with an empty PIN used to
+        // hit Unhandled -> status 17 -> hotspot fallback.
+        assert_eq!(
+            pairing_answer(Some(DevicePairingKinds::ProvidePin), true),
+            PairingAnswer::Accept
+        );
+        assert_eq!(
+            pairing_answer(Some(DevicePairingKinds::ProvidePin), false),
+            PairingAnswer::AcceptWithProvidedPin
+        );
+        assert_eq!(
+            pairing_answer(Some(DevicePairingKinds::ConfirmOnly), true),
+            PairingAnswer::Accept
+        );
+        assert_eq!(
+            pairing_answer(Some(DevicePairingKinds::DisplayPin), false),
+            PairingAnswer::Accept
+        );
+        assert_eq!(
+            pairing_answer(Some(DevicePairingKinds::ConfirmPinMatch), false),
+            PairingAnswer::Accept
+        );
+        assert_eq!(pairing_answer(None, true), PairingAnswer::Reject);
+        assert_eq!(
+            pairing_answer(Some(DevicePairingKinds::ProvidePasswordCredential), true),
+            PairingAnswer::Reject
         );
     }
 }
