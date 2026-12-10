@@ -1,0 +1,138 @@
+# ZenShare Windows 排障记录
+
+本文按时间顺序记录 ZenShare Windows 客户端真机排障的**现象、根因、验证证据与修复**，供后续回归与二次开发参考。所有结论均来自 HUMANMUSIC 真机（`192.168.10.2`，Intel AX200）日志与 adb / WinRT 实测，而非推测。
+
+日志约定：HUMANMUSIC 上 ZenShare 日志位于 `C:\Users\SilverT1ger\.local\state\zenshare\zenshare.log`；本地分析副本保存在 `dist/remote-logs-*/`。
+
+## 1. 设备唯一性：每次扫描都重复记忆同一台设备
+
+### 现象
+
+HUMANMUSIC 上已记忆列表里同一台手机重复几十遍，扫描一次新增一条。
+
+### 根因
+
+设备身份判定直接使用每次扫描的瞬时键：BLE RPA（随机地址每次变）、小米 `0x038F` 的 `xiaomi_device_id`（重启互传就变）、同一设备的多个广播名（`Xiaomi 15 Pr` / `Xiaomi 15 Pro P…`）。这些都不是稳定的逻辑身份，且缺少跨协议（BLE / 小米 / OShare / LAN）归并。
+
+### 修复（commit `aed4a5e`）
+
+- `zenshare-transport/src/tls.rs` 新增 `load_or_create_persistent_server_config`，LocalSend v2 自签名证书与私钥持久化到配置目录（`lan-identity.json`），避免重启换指纹。
+- 新增 `zenshare-core/src/device_identity.rs`：`BrandFamily`（OPPO / OnePlus / realme 子品牌）、`normalize_device_name`（去 `(PC)` / 省略号后缀）、`names_compatible`（截断名匹配，但拒绝 `Mi 10` ↔ `Mi 10S` 误合并）。
+- `device_memory.rs` 为 `RememberedDevice` 增加兼容索引字段，`load_or_default_at` 加载时幂等 `compact_duplicates`，保留置顶、别名、累加上报次数。
+- `orchestrator.rs` 分离**逻辑设备键**（`lan:<fp>` / `oshare:<id>` / `dev:<uuid>`）与**瞬时传输路由键**（`LivePeer.key`），按指纹 → 稳定 ID → 名称分层归并。
+
+### 验证
+
+`cargo test --workspace` 128 passed；首次启动会自动压缩历史重复条目。
+
+## 2. 手机→PC 接收显示「发送失败 / 127」但文件完整
+
+### 现象
+
+小米手机向 PC 传文件，文件完整落盘（179,457 B），手机 UI 却报「发送出现错误」，`onFinish(taskId,0,size)` 后 50–100ms 出现 `cancelWithException(...,127)`。
+
+### 根因（两次纠错）
+
+1. 最初怀疑是 status 帧格式。用 OPPO PACM00（`com.coloros.oshare`）作对照抓到真 MTA 成功帧：`action:0:status?{"taskId":"50468","type":1}`。我们原来发的是 `id:99` + 多余字段，手机只回 ack 不进入 `onCompleted`。且 status 原来在解压 ZIP **之后**才发，晚于手机 `onFinish` 约 110ms，而手机只认约 100ms 窗口。
+2. 后续发现小米↔小米走 Lyra 私有通道而非 MTA，无法用第二台小米抓帧。
+
+### 修复
+
+`zenshare-mta/src/receiver.rs::send_ok()` 改为 `WsMessage { id: 0, name: "status", payload: {"taskId", "type": 1} }`；`http_receiver.rs` 把发送 status 移到下载完成、**解压之前**。保留 HTTP keep-alive 与收尾帧排水。
+
+### 验证
+
+`onFinish` → status → `TASK_SUCCESS`，手机显示「发送成功」，文件字节一致。
+
+## 3. PC→手机 v2 无感发送失败（Windows WinRT 平台限制）
+
+### 现象
+
+小米 MiShare v2（`DIRECT-<pcid>` 真 P2P + HTTPS）始终失败：手机 `wpa_supplicant: Failed to find the group with network name DIRECT-3b0c - stop join attempt`。
+
+### 根因
+
+手机接收端固定走 `WifiP2pManager.connect()`（P2P group join），要求存在一个 SSID 恰为 `DIRECT-<pc_id>` 的**真 P2P group**：
+
+- WinRT `LegacyCustom` 只创建 Autonomous GO + Legacy SoftAP，有可控 SSID/PSK 但不是 P2P group（手机扫到的 SSID 只有 `[ESS][WPS]`，无 P2P IE）；
+- `P2pMacAutoGo` 创建真 P2P GO，但 SSID 由 Windows 生成（`DIRECT-WIHUMANMUSICmsGI` 等），无法固定；手工注入 WFA P2P IE `50:6F:9A` 会被 WinRT 直接 Aborted。
+
+### 结论
+
+v2 PC→手机在 WinRT 上不可用，**不要**再尝试固定 GO SSID 或手工 P2P IE。v2 仅保留给接收侧；PC→手机改用下文的标准 MTA 并发 P2P。
+
+## 4. PC→小米不切主网：已实现且为默认（不是“没实现”）
+
+### 事实
+
+标准 MTA `mta-b2`：GATT `0x9955` 下发**空 SSID/PSK + GO 的 P2P MAC**，手机以 `p2p0`（2.4 GHz）与主 Wi-Fi `wlan0`（5 GHz）STA+P2P 并发，主网全程不切。真机多次成功：
+
+- 12-08 `21:52:20` Mi 10S，42 B，548 ms `REINVOKE`；
+- 12-09 `00:05:52` Mi 10S，44 B，540 ms `REINVOKE`，`wlan0` 保持 `CMCC-6ECJ-5G` / 5180 MHz。
+
+`SendPath::Auto` 已将其设为小米默认：冷态先发约 10s 合成 `DIRECT-WU-*` 预热把 PC 的 P2P MAC 扫进手机 `mPeers` → 轮询 GATT `DeviceInfo.state == 0` → 下发空凭证 `P2pInfo` 走 `REINVOKE`；40s 内连发走热缓存；15s 未建链才回退 `0x038F` V1 SoftAP。
+
+### 关键前提（容易误判）
+
+成功依赖**三个条件同时满足**：手机侧 `mPeers` 缓存热、手机侧已有持久组 `DIRECT-WIHUMANMUSICmsGI`、主网 5 GHz 并发。
+
+**ZenShare 的“记忆设备”≠ Wi-Fi Direct 持久组**。已记忆的设备若 `devices.toml` 里没有 `p2p_mac`，说明从未与 PC 成功建立过 P2P 配对，首次发送会走 PIN 协商而非静默 `REINVOKE`。
+
+排查命令（远端adb）：
+```sh
+adb shell dumpsys wifip2p   # 查 mGroups / numPersistentGroup
+adb shell dumpsys wifi      # 查 wlan0 是否始终 isPrimary
+```
+
+## 5. 已记忆的 Xiaomi 15 Pro 仍切热点：ProvidePin 未处理
+
+### 现象
+
+`devices.toml` 已有 `Xiaomi 15 Pr`（`transfer_count=4`），但发送仍回退 V1 热点。
+
+### 根因
+
+- `devices.toml` 中 Mi 10S / OPPO R15 都有 `p2p_mac`，**唯独 Xiaomi 15 Pr 没有** → 从未成功建立 P2P 持久组。
+- adb 实测 Mi 10S 有 `mGroups network: DIRECT-WIHUMANMUSICmsGI`、`numPersistentGroup=1`，这是它能静默 REINVOKE 的物理基础。
+- 15 Pro 的三次连接请求均为 `is_paired=false`，Windows CustomPairing 收到 `DevicePairingKinds(4)` = ProvidePin + 空 PIN，而 `handle_custom_pairing_requested` 只处理 `ConfirmOnly | DisplayPin` → `Unhandled` → `DevicePairingResultStatus(17)` → `FromIdAsync failed` → 0 TCP → WSS 超时 → 回退 V1。
+
+### 修复（commit `bf73352`）
+
+新增纯函数 `pairing_answer(kind, pin_is_empty)`：`ConfirmOnly` / `DisplayPin` / `ConfirmPinMatch` → `Accept()`；`ProvidePin` 空 PIN → `Accept()`，有 PIN → `AcceptWithPin()`。空 PIN 场景即“对端未真正展示 PIN”，直接确认才能完成首次配对并落盘持久组。
+
+## 6. 修复引入的回归：WFD 发布器 Aborted（PBC-only 的陷阱）
+
+### 现象
+
+部署 `bf73352` 后发送 173.4 MB 立即失败：`Wi-Fi Direct 启动被中止`。日志（12-10 13:12 UTC）：
+
+```
+13:12:04.548 [PREWARM] strategy=mta-p2p-mac-concurrent wfd_mode=P2pMacAutoGo
+13:12:04.755 Wi-Fi Direct publisher status changed Status(3) error=WiFiDirectError(0)
+13:12:04.810 publisher aborted; conflict={active_wfd_adapters:[], active_ssid:None, cast_srv:false, mobile_hotspot:false}
+13:12:43 正式发送再次 Aborted → Transfer failed
+```
+
+### 根因
+
+`bf73352` 同时把 `adv.SupportedConfigurationMethods()` 从三种收窄成只有 `PushButton`，想借此引导走 PBC。**WinRT 不接受单一 PushButton，会直接把发布器置为 Aborted**（冲突诊断为空，说明不是热点/投屏占用）。对比旧版本同样流程能 `Started`，唯一差异就是这一项。
+
+### 修复（commit `211997f`）
+
+- 恢复 `SUPPORTED_CONFIG_METHODS = [PushButton, DisplayPin, ProvidePin]`，广播与配对参数都用完整三种；
+- 保留 `pairing_answer` 的空 PIN 修复（第 5 节）——修 PIN 问题应在 handler 层做，**不要动广播配置**；
+- 测试 `all_wps_config_methods_are_advertised` 作为回归守卫。
+
+### 经验
+
+历史会话中出现过的“调试开关”（如 `ZENSHARE_WFD_CONFIG_METHODS=pbc`）从未成为默认，不要凭它出现过就提升为默认行为。WinRT WFD 的 config methods 必须三种齐全。
+
+## 修复清单索引
+
+| Commit | 主题 | 对应章节 |
+|---|---|---|
+| `aed4a5e` | 持久化逻辑设备身份与跨协议去重 | §1 |
+| `bf73352` | 首次 P2P 配对接受空 PIN | §5 |
+| `211997f` | 恢复完整 WPS config methods（回归修复） | §6 |
+| （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
+| （12-05 系列） | v2 平台限制结论 | §3 |
