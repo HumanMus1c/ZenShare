@@ -177,6 +177,44 @@ P2P 模式 `Drop` 后（`14:32:20.843` GO stopped），仅 1.1s 后 V1 就启动
 - WinRT 的 P2P→SoftAP 切换需要 grace period；重试条件不能只看网卡 Up 状态，内部 GO 状态可能仍在释放。
 - 排查传输失败要区分**主路径**与**回退路径**：本次两个路径各有独立根因，只修一个不够。
 
+## 8. 发送成功但仍切热点：配对协商走到 PIN 模式（Failed 19）
+
+### 现象
+
+部署 `1bef4a0` 后发送 122 MB **成功**，但手机主网仍切到 `ap_mishare_e8eb`。日志（12-10 14:48 UTC）：
+
+```
+14:48:02 send strategy=P2pMacAutoGo
+14:48:02 P2pInfo ... go_p2p_mac=b0:a4:60:33:6d:dd   ← MAC 修复已生效
+14:48:14 CustomPairing PairingRequested kind=DevicePairingKinds(4) pin=Some("")
+14:48:14 CustomPairing accepted answer=Accept          ← 空 PIN 兜底已生效
+14:48:23 CustomPairing result status=DevicePairingResultStatus(19)   ← Failed
+14:48:23 WiFiDirectDevice::FromIdAsync failed
+14:50:25 falling back to 0x038F MiShare V1   ← 回退，切热点
+```
+
+### 根因
+
+上一节把 `ProvidePin` 保留在 `PairWithProtectionLevelAndSettingsAsync` 的 **kinds** 参数里，导致手机协商成 PIN 模式（`DevicePairingKinds(4)`）。空 PIN 用 `Accept()` 只是“不拒绝”，但 PIN 模式本身要求双方交换 PIN；没有 PIN 时 WPS 协商最终 `Failed(19)`，配对不成立，`FromIdAsync` 失败，手机进不了组。
+
+必须区分两个不同的 API：
+
+| API | 作用 | 收窄后果 |
+|---|---|---|
+| `adv.SupportedConfigurationMethods()` | 广播声明支持哪些 WPS 方法 | 只声明 PushButton → 发布器 **Aborted**（§6） |
+| `PairWithProtectionLevelAndSettingsAsync(kinds, …)` 的 `kinds` | 我方**愿意处理**的配对类型，决定协商结果 | 移除 `ProvidePin` → 转向 PBC（Just Works） |
+
+### 修复
+
+`PAIRING_KINDS` 移除 `ProvidePin`，只保留 `ConfirmOnly | DisplayPin | ConfirmPinMatch`，让 Windows 协商成 PBC（无需输入 PIN）。广播的 `SUPPORTED_CONFIG_METHODS` **保持三种不变**（否则复现 §6 的 Aborted）。`pairing_answer` 保留 `ProvidePin` 兜底，防止系统仍抛出该 kind 时回落 Unhandled。
+
+回归测试 `pairing_kinds_exclude_provide_pin_for_unattended_pairing`。
+
+### 注意
+
+- 手机侧 P2P MAC 会轮换（观察到 `b2:25:0c:32:1f:dc` / `ee:c8:b6:5a:65:b7` / `be:31:24:12:c9:a2`），而 PC 侧持久组 SSID 固定为 `DIRECT-WIHUMANMUSICmsGI`。持久组按 SSID 绑定，因此首次配对成功后，后续不同 MAC 仍可 REINVOKE。
+- 该修复仍需真机确认：若手机固件强制 PIN（拒绝 PBC），则 `kinds` 收窄后会以 `ConnectionRejected` / `NotReadyToPair` 结束。届时只有三条路：手机侧手动配对一次、UI 提示用户首次配对，或引入 Linux wpa_supplicant helper。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -184,6 +222,7 @@ P2P 模式 `Drop` 后（`14:32:20.843` GO stopped），仅 1.1s 后 V1 就启动
 | `aed4a5e` | 持久化逻辑设备身份与跨协议去重 | §1 |
 | `bf73352` | 首次 P2P 配对接受空 PIN | §5 |
 | `211997f` | 恢复完整 WPS config methods（回归修复） | §6 |
-| （本次） | 修正 P2P Device MAC 选取 + 回退启动重试 | §7 |
+| `1bef4a0` | 修正 P2P Device MAC 选取 + 回退启动重试 | §7 |
+| （本次） | 配对 kinds 移除 ProvidePin，转向 PBC | §8 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |

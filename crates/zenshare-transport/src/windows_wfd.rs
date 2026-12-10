@@ -95,13 +95,19 @@ const SUPPORTED_CONFIG_METHODS: &[WiFiDirectConfigurationMethod] = &[
     WiFiDirectConfigurationMethod::ProvidePin,
 ];
 
-/// Pairing kinds requested from WinRT. Kept broad so peers that still fall back to
-/// PIN negotiation can be accepted by [`handle_custom_pairing_requested`] instead of
-/// being rejected before the handler runs.
+/// Pairing kinds we are willing to handle for an unattended transfer.
+///
+/// `ProvidePin` is deliberately excluded. It is a *negotiation* input, separate from
+/// the advertisement's `SupportedConfigurationMethods` (narrowing that list aborts
+/// the publisher — see `SUPPORTED_CONFIG_METHODS`). Including `ProvidePin` made the
+/// phone negotiate PIN mode; with no PIN to supply, WinRT returned
+/// `DevicePairingResultStatus::Failed (19)` after ~9s and `FromIdAsync` failed, so the
+/// peer never joined and the transfer fell back to the V1 hotspot. Advertising only
+/// `ConfirmOnly` / `DisplayPin` / `ConfirmPinMatch` steers Windows to PBC (Just Works),
+/// which completes without user input.
 const PAIRING_KINDS: DevicePairingKinds = DevicePairingKinds(
     DevicePairingKinds::ConfirmOnly.0
         | DevicePairingKinds::DisplayPin.0
-        | DevicePairingKinds::ProvidePin.0
         | DevicePairingKinds::ConfirmPinMatch.0,
 );
 
@@ -1757,6 +1763,19 @@ mod tests {
         assert_eq!(
             parse_wfd_start_mode_override(Some("P2P-MAC")),
             Some(WfdStartMode::P2pMacAutoGo)
+        );
+    }
+
+    #[test]
+    fn pairing_kinds_exclude_provide_pin_for_unattended_pairing() {
+        // Regression guard: keeping ProvidePin made the phone negotiate PIN mode and
+        // WinRT returned Failed(19), forcing the V1 hotspot fallback.
+        assert!(PAIRING_KINDS.contains(DevicePairingKinds::ConfirmOnly));
+        assert!(PAIRING_KINDS.contains(DevicePairingKinds::DisplayPin));
+        assert!(PAIRING_KINDS.contains(DevicePairingKinds::ConfirmPinMatch));
+        assert!(
+            !PAIRING_KINDS.contains(DevicePairingKinds::ProvidePin),
+            "ProvidePin must not be requested; PBC keeps first pairing unattended"
         );
     }
 
