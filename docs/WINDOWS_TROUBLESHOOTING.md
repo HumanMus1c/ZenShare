@@ -127,6 +127,56 @@ adb shell dumpsys wifi      # 查 wlan0 是否始终 isPrimary
 
 历史会话中出现过的“调试开关”（如 `ZENSHARE_WFD_CONFIG_METHODS=pbc`）从未成为默认，不要凭它出现过就提升为默认行为。WinRT WFD 的 config methods 必须三种齐全。
 
+## 7. 修复后仍失败：两个叠加的真实根因（P2P Device MAC 选错 + 回退启动 Aborted）
+
+### 现象
+
+部署 `211997f` 后发送 122–173 MB 仍失败。日志（12-10 14:31~14:32 UTC）：
+
+```
+14:31:45 P2pMacAutoGo 发布器 Status(1) Started（本次启动本身正常）
+14:31:46 P2pInfo carrying empty SSID/PSK + GO P2P MAC go_p2p_mac=b2:a4:60:33:6d:dd
+14:32:05 写入空凭证 P2pInfo，ssid="" mac="b2:a4:60:33:6d:dd"
+14:32:05~20 心跳 10s tcp_accepted=0 arp_subnet=[]，手机始终未发起连接
+14:32:20 WSS 超时 → 回退 V1
+14:32:21 V1 LegacyCustom 启动 → Status(3) Aborted → Transfer failed
+```
+
+### 根因 A（主路径）：P2P Device MAC 选错
+
+对比 12:20 那次（虽也回退，但走到配对阶段）与本次：
+
+| 时间 | 下发给手机的 `mac` | 结果 |
+|---|---|---|
+| 12:20 | `b0:a4:60:33:6d:dd`（正确 P2P Device MAC） | 手机收到并发起连接请求 |
+| 13:12 / 14:32 | `b2:a4:60:33:6d:dd`（错误，GO 侧 MAC） | 手机找不到对端，0 连接 |
+
+`select_best_wfd_candidate` 挑 `p2p_device_mac` 时用 `max_by_key(|c| !c.desc.contains("#2"))`。本次系统里有 4 张 WFD 虚拟网卡：
+
+```
+#4  if=22  b0:a4:...dd   ← 正确的 P2P Device MAC
+#6  if=16  b2:a4:...dc   ← GO BSSID（best，拿到 192.168.137.1）
+#7  if=71  b2:a4:...dd   ← 残留网卡
+```
+
+`#4` 和 `#7` 的 key 都是 `true`（都不含 "#2"），`max_by_key` 取最后一个 → 选中 `#7` 的 `b2:a4:...dd`。手机侧持久组 `DIRECT-WIHUMANMUSICmsGI` 与 `mPeers` 认的是 `b0:a4:...dd`，因此不发连接请求。
+
+### 根因 B（回退路径）：V1 启动 Aborted 且重试条件不满足
+
+P2P 模式 `Drop` 后（`14:32:20.843` GO stopped），仅 1.1s 后 V1 就启动发布器（`14:32:21.994`），WinRT 内部 GO 状态尚未释放 → `Status(3) Aborted`。原重试逻辑 `should_retry_publisher_start(had_stale_adapter, err)` 要求启动前虚拟网卡仍是 Up；而此时 `if=16` 已是 Down（`had_stale_adapter=false`），重试被跳过，连 V1 兜底也失败。
+
+### 修复（commit `见下方索引`）
+
+- `windows_wfd.rs`：新增 `wfd_adapter_number(desc)` 解析网卡序号；`p2p_device_mac` 改为 `min_by_key(wfd_adapter_number)`，确定性地选最低编号的 WFD 虚拟网卡（`#4`）。回归测试 `p2p_device_mac_prefers_lowest_numbered_adapter_over_leftover_high_number` 固化 4 网卡场景。
+- `mta_windows.rs`：把 `should_retry_publisher_start` 换成 `publisher_retry(err)`，所有 `TransferError::WifiDirect` 失败都在 4s grace 后重试一次，不再依赖 `had_stale_adapter`。回归测试 `publisher_retries_wifi_direct_errors_regardless_of_stale_adapter`。
+- 保留第 5、6 节的配对 / config methods 修复。
+
+### 教训
+
+- 网卡 MAC 选取不能用"排除 #2"这类脆弱启发式；编号竞争时 `max_by_key` 会取最后一个，残留网卡会胜出。
+- WinRT 的 P2P→SoftAP 切换需要 grace period；重试条件不能只看网卡 Up 状态，内部 GO 状态可能仍在释放。
+- 排查传输失败要区分**主路径**与**回退路径**：本次两个路径各有独立根因，只修一个不够。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -134,5 +184,6 @@ adb shell dumpsys wifi      # 查 wlan0 是否始终 isPrimary
 | `aed4a5e` | 持久化逻辑设备身份与跨协议去重 | §1 |
 | `bf73352` | 首次 P2P 配对接受空 PIN | §5 |
 | `211997f` | 恢复完整 WPS config methods（回归修复） | §6 |
+| （本次） | 修正 P2P Device MAC 选取 + 回退启动重试 | §7 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |

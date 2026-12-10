@@ -668,6 +668,14 @@ fn has_new_routable_v4(
         .any(|ip| is_routable_v4(ip) && !prev.is_some_and(|set| set.contains(ip)))
 }
 
+/// Parse the adapter ordinal from `"Microsoft Wi-Fi Direct Virtual Adapter #4"`.
+/// Returns `u32::MAX` when no number is present so such adapters sort last.
+fn wfd_adapter_number(desc: &str) -> u32 {
+    desc.rsplit_once('#')
+        .and_then(|(_, n)| n.trim().parse::<u32>().ok())
+        .unwrap_or(u32::MAX)
+}
+
 fn select_best_wfd_candidate(
     candidates: &[WifiAdapterSnapshot],
     before_up_if_indices: &BTreeSet<u32>,
@@ -705,10 +713,16 @@ fn select_best_wfd_candidate(
             )
         })
         .map(|best| {
+            // The P2P Device MAC is the stable Microsoft Wi-Fi Direct Virtual Adapter
+            // (normally the lowest-numbered one, e.g. "#4"). Pick by lowest adapter
+            // number, NOT by "not #2": on 2026-12-10 a leftover "#7" adapter had the
+            // same weight and won `max_by_key`, yielding b2:a4:...dd (a GO-side MAC)
+            // instead of b0:a4:...dd; the phone then could not find the peer and never
+            // connected. Prefer the lowest-numbered WFD adapter deterministically.
             let p2p_device_mac = candidates
                 .iter()
                 .filter(|c| c.is_wfd_virtual && c.if_index != best.if_index && c.mac.is_some())
-                .max_by_key(|c| !c.desc.to_ascii_lowercase().contains("#2"))
+                .min_by_key(|c| wfd_adapter_number(&c.desc))
                 .and_then(|c| c.mac.clone());
             HostWifiDirectInfo {
                 adapter_desc: Some(best.desc.clone()),
@@ -1597,6 +1611,54 @@ mod tests {
             Some("32:03:c8:3e:4d:2f")
         );
         assert!(has_new_routable_v4(9, &selected.ipv4_addrs, &before_ipv4s));
+    }
+
+    #[test]
+    fn p2p_device_mac_prefers_lowest_numbered_adapter_over_leftover_high_number() {
+        // 2026-12-10 failure: "#4" held the correct P2P device MAC (b0:a4:...dd),
+        // but a leftover "#7" (b2:a4:...dd) tied on the old `!contains("#2")` key and
+        // won, so the phone could not find the peer. Lowest adapter number must win.
+        let candidates = vec![
+            WifiAdapterSnapshot {
+                desc: "Microsoft Wi-Fi Direct Virtual Adapter #4".to_owned(),
+                friendly_name: "Local Area Connection* 10".to_owned(),
+                if_index: 22,
+                mac: Some("b0:a4:60:33:6d:dd".to_owned()),
+                ipv4s: vec![IpAddr::V4(Ipv4Addr::new(169, 254, 94, 120))],
+                oper_status: 2,
+                is_up: false,
+                is_wfd_virtual: true,
+            },
+            WifiAdapterSnapshot {
+                desc: "Microsoft Wi-Fi Direct Virtual Adapter #6".to_owned(),
+                friendly_name: "Local Area Connection* 12".to_owned(),
+                if_index: 16,
+                mac: Some("b2:a4:60:33:6d:dc".to_owned()),
+                ipv4s: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 137, 1))],
+                oper_status: 1,
+                is_up: true,
+                is_wfd_virtual: true,
+            },
+            WifiAdapterSnapshot {
+                desc: "Microsoft Wi-Fi Direct Virtual Adapter #7".to_owned(),
+                friendly_name: "Local Area Connection* 13".to_owned(),
+                if_index: 71,
+                mac: Some("b2:a4:60:33:6d:dd".to_owned()),
+                ipv4s: vec![IpAddr::V4(Ipv4Addr::new(169, 254, 205, 140))],
+                oper_status: 2,
+                is_up: false,
+                is_wfd_virtual: true,
+            },
+        ];
+        let selected = select_best_wfd_candidate(&candidates, &BTreeSet::new(), &HashMap::new())
+            .expect("candidate");
+        assert_eq!(selected.if_index, Some(16));
+        assert_eq!(selected.p2p_mac.as_deref(), Some("b2:a4:60:33:6d:dc"));
+        assert_eq!(
+            selected.p2p_device_mac.as_deref(),
+            Some("b0:a4:60:33:6d:dd"),
+            "P2P device MAC must come from lowest-numbered #4, not leftover #7"
+        );
     }
 
     #[test]

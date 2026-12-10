@@ -157,8 +157,25 @@ fn select_local_mac(adapter_info: &HostWifiDirectInfo) -> (&'static str, String)
 
 /// A stale Wi-Fi Direct adapter means the previous group is still tearing down;
 /// only that case justifies paying for a second publisher start.
-fn should_retry_publisher_start(had_stale_adapter: bool, err: &TransferError) -> bool {
-    had_stale_adapter && matches!(err, TransferError::WifiDirect(_))
+/// Whether a failed WFD publisher start should be retried once.
+///
+/// Historically this required `had_stale_adapter`, but on 2026-12-10 the P2P-MAC →
+/// V1 SoftAP fallback hit `Status(3) Aborted` even though the virtual adapter was
+/// already Down: WinRT's internal GO state had not fully released. Retrying once
+/// after a short grace period recovers that case. A single retry keeps the change
+/// bounded; genuine conflicts (Hotspot / Cast) still fail on the second attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublisherRetry {
+    No,
+    AfterGrace,
+}
+
+fn publisher_retry(err: &TransferError) -> PublisherRetry {
+    if matches!(err, TransferError::WifiDirect(_)) {
+        PublisherRetry::AfterGrace
+    } else {
+        PublisherRetry::No
+    }
 }
 
 pub(crate) async fn start_wfd_and_wait_adapter_with_mode(
@@ -198,15 +215,16 @@ pub(crate) async fn start_wfd_and_wait_adapter_with_mode(
 
     let wfd_ap = match WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await {
         Ok(ap) => ap,
-        Err(err) if should_retry_publisher_start(had_stale_adapter, &err) => {
+        Err(err) if publisher_retry(&err) == PublisherRetry::AfterGrace => {
             warn!(
                 error = %err,
-                "[WIFI] Publisher start failed while a stale Wi-Fi Direct adapter existed; retrying once"
+                had_stale_adapter,
+                "[WIFI] Publisher start failed; retrying once after grace period"
             );
             let still_up = wait_for_wfd_adapters_down(Duration::from_secs(4)).await;
             debug!(
                 adapters = ?summarize_adapters(&still_up),
-                "[WIFI] Stale adapters before publisher retry"
+                "[WIFI] Adapters before publisher retry"
             );
             WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await?
         }
@@ -1865,14 +1883,13 @@ mod tests {
     }
 
     #[test]
-    fn publisher_retry_only_when_a_stale_adapter_existed() {
+    fn publisher_retries_wifi_direct_errors_regardless_of_stale_adapter() {
         let aborted = TransferError::WifiDirect("aborted".to_owned());
-        assert!(should_retry_publisher_start(true, &aborted));
-        assert!(!should_retry_publisher_start(false, &aborted));
-        assert!(!should_retry_publisher_start(
-            true,
-            &TransferError::Cancelled
-        ));
+        assert_eq!(publisher_retry(&aborted), PublisherRetry::AfterGrace);
+        assert_eq!(
+            publisher_retry(&TransferError::Cancelled),
+            PublisherRetry::No
+        );
     }
 
     #[test]
@@ -2019,5 +2036,15 @@ mod tests {
         let ssid = generate_warmup_ssid();
         assert!(ssid.starts_with("DIRECT-WU-"), "unexpected ssid: {ssid}");
         assert_eq!(ssid.len(), "DIRECT-WU-001122".len());
+    }
+
+    #[test]
+    fn wifi_direct_abort_is_retried_even_without_stale_adapter() {
+        // Regression guard: P2P-MAC -> V1 fallback hit Status(3) Aborted with the
+        // virtual adapter already Down; old condition skipped the retry and failed.
+        let abort = TransferError::WifiDirect("启动被中止".to_owned());
+        assert_eq!(publisher_retry(&abort), PublisherRetry::AfterGrace);
+        let timeout = TransferError::Timeout("connect timed out".to_owned());
+        assert_eq!(publisher_retry(&timeout), PublisherRetry::No);
     }
 }
