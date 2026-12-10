@@ -82,24 +82,18 @@ pub fn wfd_start_mode_from_env() -> WfdStartMode {
     wfd_start_mode_override_from_env().unwrap_or(WfdStartMode::LegacyCustom)
 }
 
-/// WPS configuration methods advertised for a given start mode.
+/// WPS configuration methods advertised on the Wi-Fi Direct publisher.
 ///
-/// `P2pMacAutoGo` is an unattended, first-pairing path: Xiaomi peers send an empty
-/// `P2pInfo` and connect by P2P device MAC. Advertising PIN methods here makes the
-/// peer negotiate `ProvidePin`, which previously landed in `Unhandled` and failed
-/// custom pairing with `DevicePairingResultStatus(17)`. Push-button only steers the
-/// peer to `ConfirmOnly` (Just Works), letting the first pairing succeed and create
-/// the persistent group that later `REINVOKE` transfers depend on.
-fn supported_config_methods(mode: WfdStartMode) -> &'static [WiFiDirectConfigurationMethod] {
-    match mode {
-        WfdStartMode::P2pMacAutoGo => &[WiFiDirectConfigurationMethod::PushButton],
-        WfdStartMode::LegacyCustom => &[
-            WiFiDirectConfigurationMethod::PushButton,
-            WiFiDirectConfigurationMethod::DisplayPin,
-            WiFiDirectConfigurationMethod::ProvidePin,
-        ],
-    }
-}
+/// Keep all three methods for every mode. WinRT aborts the advertisement
+/// (`Status(3)` / `WiFiDirectError(0)`) when only `PushButton` is appended — observed
+/// on 2026-12-10 with an otherwise identical P2P-MAC session. The unattended
+/// no-PIN pairing is instead handled in [`handle_custom_pairing_requested`], which
+/// accepts an empty `ProvidePin` rather than letting WinRT return status 17.
+const SUPPORTED_CONFIG_METHODS: &[WiFiDirectConfigurationMethod] = &[
+    WiFiDirectConfigurationMethod::PushButton,
+    WiFiDirectConfigurationMethod::DisplayPin,
+    WiFiDirectConfigurationMethod::ProvidePin,
+];
 
 /// Pairing kinds requested from WinRT. Kept broad so peers that still fall back to
 /// PIN negotiation can be accepted by [`handle_custom_pairing_requested`] instead of
@@ -125,7 +119,7 @@ fn configure_advertisement_settings(
 
     match adv.SupportedConfigurationMethods() {
         Ok(methods) => {
-            for &method in supported_config_methods(mode) {
+            for &method in SUPPORTED_CONFIG_METHODS {
                 if let Err(err) = methods.Append(method) {
                     warn!(?method, error = %err, "[WIFI] Failed to append configuration method");
                 }
@@ -268,9 +262,7 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation) -> bool {
         warn!(error = %err, "[WIFI] SetPreferredPairingProcedure(Invitation) failed");
     }
     if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
-        // PBC-only is deliberate: P2P-MAC pairing is unattended and must not require
-        // a PIN the user cannot see or type. See supported_config_methods().
-        for &method in supported_config_methods(WfdStartMode::P2pMacAutoGo) {
+        for &method in SUPPORTED_CONFIG_METHODS {
             if let Err(err) = methods.Append(method) {
                 warn!(?method, error = %err, "[WIFI] Failed to append PreferenceOrderedConfigurationMethod");
             }
@@ -1707,13 +1699,11 @@ mod tests {
     }
 
     #[test]
-    fn p2p_mac_mode_advertises_push_button_only() {
+    fn all_wps_config_methods_are_advertised() {
+        // Regression guard: PBC-only made WinRT abort the publisher with Status(3)
+        // on 2026-12-10. All three methods must stay advertised.
         assert_eq!(
-            supported_config_methods(WfdStartMode::P2pMacAutoGo),
-            &[WiFiDirectConfigurationMethod::PushButton]
-        );
-        assert_eq!(
-            supported_config_methods(WfdStartMode::LegacyCustom),
+            SUPPORTED_CONFIG_METHODS,
             &[
                 WiFiDirectConfigurationMethod::PushButton,
                 WiFiDirectConfigurationMethod::DisplayPin,
