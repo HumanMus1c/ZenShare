@@ -268,6 +268,53 @@ P2P 模式 `Drop` 后（`14:32:20.843` GO stopped），仅 1.1s 后 V1 就启动
 
 注意：`「仅同账号设备」` 是另一个独立坑——小米互传接收范围默认为此，PC 不同账号时手机不会响应。需在互传设置里改为「所有人（10分钟）」。自动化脚本已能通过 uiautomator + `input tap` 完成这一步。
 
+## 10. 为什么 Mi 10S 与 Xiaomi 15 Pro 的接收行为不同（含 MiShare 版本差异）
+
+### 两台手机的基础差异
+
+| 项 | Mi 10S (`bf5e576`) | Xiaomi 15 Pro (`a8eddb1f`) |
+|---|---|---|
+| 型号 | M2102J2SC | 2410DPN6CC |
+| 系统 | OS4.0.27.0.XEOCNXM | OS4.0.4.0.XOBCNXM |
+| MiShare | **5.4.2_20260923** (versionCode 50402) | **5.5.1_20261126** (versionCode 50501，12-08 更新) |
+| 持久组 | `DIRECT-WIHUMANMUSICmsGI` × 1 | 无 |
+
+### `dumpsys wifip2p` 连接历史对比
+
+Mi 10S（12-10 23:17，与 15 Pro 失败同场景）：
+
+```
+23:17:30  FAST      PBC       9935ms  CLIENT   CANCEL   ← 首次实时握手同样失败
+23:17:44  REINVOKE  DISPLAY    519ms           NONE     ← 复用持久组，0.5 秒成功
+```
+
+Xiaomi 15 Pro：
+
+```
+20:19  FAST  PBC  5000ms  CLIENT  GROUP_REMOVED  ← 每次固定 5 秒被移除
+20:20  FAST  PBC  4886ms  CLIENT  GROUP_REMOVED
+20:20  FRESH DISPLAY 10004ms      CANCEL
+21:12  FAST  PBC  4939ms  CLIENT  GROUP_REMOVED
+22:31  FAST  PBC  4978ms  CLIENT  GROUP_REMOVED
+22:48  FAST  PBC  4972ms  CLIENT  GROUP_REMOVED
+22:48  FRESH DISPLAY 9999ms       CANCEL
+22:50  REINVOKE    0ms            GROUP_REMOVED  ← 无持久组，REINVOKE 无可复用
+```
+
+### 结论
+
+1. **10S 的首次实时握手也失败**（PBC 9935ms `CANCEL`），它靠 `REINVOKE` 复用历史持久组，519ms 完成。
+2. **15 Pro 没有持久组**，`REINVOKE` 无对象；每次走 `FAST` 新建组，手机作为 `CLIENT` 连 Windows GO 时固定 5 秒 `GROUP_REMOVED`。
+3. 因此差异不是「10S 的协议更好」，而是 **10S 持有一份更早建立的配对档案，绕开了实时握手**。
+4. MiShare 版本差异（5.4.2 → 5.5.1）可能影响新建组时的握手行为，但即使 5.4.2 的实时握手也会失败——真正起作用的是持久组。
+5. `GROUP_REMOVED` 固定在 ~5000ms，是手机侧对 Windows GO 握手未完成的超时判定；`DISPLAY` 模式固定 ~10000ms 后 `CANCEL`。
+
+### 对产品的含义
+
+- 已配对的手机（如 10S）：不切主网，稳定。
+- 未配对的手机（如 15 Pro）：每次都失败并回退 V1 热点，且不会自行产生持久组。
+- 唯一根治办法是完成一次成功配对（PIN 交互），或实现方案 A 的半自动 PIN 注入。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
