@@ -197,19 +197,17 @@ enum PairingAnswer {
     Reject,
 }
 
-fn pairing_answer(kind: Option<DevicePairingKinds>, pin_is_empty: bool) -> PairingAnswer {
+fn pairing_answer(kind: Option<DevicePairingKinds>) -> PairingAnswer {
     match kind {
         Some(k) if k.contains(DevicePairingKinds::ConfirmOnly) => PairingAnswer::Accept,
         Some(k) if k.contains(DevicePairingKinds::DisplayPin) => PairingAnswer::Accept,
         Some(k) if k.contains(DevicePairingKinds::ConfirmPinMatch) => PairingAnswer::Accept,
-        // ProvidePin with a real PIN should be honored; an empty PIN means the peer
-        // expects an unattended Just-Works style confirmation, so accept it too.
+        // `ProvidePin` means Windows itself must supply the PIN, so `Accept()` is the
+        // wrong answer and stalls ~9s before `Failed(19)`. Always answer through
+        // `AcceptWithPin`; an empty PIN is passed through so WinRT can treat it as a
+        // Just-Works style confirmation instead of waiting for a PIN that never comes.
         Some(k) if k.contains(DevicePairingKinds::ProvidePin) => {
-            if pin_is_empty {
-                PairingAnswer::Accept
-            } else {
-                PairingAnswer::AcceptWithProvidedPin
-            }
+            PairingAnswer::AcceptWithProvidedPin
         }
         _ => PairingAnswer::Reject,
     }
@@ -220,7 +218,7 @@ fn handle_custom_pairing_requested(args: &DevicePairingRequestedEventArgs) {
     let kind = args.PairingKind().ok();
     let pin = args.Pin().ok().map(|s| s.to_string_lossy());
     info!(?kind, ?pin, "[WIFI] CustomPairing PairingRequested");
-    let answer = pairing_answer(kind, pin.as_ref().is_none_or(String::is_empty));
+    let answer = pairing_answer(kind);
     match answer {
         PairingAnswer::Accept => {
             if let Err(err) = args.Accept() {
@@ -1795,31 +1793,31 @@ mod tests {
 
     #[test]
     fn pairing_answer_accepts_empty_pin_provide_pin() {
-        // This is the Xiaomi 15 Pro failure: ProvidePin(4) with an empty PIN used to
-        // hit Unhandled -> status 17 -> hotspot fallback.
+        // Xiaomi 15 Pro failure chain: Unhandled -> 17, then Accept() -> stalls 9s and
+        // returns Failed(19). ProvidePin must always go through AcceptWithPin.
         assert_eq!(
-            pairing_answer(Some(DevicePairingKinds::ProvidePin), true),
-            PairingAnswer::Accept
-        );
-        assert_eq!(
-            pairing_answer(Some(DevicePairingKinds::ProvidePin), false),
+            pairing_answer(Some(DevicePairingKinds::ProvidePin)),
             PairingAnswer::AcceptWithProvidedPin
         );
         assert_eq!(
-            pairing_answer(Some(DevicePairingKinds::ConfirmOnly), true),
+            pairing_answer(Some(DevicePairingKinds::ProvidePin)),
+            PairingAnswer::AcceptWithProvidedPin
+        );
+        assert_eq!(
+            pairing_answer(Some(DevicePairingKinds::ConfirmOnly)),
             PairingAnswer::Accept
         );
         assert_eq!(
-            pairing_answer(Some(DevicePairingKinds::DisplayPin), false),
+            pairing_answer(Some(DevicePairingKinds::DisplayPin)),
             PairingAnswer::Accept
         );
         assert_eq!(
-            pairing_answer(Some(DevicePairingKinds::ConfirmPinMatch), false),
+            pairing_answer(Some(DevicePairingKinds::ConfirmPinMatch)),
             PairingAnswer::Accept
         );
-        assert_eq!(pairing_answer(None, true), PairingAnswer::Reject);
+        assert_eq!(pairing_answer(None), PairingAnswer::Reject);
         assert_eq!(
-            pairing_answer(Some(DevicePairingKinds::ProvidePasswordCredential), true),
+            pairing_answer(Some(DevicePairingKinds::ProvidePasswordCredential)),
             PairingAnswer::Reject
         );
     }
