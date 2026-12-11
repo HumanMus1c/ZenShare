@@ -315,6 +315,33 @@ Xiaomi 15 Pro：
 - 未配对的手机（如 15 Pro）：每次都失败并回退 V1 热点，且不会自行产生持久组。
 - 唯一根治办法是完成一次成功配对（PIN 交互），或实现方案 A 的半自动 PIN 注入。
 
+## 11. ProvidePin 必须走 AcceptWithPin（12-11 复测）
+
+### 现象
+
+12-11 21:35 复测（版本 `f856c9bd`），15 Pro 仍每次弹配对并回退热点：
+
+```
+21:35:37.708 CustomPairing PairingRequested kind=ProvidePin(4) pin=""
+21:35:37.709 CustomPairing accepted answer=Accept
+21:35:46.819 CustomPairing result status=Failed(19)      ← 阻塞 9.1 秒
+21:35:46.874 WiFiDirectDevice::FromIdAsync failed
+```
+
+手机侧对应 `FAST PBC 5000ms CLIENT GROUP_REMOVED`——手机 5 秒就放弃，而 Windows 9 秒才返回。
+
+### 分析
+
+`ProvidePin` 的语义是「Windows 需要提供 PIN」，此时 `Accept()`（不带 PIN）是错误应答：WinRT 会一直等 PIN 交换，直到超时返回 `Failed(19)`。9 秒的阻塞正是这个等待。
+
+### 修复（commit `ef2037a`）
+
+`pairing_answer` 对 `ProvidePin` 一律返回 `AcceptWithProvidedPin`，即使 PIN 为空也通过 `AcceptWithPin("")` 提交，让 WinRT 按 Just-Works 处理而不是干等。`pairing_answer` 同时简化掉不再使用的 `pin_is_empty` 参数。
+
+### 若仍失败
+
+空 PIN 若被拒绝，则说明该机型确实要求真实 PIN。下一步只能做 UI 输入：`PairingRequested` 时向界面发事件，用户输入手机显示的 8 位 PIN 后 `AcceptWithPin`。需在传输层加跨线程等待（带超时），工程量中等。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
