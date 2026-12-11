@@ -338,9 +338,36 @@ Xiaomi 15 Pro：
 
 `pairing_answer` 对 `ProvidePin` 一律返回 `AcceptWithProvidedPin`，即使 PIN 为空也通过 `AcceptWithPin("")` 提交，让 WinRT 按 Just-Works 处理而不是干等。`pairing_answer` 同时简化掉不再使用的 `pin_is_empty` 参数。
 
-### 若仍失败
+### 实测结果：空 PIN 被 WinRT 拒绝
 
-空 PIN 若被拒绝，则说明该机型确实要求真实 PIN。下一步只能做 UI 输入：`PairingRequested` 时向界面发事件，用户输入手机显示的 8 位 PIN 后 `AcceptWithPin`。需在传输层加跨线程等待（带超时），工程量中等。
+12-11 21:51 复测（版本含 `AcceptWithPin("")`）：
+
+```
+21:51:54.742 CustomPairing PairingRequested kind=ProvidePin(4) pin=""
+21:51:54.743 CustomPairing AcceptWithPin failed error=The parameter is incorrect. (0x80070057)
+21:51:54.744 CustomPairing result status=RejectedByHandler(17)
+```
+
+`AcceptWithPin` 拒绝空字符串（`E_INVALIDARG`）。此前 `Accept()` 会阻塞 9 秒后 `Failed(19)`，现在 1ms 就 `RejectedByHandler(17)`——失败更快，但同样配对不成立。
+
+### 时序上的硬约束
+
+手机侧 `mConnectionEvents` 显示两种 WPS 模式的等待窗口都不够人工/自动输入 PIN：
+
+| 模式 | 手机侧耗时 | 结果 |
+|---|---|---|
+| `FAST` + `PBC` | ~5000ms | `GROUP_REMOVED` |
+| `FRESH` + `DISPLAY` | ~10000ms | `CANCEL` |
+
+即使 `dumpsys`/`uiautomator` 能读到 PIN，dump 一次就要 1–2 秒，5 秒窗口内不可靠。
+
+### 结论与后续方向
+
+Windows 作为 GO 时，这台手机的 WPS 握手在 PBC 与 PIN 两种模式下都失败；10S 只是靠 `REINVOKE` 复用了历史持久组才幸免。因此**唯一根治路径是成功完成一次配对以生成持久组**，可选做法：
+
+1. **配对助手模式**（推荐）：起 GO 且不注册 CustomPairing，交给 Windows 系统配对，由系统显示 PIN，用户在手机上输入。需要新增命令与较完整验证。
+2. **PC 作为 CLIENT 连手机的 GO**：需重构发送侧角色，工程量大。
+3. 保持现状：每次回退 V1 热点（当前行为）。
 
 ## 修复清单索引
 
