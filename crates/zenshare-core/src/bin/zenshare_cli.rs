@@ -875,23 +875,31 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
     install_pairing_pin_provider(pin.as_deref(), pin_timeout_secs)?;
 
     println!("启动 Wi-Fi Direct 组主（配对助手模式，最长 {secs} 秒）…");
-    let ap = WinRtWifiDirectAp::start_with_mode("", "", WfdStartMode::P2pMacAutoGo)
+    // LegacyCustom (not P2pMacAutoGo): an autonomous GO with an empty SSID advertises
+    // no joinable group, so the phone's "WLAN 直连" list stays empty and manual
+    // pairing is impossible. LegacyCustom publishes a real group SSID + PSK that the
+    // phone can join, which is what creates the persistent group.
+    let ap = WinRtWifiDirectAp::start_with_mode("", "", WfdStartMode::LegacyCustom)
         .await
         .context("启动 Wi-Fi Direct 组主失败")?;
 
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".to_owned());
     let adapter = query_wifi_direct_adapter();
+    let (group_ssid, group_psk) = ap.active_credentials();
     println!();
     println!("本机 Wi-Fi Direct 名称：{hostname}");
     if let Some(mac) = adapter.p2p_device_mac {
         println!("本机 P2P 设备 MAC：{mac}");
     }
+    println!("直连组名（SSID）：{group_ssid}");
+    println!("直连组密码：{group_psk}");
     println!();
     println!("请在手机上操作：");
     println!("  1. 设置 → WLAN → WLAN 直连（部分机型叫「Wi-Fi 直连」）");
-    println!("  2. 找到 {hostname} 并连接，或直接在 ZenShare 里发一次文件让手机发起连接");
-    println!("  3. 若手机显示 PIN：在本终端输入该 PIN（也可用 --pin 提前给出）");
-    println!("  4. 若终端打印了 PIN：请在手机上输入它");
+    println!("  2. 找到「{group_ssid}」或「{hostname}」，点连接");
+    println!("  3. 若提示输入密码，输入上面的「直连组密码」");
+    println!("  4. 若手机显示 PIN：在本终端输入该 PIN（也可用 --pin 提前给出）");
+    println!("  5. 若终端打印了 PIN：请在手机上输入它");
     println!();
     println!("注意：经典 Windows 程序不会弹出系统 PIN 窗口，PIN 只在本终端交互。");
     println!();
