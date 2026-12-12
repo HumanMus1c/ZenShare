@@ -63,32 +63,53 @@ pub const fn build_brand_service_data(random_prefix: [u8; 6]) -> [u8; 6] {
     random_prefix
 }
 
-/// Build the 27-byte `0xFFFF` MTA scan-response payload carrying sender ID, truncated UTF-8 name, and 5GHz flag.
+/// Length of the `0xFFFF` scan-response payload we advertise.
+///
+/// The protocol describes 27 bytes, but a single BLE advertising packet is capped at
+/// 31 bytes and we also need `Flags` (3) plus the 16-bit service-data header (4):
+/// `3 + 4 + 27 = 34 > 31`, so WinRT answers `StartedWithoutAllAdvertisementData` and
+/// silently drops the whole section — which is exactly why the phone listed this PC as
+/// an unnamed device. 24 bytes is the largest payload that still fits
+/// (`3 + 4 + 24 = 31`).
+pub const SCAN_RESPONSE_LEN: usize = 24;
+
+/// Offset of the UTF-8 name inside the scan-response payload (sender id occupies 8..10).
+const SCAN_RESPONSE_NAME_START: usize = 10;
+/// Max name bytes: everything up to the flags byte at `len - 1`.
+const SCAN_RESPONSE_NAME_MAX: usize = SCAN_RESPONSE_LEN - SCAN_RESPONSE_NAME_START - 1;
+
+/// Build the `0xFFFF` MTA scan-response payload carrying sender ID, truncated UTF-8
+/// name, and the 5GHz flag in the final byte.
+///
+/// Layout is kept compatible with the 27-byte form: `[0..8]` reserved, `[8..10]`
+/// sender id (BE), `[10..len-1]` UTF-8 name, `[len-1]` flags.
 #[must_use]
 pub fn build_scan_response_data(
     sender_id: u16,
     device_name: &str,
     supports_5ghz: bool,
-) -> [u8; 27] {
-    let mut out = [0u8; 27];
+) -> [u8; SCAN_RESPONSE_LEN] {
+    let mut out = [0u8; SCAN_RESPONSE_LEN];
     let id_bytes = sender_id.to_be_bytes();
     out[8] = id_bytes[0];
     out[9] = id_bytes[1];
 
     let trimmed = device_name.trim();
     let name_bytes = trimmed.as_bytes();
-    if name_bytes.len() <= 16 {
-        out[10..10 + name_bytes.len()].copy_from_slice(name_bytes);
+    if name_bytes.len() <= SCAN_RESPONSE_NAME_MAX {
+        out[SCAN_RESPONSE_NAME_START..SCAN_RESPONSE_NAME_START + name_bytes.len()]
+            .copy_from_slice(name_bytes);
     } else {
-        let mut end = 15;
+        let mut end = SCAN_RESPONSE_NAME_MAX - 1;
         while end > 0 && !trimmed.is_char_boundary(end) {
             end -= 1;
         }
-        out[10..10 + end].copy_from_slice(&name_bytes[..end]);
-        out[10 + end] = b'\t';
+        out[SCAN_RESPONSE_NAME_START..SCAN_RESPONSE_NAME_START + end]
+            .copy_from_slice(&name_bytes[..end]);
+        out[SCAN_RESPONSE_NAME_START + end] = b'\t';
     }
 
-    out[26] = u8::from(supports_5ghz);
+    out[SCAN_RESPONSE_LEN - 1] = u8::from(supports_5ghz);
     out
 }
 
@@ -148,20 +169,24 @@ pub fn parse_brand_service_data(uuid16: u16, payload: &[u8]) -> Option<BrandAdvI
 
 /// Parse the 27-byte `0xFFFF` scan response payload.
 ///
-/// Layout:
+/// Layout (both 24- and 27-byte forms):
 /// - `[0..8]`: padding / reserved
 /// - `[8..10]`: 2-byte big-endian `sender_id` formatted as `%04x`
-/// - `[10..26]`: UTF-8 device name (NUL-padded; trailing `\t` indicates truncation → `"…"`)
-/// - `[26]`: flags (`bit 0` = supports 5GHz)
+/// - `[10..len-1]`: UTF-8 device name (NUL-padded; trailing `\t` indicates truncation → `"…"`)
+/// - `[len-1]`: flags (`bit 0` = supports 5GHz)
 #[must_use]
 pub fn parse_scan_response_data(payload: &[u8]) -> Option<ScanResponseInfo> {
-    if payload.len() < 27 {
+    // Accept both the original 27-byte layout and the 24-byte one we now advertise
+    // (27 does not fit in a single advertising packet). Flags always live in the
+    // last byte, so one rule covers both.
+    if payload.len() < SCAN_RESPONSE_LEN || payload.len() < 11 {
         return None;
     }
     let sender_raw = u16::from_be_bytes([payload[8], payload[9]]);
     let sender_id = format!("{sender_raw:04x}");
 
-    let raw_name = &payload[10..26];
+    let flag_index = payload.len() - 1;
+    let raw_name = &payload[10..flag_index];
     let nul_pos = raw_name
         .iter()
         .position(|&b| b == 0)
@@ -179,7 +204,7 @@ pub fn parse_scan_response_data(payload: &[u8]) -> Option<ScanResponseInfo> {
         name
     };
 
-    let flags = payload[26];
+    let flags = payload[flag_index];
     Some(ScanResponseInfo {
         sender_id,
         name: display_name,
