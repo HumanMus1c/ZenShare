@@ -669,6 +669,17 @@ ssh HOST 'adb -s SERIAL shell am start -n com.android.settings/.Settings\$WifiP2
 
 结论：**每台新手机、每条新链路只需手动配对一次，且这一次不需要 PIN；之后永久静默。** 不要再用"输 PIN"的思路去排查该类失败。
 
+#### 配对助手默认模式（2026-12-13 00:55）
+
+`zenshare-cli pair` 的默认模式已改为 **`P2pMacAutoGo`**，因为配对是它唯一的用途，而只有该模式能在手机真正的「WLAN 直连」页里被发现。需要"可加入的普通 AP"（例如给只认普通 Wi-Fi 的对端）时，用 `ZENSHARE_WFD_MODE=legacy-custom` 显式取回旧行为。
+
+同时清空了 `C:\Users\SilverT1ger\.config\zenshare\devices.toml` 中已记忆的 3 台设备（Mi 10S / Xiaomi 15 Pro / OPPO R15），以验证"全新状态"下的发现 → 配对 → 记忆 → 发送全流程。备份位置：
+
+- 远端：`C:\Users\SilverT1ger\.config\zenshare\devices.toml.bak-20261213`（3 个 `[[devices]]` 段完整）
+- 本地：`dist/remote-state/devices.toml.bak-20261213-0052`
+
+注意：清空只删电脑侧记忆，**手机侧的持久组不受影响**，因此重新连接时应能直接 `REINVOKE`，无需再次配对。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
