@@ -279,7 +279,8 @@ fn guided_pairing_answer(
             Some(p) if !p.is_empty() => GuidedPairingAnswer::AcceptWithPin(p.to_owned()),
             _ => {
                 let prompt = PairingPrompt {
-                    message: "请输入手机屏幕上显示的 WPS PIN（4–8 位数字）：".to_owned(),
+                    message: "ZenShare 配对助手：请输入手机屏幕上显示的 WPS PIN（4–8 位数字）："
+                        .to_owned(),
                     needs_pin: true,
                 };
                 match provider(&prompt) {

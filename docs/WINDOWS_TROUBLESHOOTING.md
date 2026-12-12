@@ -423,6 +423,27 @@ WiFiDirectDevice::FromIdAsync failed
 - 要验证 §12，必须先运行 `zenshare-cli pair --secs 180` 完成一次性配对，再通过 `scripts/verify_p2p_persistent.sh snapshot` 确认手机持久组从 `<none>|0` 变为 `DIRECT-*|1`。
 - 在当前 Windows WinRT 约束下，未配对手机的首次发送仍会回退 V1 热点；这不是“记住设备”能绕过的状态。
 
+## 13. 发送时控制台 PIN 提示（不再 1ms 回退热点）
+
+### 现象
+
+§12.1 的两次复测显示：普通发送遇到 `ProvidePin pin=""` 时直接 `AcceptWithPin("")` → `0x80070057` → status 17 → 回退 V1 热点。`zenshare-cli pair` 虽然能引导配对，但用户不会在每次发送前手动运行它，所以实际体验没变。
+
+### 修复
+
+- `zenshare-transport::pairing_console`：按需 `AllocConsole()`，打开 `CONIN$` / `CONOUT$`，安装全局 PIN provider。`ZenShare.exe` 启动时安装（mock 模式除外）。
+- 发送过程中若 WinRT 报 `ProvidePin`：
+  - 弹出控制台窗口并显示 `ZenShare 配对助手：请输入手机屏幕上显示的 WPS PIN…`；
+  - 后台发送暂停等待，最多 12 秒；输入 4–8 位数字后 `AcceptWithPin(pin)`；
+  - `DisplayPin` / `ConfirmPinMatch` 只打印 PIN，不等待输入。
+- 小米路径 WSS 连接超时从 15 秒放宽到 30 秒，给控制台弹出 + 用户读 PIN + 输入留时间；超时仍未配对才回退 V1 热点。
+- `zenshare-cli pair` 保留，用于不经过文件发送的显式一次性配对。
+
+### 限制
+
+- 如果手机侧根本不显示 PIN（MiShare 某些版本只走 PBC），控制台提示也无 PIN 可输，仍会超时回退；此时需要手机「WLAN 直连」里手动配对一次。
+- 控制台输入窗口由 GUI 进程按需创建，首次弹出可能有约 1 秒延迟。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -434,5 +455,6 @@ WiFiDirectDevice::FromIdAsync failed
 | （本次） | 配对 kinds 移除 ProvidePin，转向 PBC | §8 |
 | `ef2037a` | ProvidePin 改为 AcceptWithPin（空 PIN 仍失败） | §11 |
 | （本次） | `zenshare-cli pair` 自绘 PIN 配对助手 | §12 |
+| （本次） | 发送时控制台 PIN 提示 + 30s 回退窗口 | §13 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |

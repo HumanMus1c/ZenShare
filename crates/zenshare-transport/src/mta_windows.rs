@@ -294,7 +294,9 @@ const XIAOMI_WARMUP_WAIT: Duration = Duration::from_millis(9900);
 const XIAOMI_WARMUP_POLL_TIMEOUT: Duration = Duration::from_millis(4500);
 const XIAOMI_WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const STAGE2_GATT_GRACE: Duration = Duration::from_millis(60);
-const XIAOMI_MTA_FALLBACK_WS_TIMEOUT: Duration = Duration::from_secs(15);
+/// Long enough for the guided PIN console to appear (~10s after P2pInfo) and for
+/// the user to type the 8-digit PIN before falling back to the V1 hotspot.
+const XIAOMI_MTA_FALLBACK_WS_TIMEOUT: Duration = Duration::from_secs(30);
 const MTA_BLE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 static XIAOMI_P2P_WARM_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
