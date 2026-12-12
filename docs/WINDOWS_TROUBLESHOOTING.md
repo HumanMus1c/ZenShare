@@ -560,6 +560,43 @@ WiFiDirectDevice::FromIdAsync failed
 - 新增 `PAIRING_IN_PROGRESS` 原子标志：同一时刻只允许一个配对会话，重复的 ConnectionRequested 只记日志并跳过。
 - 回归测试 `display_pin_ceremony_is_isolated_from_provide_pin` 保留（仍验证 kinds 隔离语义）。
 
+### 13.8 结论（2026-12-13 00:05）：该机型不走标准 WPS PIN，配对路径已穷尽
+
+最后一轮（互斥生效、无重复会话）仍然失败：
+
+```text
+15:58:40.93  PairingRequested kind=DevicePairingKinds(4) pin=""   # ProvidePin
+15:58:51.46  PIN collected（用户 10 秒内输入）
+15:58:51.46  AcceptWithPin 提交成功
+16:00:51.48  CustomPairing result status=19                        # 120 秒后
+16:01:26     WSS 超时 → V1 ap_mishare_*
+```
+
+把所有已实测的 ceremony 放在一起：
+
+| 尝试 | 结果 | 章节 |
+|---|---|---|
+| `Accept()`（空 PIN 直接确认） | `status=17` | §5 |
+| `AcceptWithPin("")` | `0x80070057` | §12.1 |
+| `AcceptWithPin(手机显示的 PIN)` | 120s 后 `status=19`（3 次） | §13.4/13.5/13.8 |
+| `DisplayPin`（Windows 生成 PIN） | `status=16` RequiredHandlerNotRegistered | §13.7 |
+| 手机「WLAN 直连」手动配对 | 手机 `discoverPeers` 看不到 Windows GO | §13.6 |
+
+判定：**Xiaomi 15 Pro 的 MiShare 不实现 WinRT 可用的 WPS PIN 验证**，四个方向全部走死，不是实现缺陷能修的。Mi 10S 之所以能静默发送，是因为它早已存在持久组（`DIRECT-WIHUMANMUSICmsGI`），Windows 侧只用 `REINVOKE`，根本不触发配对；15 Pro 缺的正是这个"第一次"。
+
+当前已知代价：每次向 15 Pro 发送要空等 165 秒（`XIAOMI_MTA_FALLBACK_WS_TIMEOUT`）才回退 V1 热点。
+
+### 13.9 下一步方向：PC 作为 client 加入手机 GO（未实现）
+
+要真正做到"不切手机主 Wi-Fi"，需要换角色，而不是继续调 PIN：
+
+1. **PC 作为 P2P client、手机作为 GO**：由手机建组并显示常见 PIN（手机作为 registrar 是标准角色），Windows 以 enrollee 身份 `WiFiDirectDevice::FromIdAsync` + `PairWithProtectionLevelAndSettingsAsync` 连过去。当前代码只做 Autonomous GO，方向固定为手机连 PC，这是死结的结构性原因。
+2. 需要先解决"如何触发手机建组"：MiShare 目前只在收到 0x038F BLE 请求后才建组，可能要复用它作为触发源，而不是让用户在手机 UI 里操作（手机 UI 发现不了 Windows）。
+3. **前置验证（必须先做，避免又一轮盲改）**：在手机侧确认是否存在可编程的"建组并等待 client"入口（`WifiP2pManager.createGroup` 或 MIUI 私有 API）。没有这个入口，角色互换也无法发起。
+4. 备选：逆向 MiShare 的私有配对流程（clean-room 分析已有基础，见 `CLEAN_ROOM_MISHARE_ANALYSIS.md`），确认它是否使用非标准 WPS 或纯 BLE 交换密钥。
+
+**在方向 1 或 4 验证通过前，不要继续在 `ProvidePin` / `DisplayPin` 上投入时间。**
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -577,5 +614,6 @@ WiFiDirectDevice::FromIdAsync failed
 | （本次） | 判定 ProvidePin 方向与 15 Pro 相反，改走手动配对 | §13.5 |
 | （本次） | 手动配对不可行（手机发现不了 Windows），改试 DisplayPin | §13.6 |
 | （本次） | DisplayPin 被拒(16)，改为串行化配对会话 | §13.7 |
+| （本次） | 判定该机型不走标准 WPS PIN，配对路径穷尽 | §13.8 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |
