@@ -535,7 +535,22 @@ WiFiDirectDevice::FromIdAsync failed
 - `handle_custom_pairing_requested` 里 `DisplayPin` 且 `pin` 非空时调用 `set_pairing_pin_display` 钩子，由 `pairing_console` 弹出「ZenShare 配对 PIN」窗口显示该数字；随后 `Accept()` 立即返回，让手机可以开始输入。
 - 回归测试 `display_pin_ceremony_is_isolated_from_provide_pin`。
 
-**同时确认的硬限制**：手机「WLAN 直连」的 `discoverPeers` 看不到 Windows 的 autonomous GO（已实测 `API_P2P_DISCOVER_PEERS toggleState=true` 但列表为空），所以手动配对在本机不可行；手机 MiShare 能连到 Windows 是因为它用 0x038F BLE 通道拿到 P2P MAC 后直连，不走 discover。
+**同时确认的硬限制**：手机「WLAN 直连」的 `discoverPeers` 看不到 Windows 的 autonomous GO，所以手动配对在本机不可行；手机 MiShare 能连到 Windows 是因为它用 0x038F BLE 通道拿到 P2P MAC 后直连，不走 discover。
+
+**入口坑（2026-12-13 00:22 更正）**：HyperOS 上有**两个** P2P 设置页，很容易开错——
+
+| Activity | action | 页面标题 | 用途 |
+|---|---|---|---|
+| `Settings$DualWifiP2pSettingsActivity` | `android.settings.DUAL_P2P.WIFI_SETTINGS` | **SLAVE WLAN 直连** | 小米的**副 WLAN（双路并发）** P2P 页，不是主 WLAN 直连，列表永远搜不到主连接的对端 |
+| `Settings$WifiP2pSettingsActivity` | 无公开 action | **WLAN 直连** | 标准 P2P 页，打开即自动「正在搜索...」 |
+
+`android.settings.WIFI_P2P_SETTINGS` 在 HyperOS 上不存在；想开标准页只能显式指定组件，且 `$` 必须转义（本地单引号 + `\$`，否则 Android shell 会把 `$WifiP2pSettingsActivity` 展开成空）：
+
+```bash
+ssh HOST 'adb -s SERIAL shell am start -n com.android.settings/.Settings\$WifiP2pSettingsActivity'
+```
+
+用**标准页**复测（GO 已 `is_go=true`、SSID `ap_zenshare_pair`、`disc=Intensive`，且 `API_P2P_DISCOVER_PEERS` 由 `com.android.settings` 触发）等待 30 秒以上，「对等设备」仍然为空。因此"手机发现不了 Windows"的结论成立，与是否开错页面无关。
 
 ### 13.7 23:49 DisplayPin 被证伪：方向从来没反，问题在会话互相打断
 
