@@ -680,6 +680,19 @@ ssh HOST 'adb -s SERIAL shell am start -n com.android.settings/.Settings\$WifiP2
 
 注意：清空只删电脑侧记忆，**手机侧的持久组不受影响**，因此重新连接时应能直接 `REINVOKE`，无需再次配对。
 
+#### 清空后三台设备从零验证（2026-12-13 01:02–01:11，全部通过）
+
+| 设备 | 策略 | `CustomPairing` | 结果 | 耗时 |
+|---|---|---|---|---|
+| Xiaomi 15 Pro | `mta-p2p-mac-concurrent` | `status=19` | `Transfer completed` id=1 | 37s |
+| Mi 10S | `mta-p2p-mac-concurrent` | `status=19` | `Transfer completed` id=2 | 31s |
+| OPPO R15 | `mta-p2p-mac-concurrent` | `status=0` | `Transfer completed` id=3 | 75s |
+
+- **PIN 弹窗 0 次，V1 热点回退 0 次**（全文无 `[PAIR]`、无 `ap_mishare`）。
+- `devices.toml` 自动重建，三台各记 `transfer_count=1`，`p2p_mac` 与清空前完全一致（`3e:b8:0b:53:ea:57` / `5e:f6:8f:ec:12:f2` / `36:10:d3:de:fa:10`）——说明电脑忘了设备后，能靠 BLE/发现通道重新取回 P2P MAC，**不需要重新配对**。
+- 手机侧 `numPersistentGroup=1`（15 Pro、OPPO 实测；Mi 10S 未接 USB 未取，此前已为 1）。
+- 三台的 `CustomPairing` 状态分别是 `19`、`19`、`0`（NotReady），**三种都成功**。再次证明：该状态值没有任何判据价值，唯一成功信号是 `Accepted Wi-Fi Direct P2P peer connection` + `Transfer completed`。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
