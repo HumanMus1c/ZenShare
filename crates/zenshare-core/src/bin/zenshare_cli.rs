@@ -885,14 +885,14 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
 
     println!("启动 Wi-Fi Direct 组主（配对助手模式，最长 {secs} 秒）…");
     // Mode is selectable because the two advertise differently:
-    // - LegacyCustom publishes a real group SSID + PSK, but its beacon carries no
-    //   P2P IE, so the phone's *P2P* scanner ignores it (measurably visible only to a
-    //   normal WLAN scan, 2.4G ch1 @ -24 dBm on 2026-12-13 00:30).
-    // - P2pMacAutoGo advertises as a true P2P device with no joinable SSID.
-    // `ZENSHARE_WFD_MODE=p2p-mac|legacy-custom` picks; default keeps the joinable
-    // group so the phone at least has something it can connect to.
+    // - P2pMacAutoGo advertises as a true P2P device (no joinable SSID). Only this
+    //   one shows up in the phone's *real* 「WLAN 直连」 page — verified 2026-12-13.
+    // - LegacyCustom publishes a group SSID + PSK, but its beacon carries no P2P IE,
+    //   so the phone's P2P scanner ignores it (only a normal WLAN scan sees it).
+    // Default is P2pMacAutoGo: pairing is the only reason to run this helper.
+    // `ZENSHARE_WFD_MODE=legacy-custom` falls back for peers that need a joinable AP.
     let mode = zenshare_transport::windows_wfd::wfd_start_mode_override_from_env()
-        .unwrap_or(WfdStartMode::LegacyCustom);
+        .unwrap_or(WfdStartMode::P2pMacAutoGo);
     let (ssid, psk) = match mode {
         WfdStartMode::LegacyCustom => (PAIR_GROUP_SSID, PAIR_GROUP_PSK),
         WfdStartMode::P2pMacAutoGo => ("", ""),
@@ -920,17 +920,25 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
     if let Some(mac) = adapter.p2p_device_mac {
         println!("本机 P2P 设备 MAC：{mac}");
     }
-    println!("直连组名（SSID）：{group_ssid}");
-    println!("直连组密码：{group_psk}");
+    if mode == WfdStartMode::LegacyCustom {
+        println!("直连组名（SSID）：{group_ssid}");
+        println!("直连组密码：{group_psk}");
+        println!();
+        println!("请在手机上操作：");
+        println!("  1. 设置 → WLAN → WLAN 直连（部分机型叫「Wi-Fi 直连」）");
+        println!("  2. 找到「{group_ssid}」或「{hostname}」，点连接");
+        println!("  3. 若提示输入密码，输入上面的「直连组密码」");
+    } else {
+        println!();
+        println!("请在手机上操作（这一步不需要 PIN）：");
+        println!("  1. 设置 → WLAN → WLAN 直连（部分机型叫「Wi-Fi 直连」）");
+        println!("  2. 等列表出现「{hostname}」，点它");
+        println!("  3. 状态会依次变成「可用 → 已邀请 → 已连接」，无需输入 PIN");
+        println!();
+        println!("注意：必须用「{hostname}」名字点连接，不要走「加入热点」邀请。");
+    }
     println!();
-    println!("请在手机上操作：");
-    println!("  1. 设置 → WLAN → WLAN 直连（部分机型叫「Wi-Fi 直连」）");
-    println!("  2. 找到「{group_ssid}」或「{hostname}」，点连接");
-    println!("  3. 若提示输入密码，输入上面的「直连组密码」");
-    println!("  4. 若手机显示 PIN：在本终端输入该 PIN（也可用 --pin 提前给出）");
-    println!("  5. 若终端打印了 PIN：请在手机上输入它");
-    println!();
-    println!("注意：经典 Windows 程序不会弹出系统 PIN 窗口，PIN 只在本终端交互。");
+    println!("本终端会打印配对事件；出现「Paired」即持久组已建立。");
     println!();
 
     let pair_status = ap.pair_status();
