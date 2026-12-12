@@ -434,10 +434,10 @@ WiFiDirectDevice::FromIdAsync failed
 - `zenshare-transport::pairing_console`（历史模块名）：通过 Windows PowerShell 的 `Microsoft.VisualBasic.Interaction.InputBox` 弹出**真正的可视化输入框**，标题为「ZenShare 配对助手」。`ZenShare.exe` 启动时安装 provider（mock 模式除外）。
 - 12-12 18:06 实测发现：控制台方案虽然日志里出现 `[PAIR]` 提示，但用户桌面看不到窗口，12 秒后超时；因此改成模态输入框，不再依赖 `AllocConsole` / `CONIN$`。
 - 发送过程中若 WinRT 报 `ProvidePin`：
-  - 弹出可视化输入框，提示输入手机屏幕上显示的 WPS PIN；
-  - 后台发送暂停等待，最多 20 秒；输入 4–8 位数字后 `AcceptWithPin(pin)`；
+  - 弹出可视化输入框，提示输入手机「配对请求」弹窗里的 8 位 WPS PIN；输完点「确定」，程序会等你；
+  - 后台发送暂停等待，最多 **150 秒**（12-12 21:10 实测 20 秒不够：用户还在输入，对话框就超时关掉，随后立刻判失败并开 V1 热点）；输入 4–8 位数字后 `AcceptWithPin(pin)`；
   - `DisplayPin` / `ConfirmPinMatch` 只在日志里打印 PIN，不等待输入。
-- 小米路径 WSS 连接超时从 15 秒放宽到 40 秒，给弹窗 + 用户读 PIN + 输入留时间；超时仍未配对才回退 V1 热点。
+- 小米路径 WSS 连接超时从 15 秒 → 40 秒 → **165 秒**，必须始终大于 PIN 对话框预算（150 秒），否则 WSS 先到期，会在用户还在输入时中止发送并弹出 V1「加入热点邀请」，两个窗口叠在一起。
 - `zenshare-cli pair` 保留，用于不经过文件发送的显式一次性配对。
 
 ### 限制
@@ -462,7 +462,7 @@ WiFiDirectDevice::FromIdAsync failed
 
 修复：
 
-- `pairing_console` provider 先轮询 `%LOCALAPPDATA%\ZenShare\wfd-pin.txt` 最多 5 秒，读到 10 秒内写入的 4–8 位 PIN 就立即 `AcceptWithPin`；没有才回退可视化输入框。
+- `pairing_console` provider 先轮询 `%LOCALAPPDATA%\ZenShare\wfd-pin.txt` 最多 2 秒（原先 5 秒，会白白推迟弹窗），读到 10 秒内写入的 4–8 位 PIN 就立即 `AcceptWithPin`；没有才回退可视化输入框。
 - 新脚本 `scripts/capture_xiaomi_pin.sh` 通过 HUMANMUSIC SSH + adb 轮询 15 Pro 的 `uiautomator` 界面，抓到 `text`/`content-desc` 中的 8 位 PIN 后写入上述文件。
 
 用法：先在电脑上启动脚本，再发送文件；脚本打印 `PIN 已注入` 后，配对回调应在 5 秒内拿到 PIN。
@@ -484,6 +484,27 @@ WiFiDirectDevice::FromIdAsync failed
 - `run_xiaomi_mta_with_transient_retry()`：遇到上述错误先等 4 秒让旧 P2P 组释放，再用**不使用旧预热 bundle** 的方式重试 MTA 一次；重试仍失败才走 V1。
 - 回归测试 `transient_ble_failure_retries_before_v1_fallback`。
 
+### 13.4 21:10 发送：PIN 还没输完就切 V1 —— 对话框预算只有 20 秒
+
+用户反馈“还没输入完配对 PIN 就开始 V1 AP 热点”。日志时间线完全对得上：
+
+- `13:09:13.935` `CustomPairing PairingRequested kind=DevicePairingKinds(4)`（= `ProvidePin`），`pin=Some("")` → PIN 只在手机屏幕，必须人工读入
+- `13:09:13.935` `[PAIR] ZenShare 配对助手：请输入…`（对话框弹出）
+- `13:09:33.984` `[PAIR] PIN dialog timed out or was cancelled` —— **正好 20.0 秒**
+- `13:09:33.986` `CustomPairing result status=17` → 配对失败
+- `13:09:34.031` `WiFiDirectDevice::FromIdAsync failed`
+- `13:09:54.929` V1 `ap_mishare_e898` 启动（手机随后弹「加入热点邀请」）
+
+即：不是“未失败就提前切”，而是**对话框自己的 20 秒预算先到期**，配对被判失败，V1 才启动。用户输入速度跟不上 20 秒，于是每次都中断。
+
+修复：
+
+- `pairing_console` 对话框预算 20s → **150s**（`install_pairing_dialog_provider` 调用处），并在超时日志里写明“这就是触发 V1 回退的原因”。
+- `XIAOMI_MTA_FALLBACK_WS_TIMEOUT` 40s → **165s**，必须严格大于对话框预算，保证回退时机由“对话框关闭”驱动，而不是 WSS 先到期。
+- 区分三种结果日志：`PIN collected` / `closed without a usable PIN`（取消或非 4–8 位）/ `hit its budget`（超时）。
+- 弹窗文案强调“输完点确定，程序会等你，期间不会切热点”。
+- 注意：`ProvidePin` 且 `pin=""` 时，`guided_pairing_answer` 必须走人工输入；手机不再提供可回显的 PIN。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -497,5 +518,6 @@ WiFiDirectDevice::FromIdAsync failed
 | （本次） | `zenshare-cli pair` 自绘 PIN 配对助手 | §12 |
 | （本次） | 发送时控制台 PIN 提示 + 30s 回退窗口 | §13 |
 | （本次） | 瞬态 BLE 失败先重试 MTA，避免提前切 V1 | §13.3 |
+| （本次） | PIN 对话框 20s→150s，WSS 40s→165s，不再打断输入 | §13.4 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |

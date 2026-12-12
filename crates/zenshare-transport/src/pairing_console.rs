@@ -18,7 +18,10 @@ use tracing::{info, warn};
 use crate::windows_wfd::{PairingPrompt, set_pairing_pin_provider};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const PIN_FILE_WAIT: Duration = Duration::from_secs(5);
+/// Head start given to the adb auto-capture helper before the dialog is shown.
+/// Kept short: it only covers the moment the helper writes the file, and every
+/// second here delays the visible prompt.
+const PIN_FILE_WAIT: Duration = Duration::from_secs(2);
 const PIN_FILE_MAX_AGE: Duration = Duration::from_secs(10);
 
 /// Normalize a WPS PIN typed by the user. Whitespace is ignored; WPS PINs are
@@ -107,13 +110,20 @@ fn collect_pin(prompt: &str, timeout: Duration) -> Option<String> {
     let _ = child.kill();
     let _ = child.wait();
 
-    if let Some(pin) = answer.and_then(|raw| normalize_wps_pin(&raw)) {
+    let Some(raw) = answer else {
+        warn!(
+            "[PAIR] PIN dialog hit its {timeout:?} budget with no input; this is what triggers the V1 hotspot fallback"
+        );
+        return None;
+    };
+
+    if let Some(pin) = normalize_wps_pin(&raw) {
         info!("[PAIR] PIN collected from visual dialog");
-        Some(pin)
-    } else {
-        info!("[PAIR] PIN dialog timed out or was cancelled");
-        None
+        return Some(pin);
     }
+    // `InputBox` returns an empty string when the user presses Cancel.
+    warn!("[PAIR] PIN dialog closed without a usable PIN (empty or not 4-8 digits)");
+    None
 }
 
 /// Install the visual PIN dialog provider used by `ZenShare.exe`.

@@ -294,9 +294,14 @@ const XIAOMI_WARMUP_WAIT: Duration = Duration::from_millis(9900);
 const XIAOMI_WARMUP_POLL_TIMEOUT: Duration = Duration::from_millis(4500);
 const XIAOMI_WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const STAGE2_GATT_GRACE: Duration = Duration::from_millis(60);
-/// Long enough for the guided PIN console to appear (~10s after P2pInfo) and for
-/// the user to type the 8-digit PIN before falling back to the V1 hotspot.
-const XIAOMI_MTA_FALLBACK_WS_TIMEOUT: Duration = Duration::from_secs(40);
+/// Hard ceiling for the whole Xiaomi P2P attempt before the V1 hotspot fallback.
+///
+/// Must stay **larger than the PIN dialog budget** (`pairing_console`, currently
+/// 150s) so the fallback is always driven by the dialog closing (timeout or
+/// cancel) rather than by this WSS deadline. When this was 40s the dialog was
+/// still on screen with the user mid-typing, yet the send already failed and the
+/// V1 `ap_mishare_*` invitation popped up on top of the pairing prompt.
+const XIAOMI_MTA_FALLBACK_WS_TIMEOUT: Duration = Duration::from_secs(165);
 const MTA_BLE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 static XIAOMI_P2P_WARM_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();

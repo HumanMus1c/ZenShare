@@ -279,7 +279,9 @@ fn guided_pairing_answer(
             Some(p) if !p.is_empty() => GuidedPairingAnswer::AcceptWithPin(p.to_owned()),
             _ => {
                 let prompt = PairingPrompt {
-                    message: "ZenShare 配对助手：请输入手机「配对请求」弹窗里的 WPS PIN（8 位数字）；不要填「加入热点邀请」里的热点密码："
+                    message: "ZenShare 配对助手：请输入手机「配对请求」弹窗里的 8 位 WPS PIN\
+                              （不要填「加入热点邀请」里的热点密码）。输完点「确定」，\
+                              程序会等你输入，期间不会切热点："
                         .to_owned(),
                     needs_pin: true,
                 };
@@ -330,7 +332,11 @@ fn handle_custom_pairing_requested(args: &DevicePairingRequestedEventArgs) {
             }
         }
         PairingAnswer::Reject => {
-            warn!(?kind, "[WIFI] Unhandled PairingKind in CustomPairing");
+            warn!(
+                ?kind,
+                "[WIFI] CustomPairing rejected: no PIN was supplied for this pairing kind \
+                 (dialog timed out/cancelled, or the kind needs no PIN); peer will see a pairing failure"
+            );
         }
     }
     if let Some(d) = deferral {
