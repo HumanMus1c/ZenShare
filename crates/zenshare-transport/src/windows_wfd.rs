@@ -9,8 +9,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::windows::process::CommandExt as _;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -236,6 +237,13 @@ pub fn set_pairing_pin_provider(provider: PairingPinProvider) {
 fn pairing_pin_provider() -> Option<&'static PairingPinProvider> {
     PAIRING_PIN_PROVIDER.get()
 }
+
+/// Guards against overlapping custom-pairing sessions for the same peer.
+///
+/// Android re-sends its P2P connection request while our first pairing is still
+/// pending; a second `PairWithProtectionLevelAndSettingsAsync` in that window
+/// fails with `Failed(19)` almost instantly and tears down the live session.
+static PAIRING_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// Hook used to surface a Windows-generated PIN that the user must type on the phone.
 ///
@@ -482,6 +490,14 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation, pair_status: &PairStatus
 }
 
 /// Windows-generated PIN: we display it, the user types it on the phone.
+///
+/// Kept for peers that actually negotiate `DisplayPin`. On the Xiaomi 15 Pro this
+/// is dead: the peer returns `RequiredHandlerNotRegistered(16)` because it only
+/// requests `ProvidePin` (measured 2026-12-12 23:49).
+#[expect(
+    dead_code,
+    reason = "Xiaomi 15 Pro answers RequiredHandlerNotRegistered(16); kept for peers that negotiate DisplayPin"
+)]
 fn pair_p2p_device_display_pin(dev_info: &DeviceInformation, pair_status: &PairStatus) -> bool {
     pair_p2p_device_with_kinds(
         dev_info,
@@ -579,19 +595,23 @@ fn handle_incoming_connection_request(
             }
         }
     } else if !legacy_enabled {
-        // Windows-generated PIN first: the user types our PIN on the phone, so
-        // neither side is left waiting for a PIN the other never produced. The
-        // old `ProvidePin` flow is only retried when DisplayPin is rejected
-        // immediately (unsupported ceremony), never after a long stall — that
-        // would stack two prompts and blow the send deadline.
-        let started = Instant::now();
-        if pair_p2p_device_display_pin(dev_info, pair_status) {
-            pair_status.record(format!("{dev_name}: Paired (DisplayPin)"));
-        } else if started.elapsed() < Duration::from_secs(5) {
-            warn!("[WIFI] DisplayPin rejected immediately; falling back to the ProvidePin flow");
-            let _ = pair_p2p_device_custom(dev_info, pair_status);
+        // One pairing session at a time. The phone re-issues its connection request
+        // while the first attempt is still pending; starting a second
+        // `PairWithProtectionLevelAndSettingsAsync` in that window returns
+        // `Failed(19)` in ~1 ms (measured 2026-12-12 23:49), which aborts the very
+        // session the user is typing a PIN into.
+        //
+        // `DisplayPin` (`DevicePairingKinds(2)`) was also tried here and is dead:
+        // the peer answers `RequiredHandlerNotRegistered(16)` in 145 ms, proving it
+        // only ever asks for `ProvidePin` — i.e. the PIN direction was never reversed.
+        if PAIRING_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+            info!(
+                device_name = %dev_name,
+                "[WIFI] Pairing already in progress; ignoring duplicate connection request"
+            );
         } else {
-            warn!("[WIFI] DisplayPin ceremony did not complete; peer never entered the PIN");
+            let _ = pair_p2p_device_custom(dev_info, pair_status);
+            PAIRING_IN_PROGRESS.store(false, Ordering::SeqCst);
         }
     }
 
