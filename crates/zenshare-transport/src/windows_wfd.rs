@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::windows::process::CommandExt as _;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -382,7 +382,18 @@ fn handle_custom_pairing_requested(args: &DevicePairingRequestedEventArgs) {
     }
 }
 
-fn pair_p2p_device_custom(dev_info: &DeviceInformation, pair_status: &PairStatus) -> bool {
+/// Pair with an explicit ceremony and config-method preference.
+///
+/// The ceremony is not fixed: `ProvidePin` (Windows asks the user for the PIN
+/// shown on the phone) never completed on the Xiaomi 15 Pro, while `DisplayPin`
+/// (Windows generates the PIN and the user types it on the phone) had never been
+/// attempted. Isolating both makes the difference measurable instead of guessed.
+fn pair_p2p_device_with_kinds(
+    dev_info: &DeviceInformation,
+    pair_status: &PairStatus,
+    kinds: DevicePairingKinds,
+    methods: &[WiFiDirectConfigurationMethod],
+) -> bool {
     let peer_name = dev_info
         .Name()
         .map_or_else(|_| "<unknown>".to_owned(), |s| s.to_string_lossy());
@@ -404,12 +415,10 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation, pair_status: &PairStatus
     if let Err(err) = params.SetPreferredPairingProcedure(WiFiDirectPairingProcedure::Invitation) {
         warn!(error = %err, "[WIFI] SetPreferredPairingProcedure(Invitation) failed");
     }
-    if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
-        // Preference order (not the advertisement) decides WPS negotiation. Listing
-        // PushButton first steers the peer to PBC/Just Works; the other methods stay
-        // available as fallback so a PIN-only peer is not rejected outright.
-        for &method in SUPPORTED_CONFIG_METHODS {
-            if let Err(err) = methods.Append(method) {
+    if let Ok(methods_slot) = params.PreferenceOrderedConfigurationMethods() {
+        // Preference order (not the advertisement) decides WPS negotiation.
+        for &method in methods {
+            if let Err(err) = methods_slot.Append(method) {
                 warn!(?method, error = %err, "[WIFI] Failed to append PreferenceOrderedConfigurationMethod");
             }
         }
@@ -425,9 +434,10 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation, pair_status: &PairStatus
         ))
         .ok();
 
+    info!(?kinds, "[WIFI] CustomPairing starting");
     let paired = match custom
         .PairWithProtectionLevelAndSettingsAsync(
-            PAIRING_KINDS,
+            kinds,
             DevicePairingProtectionLevel::Default,
             &params,
         )
@@ -435,7 +445,7 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation, pair_status: &PairStatus
     {
         Ok(res) => {
             let status = res.Status().ok();
-            info!(?status, "[WIFI] CustomPairing result");
+            info!(?status, ?kinds, "[WIFI] CustomPairing result");
             let ok = matches!(
                 status,
                 Some(DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired)
@@ -450,7 +460,7 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation, pair_status: &PairStatus
             ok
         }
         Err(err) => {
-            warn!(error = %err, "[WIFI] CustomPairing PairWithProtectionLevelAndSettingsAsync failed");
+            warn!(error = %err, ?kinds, "[WIFI] CustomPairing PairWithProtectionLevelAndSettingsAsync failed");
             pair_status.record(format!("{peer_name}: pairing failed ({err})"));
             false
         }
@@ -459,6 +469,26 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation, pair_status: &PairStatus
         let _ = custom.RemovePairingRequested(tok);
     }
     paired
+}
+
+/// Legacy flow: accept every ceremony and let WinRT pick, steering WPS to PBC.
+fn pair_p2p_device_custom(dev_info: &DeviceInformation, pair_status: &PairStatus) -> bool {
+    pair_p2p_device_with_kinds(
+        dev_info,
+        pair_status,
+        PAIRING_KINDS,
+        SUPPORTED_CONFIG_METHODS,
+    )
+}
+
+/// Windows-generated PIN: we display it, the user types it on the phone.
+fn pair_p2p_device_display_pin(dev_info: &DeviceInformation, pair_status: &PairStatus) -> bool {
+    pair_p2p_device_with_kinds(
+        dev_info,
+        pair_status,
+        DevicePairingKinds(DevicePairingKinds::DisplayPin.0),
+        &[WiFiDirectConfigurationMethod::DisplayPin],
+    )
 }
 
 /// Pairing events observed by a guided pairing session.
@@ -549,7 +579,20 @@ fn handle_incoming_connection_request(
             }
         }
     } else if !legacy_enabled {
-        let _ = pair_p2p_device_custom(dev_info, pair_status);
+        // Windows-generated PIN first: the user types our PIN on the phone, so
+        // neither side is left waiting for a PIN the other never produced. The
+        // old `ProvidePin` flow is only retried when DisplayPin is rejected
+        // immediately (unsupported ceremony), never after a long stall — that
+        // would stack two prompts and blow the send deadline.
+        let started = Instant::now();
+        if pair_p2p_device_display_pin(dev_info, pair_status) {
+            pair_status.record(format!("{dev_name}: Paired (DisplayPin)"));
+        } else if started.elapsed() < Duration::from_secs(5) {
+            warn!("[WIFI] DisplayPin rejected immediately; falling back to the ProvidePin flow");
+            let _ = pair_p2p_device_custom(dev_info, pair_status);
+        } else {
+            warn!("[WIFI] DisplayPin ceremony did not complete; peer never entered the PIN");
+        }
     }
 
     if let Err(err) = open_and_record_wfd_device(dev_id, peers_clone) {
@@ -1962,6 +2005,17 @@ mod tests {
         assert!(PAIRING_KINDS.contains(DevicePairingKinds::DisplayPin));
         assert!(PAIRING_KINDS.contains(DevicePairingKinds::ProvidePin));
         assert!(PAIRING_KINDS.contains(DevicePairingKinds::ConfirmPinMatch));
+    }
+
+    #[test]
+    fn display_pin_ceremony_is_isolated_from_provide_pin() {
+        // The DisplayPin attempt must negotiate *only* the Windows-generated PIN,
+        // otherwise WinRT silently picks ProvidePin again and the phone is left
+        // waiting for a PIN we never display (the 2026-12-12 stall).
+        let display_only = DevicePairingKinds(DevicePairingKinds::DisplayPin.0);
+        assert!(display_only.contains(DevicePairingKinds::DisplayPin));
+        assert!(!display_only.contains(DevicePairingKinds::ProvidePin));
+        assert!(!display_only.contains(DevicePairingKinds::ConfirmOnly));
     }
 
     #[test]
