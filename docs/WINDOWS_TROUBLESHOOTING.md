@@ -505,6 +505,24 @@ WiFiDirectDevice::FromIdAsync failed
 - 弹窗文案强调“输完点确定，程序会等你，期间不会切热点”。
 - 注意：`ProvidePin` 且 `pin=""` 时，`guided_pairing_answer` 必须走人工输入；手机不再提供可回显的 PIN。
 
+### 13.5 23:08 发送：PIN 提交成功，但手机侧从未完成验证
+
+拉长对话框后仍然失败，但失败形态变了，说明问题不在输入时长：
+
+- `23:08:41.070` `CustomPairing PairingRequested kind=DevicePairingKinds(4)`（`ProvidePin`），`pin=Some("")`
+- `23:08:56.110` `PIN collected from visual dialog` —— 用户 15 秒内输入完成，`AcceptWithPin` 提交成功
+- `23:11:26.330` `WebSocket connect timed out with 0 TCP connections` —— 由 **165 秒总超时**兜底
+- `23:11:28` V1 `ap_mishare_*` 启动，`23:11:34` 传输完成
+
+关键差异：这一轮**完全没有 `CustomPairing result`**（上一轮是提交后 120 秒 `status=19`）。也就是说 WinRT 认为 PIN 已交给系统，但手机侧既不回成功也不回失败，配对僵在那里，直到我方超时。
+
+同一轮的两个附带发现：
+
+- 手机上「配对请求」框先出现，随后被一个「加入…」的邀请框盖到最前，用户因此看不到 PIN。这个邀请来自 **Wi‑Fi Direct 组建立邀请**，不是 V1 热点（V1 在 165 秒后才启动）。它盖住 PIN 框会直接导致用户无法读到 PIN。
+- `scripts/capture_xiaomi_pin.sh` 抓不到任何东西，根因不是匹配规则，而是 HyperOS(Android 17) 上 `uiautomator dump` 直接失败：`/sdcard/w.xml: No such file or directory`。`am start -a android.settings.WIFI_P2P_SETTINGS` 也不存在，需用 `-a android.settings.DUAL_P2P.WIFI_SETTINGS` 才能打开「WLAN 直连」。
+
+结论：这台 15 Pro 的 MiShare 走的是**手机侧显示 PIN + 手机侧等待确认**的 ceremony，与 WinRT 报的 `ProvidePin`（Windows 负责提供 PIN）方向相反，两端互等，PIN 验证不可能完成。自动配对这条路在该机型上无法走通，改为**手机端手动配对一次**建立持久组（Mi 10S 的 `DIRECT-WIHUMANMUSICmsGI` 即由此而来）。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -519,5 +537,6 @@ WiFiDirectDevice::FromIdAsync failed
 | （本次） | 发送时控制台 PIN 提示 + 30s 回退窗口 | §13 |
 | （本次） | 瞬态 BLE 失败先重试 MTA，避免提前切 V1 | §13.3 |
 | （本次） | PIN 对话框 20s→150s，WSS 40s→165s，不再打断输入 | §13.4 |
+| （本次） | 判定 ProvidePin 方向与 15 Pro 相反，改走手动配对 | §13.5 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |
