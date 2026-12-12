@@ -640,6 +640,35 @@ ssh HOST 'adb -s SERIAL shell am start -n com.android.settings/.Settings\$WifiP2
 
 **推论：此前所有 PIN 相关努力（§12–§13.7）都是在错误的前置条件下做无用功。** 真正缺的从不是 PIN，而是「手机侧主动邀请 + 正确的 P2P beacon」，PIN 压根不参与。
 
+#### 配对成功后的首次正常发送（00:38，已完全验证）
+
+```text
+16:38:47.297  [MTA] Reusing pre-warmed WFD AP + GATT session
+16:38:47.569  [WIFI] Handling Wi-Fi Direct P2P connection request
+16:38:47.570  [WIFI] CustomPairing starting kinds=(15)
+16:38:47.573  [WIFI] CustomPairing result status=19          # 3ms，已配对时同样会报
+16:38:47.644  [WIFI] Accepted Wi-Fi Direct P2P peer connection
+16:38:47.916  [WS] MTA TCP connection accepted remote=192.168.137.247
+16:38:52.661  [WIFI] WinRT Wi-Fi Direct Autonomous GO stopped
+16:38:57.810  [TRANSFER] Transfer completed
+```
+
+- 全程**没有 `[PAIR]` 弹窗**，没有 `ap_mishare_*`，传输走 `192.168.137.247` 的 P2P 直连网段；
+- 手机主网保持 `CMCC-6ECJ-5G` 不掉线；
+- `CustomPairing status=19` 在已配对场景依旧出现，**但完全不阻塞**——它只是"没有新配对要做"，连接由持久组直接建立。日志判读时应把 `Accepted Wi-Fi Direct P2P peer connection` 当作唯一成功信号，忽略 `status=19`。
+
+#### 「从未匹配过」时到底需不需要 PIN
+
+**不需要 PIN。** 首次配对靠的是 Android「WLAN 直连」里对端的那一次主动邀请（Invitation 流程），PIN 在该机型上从未参与，也从未成功过。但必须区分两种首次：
+
+| 场景 | 是否要 PIN | 是否需要手动操作手机 |
+|---|---|---|
+| 首次、手机在「WLAN 直连」里点 `HUMANMUSIC` | 否 | **是**，点一次 |
+| 首次、仅由 MiShare 自动发起（不碰手机） | — | 实测 `status=19` + `FromIdAsync` 失败，**建不起连接** |
+| 已落盘持久组后（任意次发送） | 否 | 否，全自动 `REINVOKE` |
+
+结论：**每台新手机、每条新链路只需手动配对一次，且这一次不需要 PIN；之后永久静默。** 不要再用"输 PIN"的思路去排查该类失败。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
