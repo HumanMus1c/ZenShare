@@ -537,6 +537,29 @@ WiFiDirectDevice::FromIdAsync failed
 
 **同时确认的硬限制**：手机「WLAN 直连」的 `discoverPeers` 看不到 Windows 的 autonomous GO（已实测 `API_P2P_DISCOVER_PEERS toggleState=true` 但列表为空），所以手动配对在本机不可行；手机 MiShare 能连到 Windows 是因为它用 0x038F BLE 通道拿到 P2P MAC 后直连，不走 discover。
 
+### 13.7 23:49 DisplayPin 被证伪：方向从来没反，问题在会话互相打断
+
+日志给出了干净的双向反证：
+
+```text
+23:49:27.075  CustomPairing starting kinds=DevicePairingKinds(2)     # 只 DisplayPin
+23:49:27.220  CustomPairing result status=16                          # 145ms
+23:49:27.221  DisplayPin rejected immediately; falling back
+23:49:27.222  CustomPairing starting kinds=DevicePairingKinds(15)    # 全 4 种
+23:49:27.223  CustomPairing result status=19                          # 1ms
+```
+
+- `status=16` 是 `RequiredHandlerNotRegistered`：我们只注册了 `DisplayPin` 处理器，而手机请求的是 `ProvidePin`。**这反证了 §13.5 的推测——PIN 方向并没有反，手机确实要 Windows 提供 PIN。**
+- 回退的 `ProvidePin` 会话在 **1 毫秒**内返回 `status=19`，因为设备此刻仍处于上一个（DisplayPin）配对会话中。也就是说：DisplayPin 尝试本身把紧随其后的正常会话弄坏了，用户这一轮连 PIN 弹窗都没看到。
+
+由此得到新的判断：过去"提交了 PIN 仍失败"，有一部分是被**重叠的配对会话**打断的——手机在上一次配对未结束时重发连接请求（日志里 23:49:27 与 23:49:38 各一轮），第二个 `PairWithProtectionLevelAndSettingsAsync` 立刻 `Failed(19)`，把用户正在输入的会话掀掉。
+
+修复：
+
+- 删除 DisplayPin 优先分支（`pair_p2p_device_display_pin` 仅保留为 `#[expect(dead_code)]`，供真正协商 DisplayPin 的机型复用）。
+- 新增 `PAIRING_IN_PROGRESS` 原子标志：同一时刻只允许一个配对会话，重复的 ConnectionRequested 只记日志并跳过。
+- 回归测试 `display_pin_ceremony_is_isolated_from_provide_pin` 保留（仍验证 kinds 隔离语义）。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -553,5 +576,6 @@ WiFiDirectDevice::FromIdAsync failed
 | （本次） | PIN 对话框 20s→150s，WSS 40s→165s，不再打断输入 | §13.4 |
 | （本次） | 判定 ProvidePin 方向与 15 Pro 相反，改走手动配对 | §13.5 |
 | （本次） | 手动配对不可行（手机发现不了 Windows），改试 DisplayPin | §13.6 |
+| （本次） | DisplayPin 被拒(16)，改为串行化配对会话 | §13.7 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |
