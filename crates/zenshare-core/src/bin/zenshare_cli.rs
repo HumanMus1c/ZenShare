@@ -865,7 +865,7 @@ fn install_pairing_pin_provider(pin: Option<&str>, pin_timeout_secs: u64) -> Res
 /// WinRT rejects an empty PSK (`Invalid password value`), so a real WPA2
 /// passphrase is required. The group only lives for the one-time pairing round.
 #[cfg(target_os = "windows")]
-const PAIR_GROUP_SSID: &str = "DIRECT-ZenShare";
+const PAIR_GROUP_SSID: &str = "ap_zenshare_pair";
 #[cfg(target_os = "windows")]
 const PAIR_GROUP_PSK: &str = "zenshare2026";
 
@@ -888,13 +888,29 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
     // no joinable group, so the phone's "WLAN 直连" list stays empty and manual
     // pairing is impossible. LegacyCustom publishes a real group SSID + PSK that the
     // phone can join, which is what creates the persistent group.
-    let ap = WinRtWifiDirectAp::start_with_mode(
+    let ap = match WinRtWifiDirectAp::start_with_mode(
         PAIR_GROUP_SSID,
         PAIR_GROUP_PSK,
         WfdStartMode::LegacyCustom,
     )
     .await
-    .context("启动 Wi-Fi Direct 组主失败")?;
+    {
+        Ok(ap) => ap,
+        Err(err) => {
+            // A just-torn-down group leaves the virtual adapter busy for a few
+            // seconds; WinRT then aborts the new advertisement. Same retry the
+            // send path performs.
+            println!("首次启动失败（{err}），等 4 秒重试一次…");
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            WinRtWifiDirectAp::start_with_mode(
+                PAIR_GROUP_SSID,
+                PAIR_GROUP_PSK,
+                WfdStartMode::LegacyCustom,
+            )
+            .await
+            .context("启动 Wi-Fi Direct 组主失败（重试后仍失败）")?
+        }
+    };
 
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".to_owned());
     let adapter = query_wifi_direct_adapter();
