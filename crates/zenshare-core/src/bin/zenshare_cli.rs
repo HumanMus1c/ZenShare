@@ -104,7 +104,7 @@ enum Commands {
         )]
         simulate_mock: bool,
     },
-    /// Start a Wi-Fi Direct group owner and finish one-time WPS pairing via Windows' UI
+    /// Start a Wi-Fi Direct group owner and finish one-time WPS pairing in this console
     Pair {
         #[arg(
             long,
