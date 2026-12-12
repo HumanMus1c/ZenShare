@@ -693,6 +693,43 @@ ssh HOST 'adb -s SERIAL shell am start -n com.android.settings/.Settings\$WifiP2
 - 手机侧 `numPersistentGroup=1`（15 Pro、OPPO 实测；Mi 10S 未接 USB 未取，此前已为 1）。
 - 三台的 `CustomPairing` 状态分别是 `19`、`19`、`0`（NotReady），**三种都成功**。再次证明：该状态值没有任何判据价值，唯一成功信号是 `Accepted Wi-Fi Direct P2P peer connection` + `Transfer completed`。
 
+### 13.11 手机端显示「未识别的设备」：Windows BLE API 限制，当前无解
+
+**现象**：手机「小米互传 / 发现设备」里，这台电脑显示为「未识别的设备」而不是电脑名。传输功能不受影响（§13.10 三台设备全部成功）。
+
+**根因（已实测，非推测）**
+
+名称由 `0xFFFF` 的 27 字节 service data 承载（`build_scan_response_data`：sender_id + UTF-8 名字 + 5GHz 标志）。WinRT 只允许通过 `GattServiceProvider.SetServiceData` 发这种数据，而：
+
+1. 单个广播包上限 31 字节；
+2. `SetServiceData` 总是以 **128 位 UUID 头（18 字节）** 发出，不是 16 位；
+3. 我们同时起了 4 个 provider：`9955`(GATT) + `3331`(MTA 发现，18) + `01FF`(品牌，24) + `FFFF`(名字，42)。
+
+合计约 87 字节，远超 31。日志实测（2026-12-13 02:18）：
+
+```text
+provider="00003331" -> Started(2)                     # 只有它能完整上线
+provider="0x01FF"   -> Aborted(3) / StartedWithoutAllData(4)
+provider="0xFFFF"   -> Aborted(3) / StartedWithoutAllData(4)
+```
+
+`StartedWithoutAllAdvertisementData` 意味着**广播启动了但数据被系统丢弃**，手机因此拿不到名字。
+
+**已排除的修法**
+
+| 尝试 | 结果 |
+|---|---|
+| 把名称块 27 → 24 字节（若按 16 位 UUID 头计算刚好塞满 31） | **无效**，`0xFFFF` 仍报 `Status(4)`——因为头部实际是 18 字节，压数据无意义 |
+| 改用 raw `BluetoothLEAdvertisementPublisher` 发 0x16 service data | **系统禁止**：官方文档明确把 `Service Data - 16-bit UUID (0x16)`、`0x20`、`0x21` 列为系统保留类型；该类也没有 scan response 相关属性 |
+| 拆分到 scan response | `GattServiceProvider` 不支持自定义 scan response 内容 |
+
+**结论**：在现有 Windows BLE API 下无法让手机读到电脑名。代码已回滚到协议原样的 27 字节（提交 `revert(mta): keep the 27-byte name block, shrinking it does not help`），避免留下偏离协议却无收益的版本。解析端已兼容 24/27 两种长度（flags 固定取最后字节），对端若是别的实现也不会断。
+
+**后续若要继续，只有两条非标准路径**：
+
+1. 逆向手机侧取名字的途径——确认它是否也会读 GATT characteristic（`00009955` 服务），若有，可在服务里增加一个可读的设备名字段；
+2. 抓一台「能正常显示名字」的设备（另一台 Windows PC 或安卓端）的 BLE 广播，看它的 `0xFFFF` 数据到底多长、用 16 位还是 128 位 UUID 头，据此再评估。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -712,5 +749,6 @@ ssh HOST 'adb -s SERIAL shell am start -n com.android.settings/.Settings\$WifiP2
 | （本次） | DisplayPin 被拒(16)，改为串行化配对会话 | §13.7 |
 | （本次） | 判定该机型不走标准 WPS PIN，配对路径穷尽 | §13.8 |
 | （本次） | **突破**：手机主动邀请 + P2pMacAutoGo，持久组落盘 | §13.10 |
+| （本次） | 「未识别设备」确认为 Windows BLE API 限制，已回滚 | §13.11 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |
