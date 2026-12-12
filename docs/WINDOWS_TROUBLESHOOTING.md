@@ -431,18 +431,19 @@ WiFiDirectDevice::FromIdAsync failed
 
 ### 修复
 
-- `zenshare-transport::pairing_console`：按需 `AllocConsole()`，打开 `CONIN$` / `CONOUT$`，安装全局 PIN provider。`ZenShare.exe` 启动时安装（mock 模式除外）。
+- `zenshare-transport::pairing_console`（历史模块名）：通过 Windows PowerShell 的 `Microsoft.VisualBasic.Interaction.InputBox` 弹出**真正的可视化输入框**，标题为「ZenShare 配对助手」。`ZenShare.exe` 启动时安装 provider（mock 模式除外）。
+- 12-12 18:06 实测发现：控制台方案虽然日志里出现 `[PAIR]` 提示，但用户桌面看不到窗口，12 秒后超时；因此改成模态输入框，不再依赖 `AllocConsole` / `CONIN$`。
 - 发送过程中若 WinRT 报 `ProvidePin`：
-  - 弹出控制台窗口并显示 `ZenShare 配对助手：请输入手机屏幕上显示的 WPS PIN…`；
-  - 后台发送暂停等待，最多 12 秒；输入 4–8 位数字后 `AcceptWithPin(pin)`；
-  - `DisplayPin` / `ConfirmPinMatch` 只打印 PIN，不等待输入。
-- 小米路径 WSS 连接超时从 15 秒放宽到 30 秒，给控制台弹出 + 用户读 PIN + 输入留时间；超时仍未配对才回退 V1 热点。
+  - 弹出可视化输入框，提示输入手机屏幕上显示的 WPS PIN；
+  - 后台发送暂停等待，最多 20 秒；输入 4–8 位数字后 `AcceptWithPin(pin)`；
+  - `DisplayPin` / `ConfirmPinMatch` 只在日志里打印 PIN，不等待输入。
+- 小米路径 WSS 连接超时从 15 秒放宽到 40 秒，给弹窗 + 用户读 PIN + 输入留时间；超时仍未配对才回退 V1 热点。
 - `zenshare-cli pair` 保留，用于不经过文件发送的显式一次性配对。
 
 ### 限制
 
 - 如果手机侧根本不显示 PIN（MiShare 某些版本只走 PBC），控制台提示也无 PIN 可输，仍会超时回退；此时需要手机「WLAN 直连」里手动配对一次。
-- 控制台输入窗口由 GUI 进程按需创建，首次弹出可能有约 1 秒延迟。
+- 输入框由 PowerShell 进程弹出，首次可能延迟约 1 秒；若系统禁用了 Windows PowerShell 或 Visual Basic 程序集，会退回日志提示并超时。
 
 ## 修复清单索引
 

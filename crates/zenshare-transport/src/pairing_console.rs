@@ -1,83 +1,21 @@
-//! Guided WPS PIN entry for the resident desktop app.
+//! Visual WPS PIN prompt for the resident desktop app.
 //!
-//! WinRT custom pairing on Windows cannot show the UWP consent UI from a classic
-//! desktop process. When a phone requests `ProvidePin`, ZenShare now allocates a
-//! console on demand and asks the user for the PIN shown on the phone, instead of
-//! silently rejecting and falling back to the V1 hotspot.
+//! The module keeps its historical name, but the prompt is now a real Windows
+//! dialog (`Microsoft.VisualBasic.Interaction.InputBox`) spawned through Windows
+//! PowerShell. WinRT custom pairing on a classic desktop process has no UWP
+//! consent UI, so ZenShare must own the PIN UI itself.
 
-#![expect(
-    unsafe_code,
-    reason = "Win32 AllocConsole creates a PIN entry console for GUI-initiated transfers"
-)]
-
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt as _;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use tracing::warn;
-use windows::Win32::System::Console::AllocConsole;
+use tracing::{info, warn};
 
 use crate::windows_wfd::{PairingPrompt, set_pairing_pin_provider};
 
-static PIN_RX: OnceLock<Mutex<mpsc::Receiver<String>>> = OnceLock::new();
-static CONSOLE_OUT: OnceLock<Option<Mutex<File>>> = OnceLock::new();
-
-fn ensure_console() {
-    // SAFETY: AllocConsole only attaches a console to this process and fails
-    // harmlessly when one already exists; no pointers or shared state are passed.
-    unsafe {
-        let _ = AllocConsole();
-    }
-}
-
-fn pin_receiver() -> &'static Mutex<mpsc::Receiver<String>> {
-    PIN_RX.get_or_init(|| {
-        ensure_console();
-        let (tx, rx) = mpsc::channel::<String>();
-        match File::open("CONIN$") {
-            Ok(conin) => {
-                std::thread::spawn(move || {
-                    for line in BufReader::new(conin).lines() {
-                        match line {
-                            Ok(line) => {
-                                if tx.send(line).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                });
-            }
-            Err(err) => warn!(error = %err, "[PAIR] Cannot open CONIN$ for PIN entry"),
-        }
-        Mutex::new(rx)
-    })
-}
-
-fn console_out() -> Option<&'static Mutex<File>> {
-    CONSOLE_OUT
-        .get_or_init(|| {
-            ensure_console();
-            OpenOptions::new()
-                .write(true)
-                .open("CONOUT$")
-                .ok()
-                .map(Mutex::new)
-        })
-        .as_ref()
-}
-
-fn print_prompt(message: &str) {
-    if let Some(out) = console_out()
-        && let Ok(mut out) = out.lock()
-    {
-        let _ = writeln!(out, "{message}");
-        let _ = out.flush();
-    }
-    tracing::info!("[PAIR] {message}");
-}
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Normalize a WPS PIN typed by the user. Whitespace is ignored; WPS PINs are
 /// 4–8 decimal digits.
@@ -90,27 +28,60 @@ fn normalize_wps_pin(raw: &str) -> Option<String> {
     }
 }
 
-/// Install the on-demand console PIN provider used by `ZenShare.exe`.
-pub fn install_console_pin_provider(timeout: Duration) {
+fn spawn_input_box(prompt: &str) -> std::io::Result<Child> {
+    // Single quotes in PowerShell are escaped by doubling them.
+    let escaped = prompt.replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; \
+         [Microsoft.VisualBasic.Interaction]::InputBox('{escaped}', 'ZenShare 配对助手')"
+    );
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .stdout(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+}
+
+/// Show a modal PIN input dialog and collect the answer, with a hard timeout.
+fn collect_pin(prompt: &str, timeout: Duration) -> Option<String> {
+    let mut child = match spawn_input_box(prompt) {
+        Ok(child) => child,
+        Err(err) => {
+            warn!(error = %err, "[PAIR] Cannot spawn PIN dialog");
+            return None;
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            if let Some(line) = BufReader::new(stdout).lines().map_while(Result::ok).next() {
+                let _ = tx.send(line);
+            }
+        });
+    }
+
+    let answer = rx.recv_timeout(timeout).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    if let Some(pin) = answer.and_then(|raw| normalize_wps_pin(&raw)) {
+        info!("[PAIR] PIN collected from visual dialog");
+        Some(pin)
+    } else {
+        info!("[PAIR] PIN dialog timed out or was cancelled");
+        None
+    }
+}
+
+/// Install the visual PIN dialog provider used by `ZenShare.exe`.
+pub fn install_pairing_dialog_provider(timeout: Duration) {
     set_pairing_pin_provider(Arc::new(move |prompt: &PairingPrompt| {
-        print_prompt(&prompt.message);
+        info!("[PAIR] {}", prompt.message);
         if !prompt.needs_pin {
             return None;
         }
-        let Ok(receiver) = pin_receiver().lock() else {
-            return None;
-        };
-        if let Ok(raw) = receiver.recv_timeout(timeout) {
-            if let Some(pin) = normalize_wps_pin(&raw) {
-                Some(pin)
-            } else {
-                print_prompt("PIN 无效，应为 4–8 位数字；请在手机上重试配对。");
-                None
-            }
-        } else {
-            print_prompt("等待 PIN 超时，本次回退热点；下次发送可重新开始配对。");
-            None
-        }
+        collect_pin(&prompt.message, timeout)
     }));
 }
 

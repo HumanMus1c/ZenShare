@@ -265,8 +265,8 @@ fn build_adapter(demo: bool) -> Arc<dyn ProtocolAdapter> {
         // A classic desktop process has no UWP consent UI. Install a PIN provider
         // so an unpaired Wi-Fi Direct peer pauses for console input instead of
         // immediately rejecting and forcing the V1 hotspot fallback.
-        zenshare_transport::pairing_console::install_console_pin_provider(
-            std::time::Duration::from_secs(12),
+        zenshare_transport::pairing_console::install_pairing_dialog_provider(
+            std::time::Duration::from_secs(20),
         );
         zenshare_transport::build_default_windows_adapter_with_lan_identity(
             zenshare_core::paths::lan_identity_path().ok(),
