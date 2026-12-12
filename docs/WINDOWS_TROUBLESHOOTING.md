@@ -405,6 +405,24 @@ zenshare-cli.exe pair --pin 12345678 --secs 180
 - 单元测试：引导式配对 PIN 收集/打印分流、空 PIN 拒绝、PIN 格式归一化、`PairStatus` 事件排空。
 - **真机待验证**：Xiaomi 15 Pro 配对后 `scripts/verify_p2p_persistent.sh snapshot` 应从 `<none>|0` 变为 `DIRECT-*|1`；随后发送应不再出现 `ap_mishare_*` 回退。若仍失败，需记录 `CustomPairing result status` 与手机 `mConnectionEvents` 的 WPS 模式。
 
+### 12.1 12-12 15:48 复测：普通发送仍未自动生成持久组
+
+日志 `dist/remote-logs-20261212/zenshare.log` 中两次发送（`07:48:51Z` / `07:50:05Z`，对应 `ap_mishare_94d7` 与 `ap_mishare_9e85`）显示：
+
+```
+CustomPairing PairingRequested kind=ProvidePin(4) pin=""
+CustomPairing AcceptWithPin failed error=0x80070057
+CustomPairing result status=17 (RejectedByHandler)
+WiFiDirectDevice::FromIdAsync failed
+→ mode=LegacyCustom ap_mishare_xxxx
+```
+
+两次都走普通发送的无人值守路径，**没有运行 `zenshare-cli pair`**，因此 §12 的控制台 PIN 流程从未被触发。结论：
+
+- 普通发送不会自行生成 Wi-Fi Direct 持久组，也不会因为 ZenShare 已记忆该设备就跳过首次配对。
+- 要验证 §12，必须先运行 `zenshare-cli pair --secs 180` 完成一次性配对，再通过 `scripts/verify_p2p_persistent.sh snapshot` 确认手机持久组从 `<none>|0` 变为 `DIRECT-*|1`。
+- 在当前 Windows WinRT 约束下，未配对手机的首次发送仍会回退 V1 热点；这不是“记住设备”能绕过的状态。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
