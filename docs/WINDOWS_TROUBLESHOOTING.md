@@ -456,6 +456,17 @@ WiFiDirectDevice::FromIdAsync failed
 
 后续改进：弹窗文案需明确写出这个区别，避免用户填错；在此之前先按“配对请求里的 PIN”重试。
 
+### 13.2 自动抓取 PIN：把提交时间压进手机 WPS 窗口
+
+19:20 真机日志显示：用户已输入配对请求的 PIN，`AcceptWithPin` 成功提交，但配对仍在约 2 分钟后 `status=19`。关键时间差是：配对请求 `11:20:29` → PIN 提交 `11:20:41`，**晚了 12 秒**；而该机 WPS/DISPLAY 窗口约 10 秒，手机侧很可能已先取消。
+
+修复：
+
+- `pairing_console` provider 先轮询 `%LOCALAPPDATA%\ZenShare\wfd-pin.txt` 最多 5 秒，读到 10 秒内写入的 4–8 位 PIN 就立即 `AcceptWithPin`；没有才回退可视化输入框。
+- 新脚本 `scripts/capture_xiaomi_pin.sh` 通过 HUMANMUSIC SSH + adb 轮询 15 Pro 的 `uiautomator` 界面，抓到 `text`/`content-desc` 中的 8 位 PIN 后写入上述文件。
+
+用法：先在电脑上启动脚本，再发送文件；脚本打印 `PIN 已注入` 后，配对回调应在 5 秒内拿到 PIN。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |

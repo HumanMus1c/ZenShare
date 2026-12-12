@@ -5,17 +5,21 @@
 //! PowerShell. WinRT custom pairing on a classic desktop process has no UWP
 //! consent UI, so ZenShare must own the PIN UI itself.
 
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt as _;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use tracing::{info, warn};
 
 use crate::windows_wfd::{PairingPrompt, set_pairing_pin_provider};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PIN_FILE_WAIT: Duration = Duration::from_secs(5);
+const PIN_FILE_MAX_AGE: Duration = Duration::from_secs(10);
 
 /// Normalize a WPS PIN typed by the user. Whitespace is ignored; WPS PINs are
 /// 4–8 decimal digits.
@@ -26,6 +30,44 @@ fn normalize_wps_pin(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn pin_file_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("ZenShare")
+        .join("wfd-pin.txt")
+}
+
+/// Read a fresh PIN written by the adb auto-capture helper. Stale files are
+/// deleted so a previous pairing can never be replayed.
+fn try_read_injected_pin() -> Option<String> {
+    let path = pin_file_path();
+    let modified = fs::metadata(&path).ok()?.modified().ok()?;
+    if SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or(PIN_FILE_MAX_AGE)
+        > PIN_FILE_MAX_AGE
+    {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    let content = fs::read_to_string(&path).ok()?;
+    let pin = normalize_wps_pin(content.lines().next().unwrap_or(""))?;
+    let _ = fs::remove_file(&path);
+    Some(pin)
+}
+
+fn wait_for_injected_pin(timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(pin) = try_read_injected_pin() {
+            info!("[PAIR] PIN injected from auto-capture file");
+            return Some(pin);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
 }
 
 fn spawn_input_box(prompt: &str) -> std::io::Result<Child> {
@@ -81,7 +123,13 @@ pub fn install_pairing_dialog_provider(timeout: Duration) {
         if !prompt.needs_pin {
             return None;
         }
-        collect_pin(&prompt.message, timeout)
+        // Give the adb auto-capture helper a short head start: a PIN delivered
+        // within 5s fits the phone's ~10s WPS window; the visual dialog is the
+        // fallback when no helper is running.
+        if let Some(pin) = wait_for_injected_pin(PIN_FILE_WAIT) {
+            return Some(pin);
+        }
+        collect_pin(&prompt.message, timeout.saturating_sub(PIN_FILE_WAIT))
     }));
 }
 
