@@ -237,6 +237,33 @@ fn pairing_pin_provider() -> Option<&'static PairingPinProvider> {
     PAIRING_PIN_PROVIDER.get()
 }
 
+/// Hook used to surface a Windows-generated PIN that the user must type on the phone.
+///
+/// `DisplayPin` / `ConfirmPinMatch` mean *we* own the PIN and the peer types it.
+/// Logging it is not enough: a tray app has no console, so the PIN must be shown
+/// in a real window or the user has nothing to type.
+type PairingPinDisplay = Arc<dyn Fn(&str) + Send + Sync>;
+
+static PAIRING_PIN_DISPLAY: OnceLock<Mutex<Option<PairingPinDisplay>>> = OnceLock::new();
+
+/// Install the hook that renders a Windows-generated PIN for the user.
+pub fn set_pairing_pin_display(display: PairingPinDisplay) {
+    let slot = PAIRING_PIN_DISPLAY.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(display);
+    }
+}
+
+fn display_pin_to_user(pin: &str) {
+    let Some(slot) = PAIRING_PIN_DISPLAY.get() else {
+        return;
+    };
+    let hook = slot.lock().ok().and_then(|guard| guard.as_ref().cloned());
+    if let Some(hook) = hook {
+        hook(pin);
+    }
+}
+
 /// Answer chosen by the guided pairing helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GuidedPairingAnswer {
@@ -300,6 +327,17 @@ fn handle_custom_pairing_requested(args: &DevicePairingRequestedEventArgs) {
     let kind = args.PairingKind().ok();
     let pin = args.Pin().ok().map(|s| s.to_string_lossy());
     info!(?kind, ?pin, "[WIFI] CustomPairing PairingRequested");
+
+    // Windows owns the PIN in DisplayPin / ConfirmPinMatch: the peer types it.
+    // Surface it in a window, otherwise the user is waiting for a PIN that only
+    // exists in a log file nobody can see.
+    if let (Some(k), Some(p)) = (kind.as_ref(), pin.as_deref())
+        && !p.is_empty()
+        && (k.contains(DevicePairingKinds::DisplayPin)
+            || k.contains(DevicePairingKinds::ConfirmPinMatch))
+    {
+        display_pin_to_user(p);
+    }
 
     // Guided helper: ask the console for a PIN instead of assuming Windows will
     // show a dialog. Classic desktop/console apps do not get the UWP consent UI.

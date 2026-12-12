@@ -56,6 +56,7 @@ ssh "${SSH_OPTS[@]}" "$HOST" \
 
 start=$(date +%s)
 last=''
+last_hint=''
 while :; do
   elapsed=$(( $(date +%s) - start ))
   if [ "$elapsed" -ge "$LIMIT" ]; then
@@ -65,16 +66,33 @@ while :; do
 
   radb -s "$serial" shell uiautomator dump /sdcard/window.xml >/dev/null 2>&1
   xml=$(radb -s "$serial" shell cat /sdcard/window.xml 2>/dev/null | tr -d '\r')
+
+  # Prefer an 8-digit token, fall back to 4-7 digits (WPS PINs may be shortened).
   pin=$(printf '%s\n' "$xml" \
     | grep -oE '(text|content-desc)="[0-9]{8}"' \
     | head -1 \
     | grep -oE '[0-9]{8}' || true)
+  if [ -z "$pin" ]; then
+    pin=$(printf '%s\n' "$xml" \
+      | grep -oE '(text|content-desc)="[0-9]{4,7}"' \
+      | head -1 \
+      | grep -oE '[0-9]{4,7}' || true)
+  fi
 
   if [ -n "$pin" ] && [ "$pin" != "$last" ]; then
     last="$pin"
     write_pin "$pin"
     printf '[+] PIN 已注入 ZenShare（%s，%ss）\n' "****${pin: -4}" "$elapsed"
     sleep 1
+  elif [ -z "$pin" ]; then
+    # No digits yet: dump what the dialog actually says so the direction is known.
+    # "请输入 PIN" means the phone is WAITING for a PC-generated PIN (DisplayPin),
+    # in which case no amount of typing on the PC can ever complete this pairing.
+    hint=$(printf '%s\n' "$xml" | grep -oE '(text|content-desc)="[^"]{0,40}(PIN|pin|配对|验证码)[^"]{0,40}"' | head -3 || true)
+    if [ -n "$hint" ] && [ "$hint" != "$last_hint" ]; then
+      last_hint="$hint"
+      printf '[i] 手机界面提示（无数字）: %s\n' "$(printf '%s' "$hint" | tr '\n' '|')"
+    fi
   fi
   sleep 0.2
 done

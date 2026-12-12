@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tracing::{info, warn};
 
-use crate::windows_wfd::{PairingPrompt, set_pairing_pin_provider};
+use crate::windows_wfd::{PairingPrompt, set_pairing_pin_display, set_pairing_pin_provider};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Head start given to the adb auto-capture helper before the dialog is shown.
@@ -88,6 +88,11 @@ fn spawn_input_box(prompt: &str) -> std::io::Result<Child> {
 }
 
 /// Show a modal PIN input dialog and collect the answer, with a hard timeout.
+///
+/// While the dialog is open we keep polling the auto-capture file: the phone only
+/// reveals its PIN once the prompt is on screen, so a helper writing the file
+/// *after* the dialog appeared must still be able to deliver it. Without this the
+/// user had to copy 8 digits by hand and a single typo cost the whole pairing.
 fn collect_pin(prompt: &str, timeout: Duration) -> Option<String> {
     let mut child = match spawn_input_box(prompt) {
         Ok(child) => child,
@@ -106,28 +111,79 @@ fn collect_pin(prompt: &str, timeout: Duration) -> Option<String> {
         });
     }
 
-    let answer = rx.recv_timeout(timeout).ok();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(pin) = try_read_injected_pin() {
+            info!("[PAIR] PIN auto-captured while the dialog was open");
+            let _ = child.kill();
+            let _ = child.wait();
+            return Some(pin);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let slice = (deadline - now).min(Duration::from_millis(200));
+        match rx.recv_timeout(slice) {
+            Ok(raw) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(pin) = normalize_wps_pin(&raw) {
+                    info!("[PAIR] PIN collected from visual dialog");
+                    return Some(pin);
+                }
+                // `InputBox` returns an empty string when the user presses Cancel.
+                warn!("[PAIR] PIN dialog closed without a usable PIN (empty or not 4-8 digits)");
+                return None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // PowerShell exited without printing anything (e.g. VB assembly
+                // missing). Do not sit here until the deadline for no reason.
+                let _ = child.kill();
+                let _ = child.wait();
+                warn!("[PAIR] PIN dialog process exited without printing a PIN");
+                return None;
+            }
+        }
+    }
+
     let _ = child.kill();
     let _ = child.wait();
-
-    let Some(raw) = answer else {
-        warn!(
-            "[PAIR] PIN dialog hit its {timeout:?} budget with no input; this is what triggers the V1 hotspot fallback"
-        );
-        return None;
-    };
-
-    if let Some(pin) = normalize_wps_pin(&raw) {
-        info!("[PAIR] PIN collected from visual dialog");
-        return Some(pin);
-    }
-    // `InputBox` returns an empty string when the user presses Cancel.
-    warn!("[PAIR] PIN dialog closed without a usable PIN (empty or not 4-8 digits)");
+    warn!(
+        "[PAIR] PIN dialog hit its {timeout:?} budget with no input; this is what triggers the V1 hotspot fallback"
+    );
     None
+}
+
+/// Render a Windows-generated PIN the user must type on the phone.
+///
+/// Runs detached: `Accept()` has to return immediately so the peer can start
+/// accepting the digits while the window is still on screen.
+fn spawn_pin_display(pin: &str) {
+    let message = format!("请在手机的配对弹窗里输入这个 PIN：{pin}");
+    let escaped = message.replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; \
+         [Microsoft.VisualBasic.Interaction]::MsgBox('{escaped}', 0, 'ZenShare 配对 PIN')"
+    );
+    if let Err(err) = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .stdout(Stdio::null())
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        warn!(error = %err, "[PAIR] Cannot spawn PIN display window");
+    }
 }
 
 /// Install the visual PIN dialog provider used by `ZenShare.exe`.
 pub fn install_pairing_dialog_provider(timeout: Duration) {
+    set_pairing_pin_display(Arc::new(|pin: &str| {
+        info!("[PAIR] Windows-generated PIN to type on the phone: {pin}");
+        spawn_pin_display(pin);
+    }));
     set_pairing_pin_provider(Arc::new(move |prompt: &PairingPrompt| {
         info!("[PAIR] {}", prompt.message);
         if !prompt.needs_pin {
