@@ -279,7 +279,7 @@ fn guided_pairing_answer(
             Some(p) if !p.is_empty() => GuidedPairingAnswer::AcceptWithPin(p.to_owned()),
             _ => {
                 let prompt = PairingPrompt {
-                    message: "ZenShare 配对助手：请输入手机屏幕上显示的 WPS PIN（4–8 位数字）："
+                    message: "ZenShare 配对助手：请输入手机「配对请求」弹窗里的 WPS PIN（8 位数字）；不要填「加入热点邀请」里的热点密码："
                         .to_owned(),
                     needs_pin: true,
                 };

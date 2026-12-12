@@ -445,6 +445,17 @@ WiFiDirectDevice::FromIdAsync failed
 - 如果手机侧根本不显示 PIN（MiShare 某些版本只走 PBC），控制台提示也无 PIN 可输，仍会超时回退；此时需要手机「WLAN 直连」里手动配对一次。
 - 输入框由 PowerShell 进程弹出，首次可能延迟约 1 秒；若系统禁用了 Windows PowerShell 或 Visual Basic 程序集，会退回日志提示并超时。
 
+### 13.1 18:29 真机结论：手机侧没有 PIN
+
+日志 `dist/remote-logs-20261212/zenshare-1840.log`：18:29:05 仍选择 `mta-p2p-mac-concurrent`；18:29:17 触发 `[PAIR] ZenShare 配对助手：请输入手机屏幕上显示的 WPS PIN…`；18:29:37 `PIN dialog timed out or was cancelled`；18:30:01 手机接受 V1 请求并切到 `ap_mishare_*`。
+
+用户随后纠正：手机其实弹了**两个**对话框——一个是 Wi‑Fi Direct **配对请求**，一个是**加入热点邀请**，两者都带 PIN/密码，当时不确定 ZenShare 要的是哪一个。因此本次超时并非“手机没有 PIN”，而是 PIN 语义未说明清楚：
+
+- ZenShare 弹窗要的是手机「**配对请求**」对话框里的 WPS PIN（8 位数字），用于建立 Wi‑Fi Direct 持久组；
+- 「加入热点邀请」里的是 V1 `ap_mishare_*` 的 Wi‑Fi 密码，填进 ZenShare 不会完成 P2P 配对。
+
+后续改进：弹窗文案需明确写出这个区别，避免用户填错；在此之前先按“配对请求里的 PIN”重试。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
