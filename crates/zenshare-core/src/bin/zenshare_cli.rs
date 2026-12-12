@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -104,6 +104,26 @@ enum Commands {
         )]
         simulate_mock: bool,
     },
+    /// Start a Wi-Fi Direct group owner and finish one-time WPS pairing via Windows' UI
+    Pair {
+        #[arg(
+            long,
+            default_value_t = 120,
+            help = "Seconds to keep the group owner online for the phone to pair"
+        )]
+        secs: u64,
+        #[arg(
+            long,
+            help = "Pre-fill the WPS PIN shown on the phone (otherwise read from stdin)"
+        )]
+        pin: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 8,
+            help = "Seconds to wait for a PIN typed in the console"
+        )]
+        pin_timeout_secs: u64,
+    },
     /// Install, uninstall, or inspect Windows Explorer right-click & SendTo integration
     ContextMenu {
         #[command(subcommand)]
@@ -179,7 +199,10 @@ async fn main() -> ExitCode {
     };
     let is_operational = matches!(
         cli.command,
-        Commands::Send { direct: true, .. } | Commands::Receive { .. } | Commands::Scan { .. }
+        Commands::Send { direct: true, .. }
+            | Commands::Receive { .. }
+            | Commands::Scan { .. }
+            | Commands::Pair { .. }
     );
     if is_operational {
         let cfg = ConfigFile::load_or_default().map_or_else(|_| Config::default(), |(c, _)| c);
@@ -234,6 +257,11 @@ async fn run(command: Commands, source: DeviceSource) -> Result<()> {
             auto_accept,
             simulate_mock,
         } => handle_receive(source, save_dir, auto_accept, simulate_mock).await?,
+        Commands::Pair {
+            secs,
+            pin,
+            pin_timeout_secs,
+        } => handle_pair(secs, pin, pin_timeout_secs).await?,
         Commands::ContextMenu { action } => handle_context_menu(action)?,
         Commands::Firewall { action } => handle_firewall(action)?,
     }
@@ -760,6 +788,147 @@ async fn prompt_cli_accept(
     .unwrap_or(false)
 }
 
+/// Normalize a WPS PIN typed by the user. Whitespace is ignored; WPS PINs are
+/// 4–8 decimal digits, which also rejects accidental command-line leftovers.
+fn normalize_wps_pin(raw: &str) -> Option<String> {
+    let pin: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if (4..=8).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit()) {
+        Some(pin)
+    } else {
+        None
+    }
+}
+
+/// Install the console PIN provider for the guided pairing helper.
+#[cfg(target_os = "windows")]
+fn install_pairing_pin_provider(pin: Option<&str>, pin_timeout_secs: u64) -> Result<()> {
+    use zenshare_transport::windows_wfd::{PairingPrompt, set_pairing_pin_provider};
+
+    let fixed_pin = match pin {
+        Some(raw) => {
+            Some(normalize_wps_pin(raw).with_context(|| "--pin 必须是 4–8 位数字（可含空格）")?)
+        }
+        None => None,
+    };
+
+    // Pre-read stdin so an early typed PIN is not lost while WPS negotiates.
+    let (pin_tx, pin_rx) = std::sync::mpsc::channel::<String>();
+    if fixed_pin.is_none() {
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            for line in std::io::stdin().lock().lines() {
+                match line {
+                    Ok(line) => {
+                        if pin_tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    let pin_rx = Mutex::new(pin_rx);
+    let wait_for_pin = move || -> Option<String> {
+        let Ok(receiver) = pin_rx.lock() else {
+            return None;
+        };
+        if let Ok(raw) = receiver.recv_timeout(Duration::from_secs(pin_timeout_secs)) {
+            if let Some(p) = normalize_wps_pin(&raw) {
+                Some(p)
+            } else {
+                eprintln!("PIN 无效，应为 4–8 位数字；可稍后重试。");
+                None
+            }
+        } else {
+            eprintln!("等待 PIN 超时（{pin_timeout_secs}s）。");
+            None
+        }
+    };
+    set_pairing_pin_provider(Arc::new(move |prompt: &PairingPrompt| {
+        use std::io::Write as _;
+        println!("{}", prompt.message);
+        let _ = std::io::stdout().flush();
+        if !prompt.needs_pin {
+            return None;
+        }
+        if let Some(p) = fixed_pin.as_deref() {
+            return Some(p.to_owned());
+        }
+        wait_for_pin()
+    }));
+    Ok(())
+}
+
+/// One-time Wi-Fi Direct pairing helper.
+///
+/// Starts an autonomous GO and collects the WPS PIN in this console instead of
+/// relying on the UWP consent UI (classic desktop/console apps never get it).
+/// A successful pairing leaves a persistent group on the phone, which later
+/// unattended sends REINVOKE without switching the phone's main Wi-Fi.
+#[cfg(target_os = "windows")]
+async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> Result<()> {
+    use zenshare_transport::windows_wfd::{
+        WfdStartMode, WinRtWifiDirectAp, query_wifi_direct_adapter,
+    };
+
+    install_pairing_pin_provider(pin.as_deref(), pin_timeout_secs)?;
+
+    println!("启动 Wi-Fi Direct 组主（配对助手模式，最长 {secs} 秒）…");
+    let ap = WinRtWifiDirectAp::start_with_mode("", "", WfdStartMode::P2pMacAutoGo)
+        .await
+        .context("启动 Wi-Fi Direct 组主失败")?;
+
+    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".to_owned());
+    let adapter = query_wifi_direct_adapter();
+    println!();
+    println!("本机 Wi-Fi Direct 名称：{hostname}");
+    if let Some(mac) = adapter.p2p_device_mac {
+        println!("本机 P2P 设备 MAC：{mac}");
+    }
+    println!();
+    println!("请在手机上操作：");
+    println!("  1. 设置 → WLAN → WLAN 直连（部分机型叫「Wi-Fi 直连」）");
+    println!("  2. 找到 {hostname} 并连接，或直接在 ZenShare 里发一次文件让手机发起连接");
+    println!("  3. 若手机显示 PIN：在本终端输入该 PIN（也可用 --pin 提前给出）");
+    println!("  4. 若终端打印了 PIN：请在手机上输入它");
+    println!();
+    println!("注意：经典 Windows 程序不会弹出系统 PIN 窗口，PIN 只在本终端交互。");
+    println!();
+
+    let pair_status = ap.pair_status();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut last_publisher_status = String::new();
+    while Instant::now() < deadline {
+        let mut paired = false;
+        for event in pair_status.drain() {
+            println!("[配对] {event}");
+            paired |= event.contains("Paired");
+        }
+        let (publisher_status, _) = ap.status_snapshot();
+        if publisher_status != last_publisher_status {
+            println!("[状态] 发布器 {publisher_status}");
+            last_publisher_status = publisher_status.clone();
+        }
+        if paired {
+            println!();
+            println!("配对成功，持久组已建立。现在发送文件应走不切主网的直连方式。");
+            return Ok(());
+        }
+        if publisher_status.contains("Aborted") {
+            bail!("Wi-Fi Direct 发布器被中止；请关闭移动热点/投影后重试");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    bail!("配对助手超时：未收到 Paired 结果。可加长 --secs 后重试，并检查手机侧 WPS 弹窗。")
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn handle_pair(_secs: u64, _pin: Option<String>, _pin_timeout_secs: u64) -> Result<()> {
+    bail!("pair helper 仅支持 Windows")
+}
+
 async fn handle_receive(
     source: DeviceSource,
     save_dir: Option<PathBuf>,
@@ -965,4 +1134,19 @@ fn handle_firewall(action: FirewallAction) -> Result<()> {
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_wps_pin;
+
+    #[test]
+    fn accepts_spaced_wps_pin_and_rejects_junk() {
+        assert_eq!(normalize_wps_pin("1234 5678").as_deref(), Some("12345678"));
+        assert_eq!(normalize_wps_pin(" 0000 ").as_deref(), Some("0000"));
+        assert_eq!(normalize_wps_pin("123"), None);
+        assert_eq!(normalize_wps_pin("123456789"), None);
+        assert_eq!(normalize_wps_pin("12ab56"), None);
+        assert_eq!(normalize_wps_pin(""), None);
+    }
 }

@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::windows::process::CommandExt as _;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -86,9 +86,10 @@ pub fn wfd_start_mode_from_env() -> WfdStartMode {
 ///
 /// Keep all three methods for every mode. WinRT aborts the advertisement
 /// (`Status(3)` / `WiFiDirectError(0)`) when only `PushButton` is appended — observed
-/// on 2026-12-10 with an otherwise identical P2P-MAC session. The unattended
-/// no-PIN pairing is instead handled in [`handle_custom_pairing_requested`], which
-/// accepts an empty `ProvidePin` rather than letting WinRT return status 17.
+/// on 2026-12-10 with an otherwise identical P2P-MAC session. The actual pairing
+/// decision belongs in [`handle_custom_pairing_requested`]: the unattended policy
+/// cannot complete a PIN-only peer, so `zenshare-cli pair` installs a guided
+/// PIN provider instead (see `docs/WINDOWS_TROUBLESHOOTING.md` §11–§12).
 const SUPPORTED_CONFIG_METHODS: &[WiFiDirectConfigurationMethod] = &[
     WiFiDirectConfigurationMethod::PushButton,
     WiFiDirectConfigurationMethod::DisplayPin,
@@ -179,17 +180,16 @@ pub struct WinRtWifiDirectAp {
     mode: WfdStartMode,
     active_ssid: String,
     active_psk: String,
+    pair_status: PairStatus,
 }
 
 /// Decide how to answer a WinRT custom-pairing request.
 ///
-/// This is kept as a pure function so the no-PIN policy can be unit tested. The
-/// empty-PIN case is the important one: Xiaomi MiShare sends `P2pInfo` with empty
-/// SSID/PSK and connects by P2P MAC. Even when WinRT surfaces `ProvidePin`, the peer
-/// has not actually shown a PIN for us to type, so answering with an empty string
-/// (or plain `Accept`) is the only way to complete the first pairing and persist the
-/// group. Rejecting here previously produced `DevicePairingResultStatus(17)` and
-/// forced the transfer to fall back to the 0x038F SoftAP (hotspot switch).
+/// This is kept as a pure function so the unattended policy can be unit tested.
+/// It must accept every requested kind to avoid `RequiredHandlerNotRegistered(17)`,
+/// but an empty `ProvidePin` cannot actually complete PIN-only WPS: measured outcomes
+/// were `Failed(19)` after ~9s with `Accept()` and `E_INVALIDARG` with `AcceptWithPin("")`.
+/// For those peers use the guided helper, which supplies a real PIN from the console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PairingAnswer {
     Accept,
@@ -203,13 +203,92 @@ fn pairing_answer(kind: Option<DevicePairingKinds>) -> PairingAnswer {
         Some(k) if k.contains(DevicePairingKinds::DisplayPin) => PairingAnswer::Accept,
         Some(k) if k.contains(DevicePairingKinds::ConfirmPinMatch) => PairingAnswer::Accept,
         // `ProvidePin` means Windows itself must supply the PIN, so `Accept()` is the
-        // wrong answer and stalls ~9s before `Failed(19)`. Always answer through
-        // `AcceptWithPin`; an empty PIN is passed through so WinRT can treat it as a
-        // Just-Works style confirmation instead of waiting for a PIN that never comes.
+        // wrong answer and stalls ~9s before `Failed(19)`. Route through
+        // `AcceptWithPin`; an empty PIN is rejected immediately by WinRT, which is
+        // still preferable to hanging the transfer callback. A real PIN comes from
+        // the guided helper, not from this unattended policy.
         Some(k) if k.contains(DevicePairingKinds::ProvidePin) => {
             PairingAnswer::AcceptWithProvidedPin
         }
         _ => PairingAnswer::Reject,
+    }
+}
+
+/// Prompt shown by the one-time `zenshare-cli pair` helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingPrompt {
+    pub message: String,
+    /// `true` only when the helper must collect a PIN from the console.
+    pub needs_pin: bool,
+}
+
+/// Console-supplied PIN for the one-time `zenshare-cli pair` helper.
+type PairingPinProvider = Arc<dyn Fn(&PairingPrompt) -> Option<String> + Send + Sync>;
+
+static PAIRING_PIN_PROVIDER: OnceLock<PairingPinProvider> = OnceLock::new();
+
+/// Install a PIN provider for guided pairing. Normal transfers never call this and
+/// keep the unattended policy in [`pairing_answer`].
+pub fn set_pairing_pin_provider(provider: PairingPinProvider) {
+    let _ = PAIRING_PIN_PROVIDER.set(provider);
+}
+
+fn pairing_pin_provider() -> Option<&'static PairingPinProvider> {
+    PAIRING_PIN_PROVIDER.get()
+}
+
+/// Answer chosen by the guided pairing helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GuidedPairingAnswer {
+    Accept,
+    AcceptWithPin(String),
+    Reject,
+}
+
+/// Decide a guided answer. The provider is only called when a human must act:
+/// print a Windows-generated PIN, or collect the PIN shown on the phone.
+fn guided_pairing_answer(
+    kind: Option<DevicePairingKinds>,
+    pin: Option<&str>,
+    provider: &dyn Fn(&PairingPrompt) -> Option<String>,
+) -> GuidedPairingAnswer {
+    match kind {
+        Some(k) if k.contains(DevicePairingKinds::ConfirmOnly) => GuidedPairingAnswer::Accept,
+        Some(k) if k.contains(DevicePairingKinds::DisplayPin) => {
+            provider(&PairingPrompt {
+                message: format!(
+                    "请在手机上输入 Windows 生成的 PIN：{}",
+                    pin.unwrap_or("<未提供>")
+                ),
+                needs_pin: false,
+            });
+            GuidedPairingAnswer::Accept
+        }
+        Some(k) if k.contains(DevicePairingKinds::ConfirmPinMatch) => {
+            provider(&PairingPrompt {
+                message: format!(
+                    "请确认两端 PIN 一致，并在手机上确认：{}",
+                    pin.unwrap_or("<未提供>")
+                ),
+                needs_pin: false,
+            });
+            GuidedPairingAnswer::Accept
+        }
+        Some(k) if k.contains(DevicePairingKinds::ProvidePin) => match pin {
+            // The peer already supplied the PIN; echoing it back is enough.
+            Some(p) if !p.is_empty() => GuidedPairingAnswer::AcceptWithPin(p.to_owned()),
+            _ => {
+                let prompt = PairingPrompt {
+                    message: "请输入手机屏幕上显示的 WPS PIN（4–8 位数字）：".to_owned(),
+                    needs_pin: true,
+                };
+                match provider(&prompt) {
+                    Some(p) if !p.is_empty() => GuidedPairingAnswer::AcceptWithPin(p),
+                    _ => GuidedPairingAnswer::Reject,
+                }
+            }
+        },
+        _ => GuidedPairingAnswer::Reject,
     }
 }
 
@@ -218,7 +297,21 @@ fn handle_custom_pairing_requested(args: &DevicePairingRequestedEventArgs) {
     let kind = args.PairingKind().ok();
     let pin = args.Pin().ok().map(|s| s.to_string_lossy());
     info!(?kind, ?pin, "[WIFI] CustomPairing PairingRequested");
-    let answer = pairing_answer(kind);
+
+    // Guided helper: ask the console for a PIN instead of assuming Windows will
+    // show a dialog. Classic desktop/console apps do not get the UWP consent UI.
+    let (answer, guided_pin) = if let Some(provider) = pairing_pin_provider() {
+        match guided_pairing_answer(kind, pin.as_deref(), provider.as_ref()) {
+            GuidedPairingAnswer::Accept => (PairingAnswer::Accept, None),
+            GuidedPairingAnswer::AcceptWithPin(p) => {
+                (PairingAnswer::AcceptWithProvidedPin, Some(p))
+            }
+            GuidedPairingAnswer::Reject => (PairingAnswer::Reject, None),
+        }
+    } else {
+        (pairing_answer(kind), None)
+    };
+
     match answer {
         PairingAnswer::Accept => {
             if let Err(err) = args.Accept() {
@@ -228,7 +321,7 @@ fn handle_custom_pairing_requested(args: &DevicePairingRequestedEventArgs) {
             }
         }
         PairingAnswer::AcceptWithProvidedPin => {
-            let supplied = pin.clone().unwrap_or_default();
+            let supplied = guided_pin.unwrap_or_else(|| pin.clone().unwrap_or_default());
             if let Err(err) = args.AcceptWithPin(&HSTRING::from(supplied.as_str())) {
                 warn!(?answer, error = %err, "[WIFI] CustomPairing AcceptWithPin failed");
             } else {
@@ -244,7 +337,10 @@ fn handle_custom_pairing_requested(args: &DevicePairingRequestedEventArgs) {
     }
 }
 
-fn pair_p2p_device_custom(dev_info: &DeviceInformation) -> bool {
+fn pair_p2p_device_custom(dev_info: &DeviceInformation, pair_status: &PairStatus) -> bool {
+    let peer_name = dev_info
+        .Name()
+        .map_or_else(|_| "<unknown>".to_owned(), |s| s.to_string_lossy());
     let Ok(pairing) = dev_info.Pairing() else {
         warn!("[WIFI] DeviceInformation.Pairing unavailable for P2P custom pairing");
         return false;
@@ -299,6 +395,10 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation) -> bool {
                 status,
                 Some(DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired)
             );
+            pair_status.record(format!(
+                "{peer_name}: {} ({status:?})",
+                if ok { "Paired" } else { "pairing failed" }
+            ));
             if !ok {
                 warn!(?status, "[WIFI] CustomPairing did not reach Paired status");
             }
@@ -306,6 +406,7 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation) -> bool {
         }
         Err(err) => {
             warn!(error = %err, "[WIFI] CustomPairing PairWithProtectionLevelAndSettingsAsync failed");
+            pair_status.record(format!("{peer_name}: pairing failed ({err})"));
             false
         }
     };
@@ -313,6 +414,28 @@ fn pair_p2p_device_custom(dev_info: &DeviceInformation) -> bool {
         let _ = custom.RemovePairingRequested(tok);
     }
     paired
+}
+
+/// Pairing events observed by a guided pairing session.
+#[derive(Debug, Clone, Default)]
+pub struct PairStatus {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl PairStatus {
+    fn record(&self, event: impl Into<String>) {
+        if let Ok(mut guard) = self.events.lock() {
+            guard.push(event.into());
+        }
+    }
+
+    /// Take all events since the last call. Events containing `Paired` mark success.
+    #[must_use]
+    pub fn drain(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard))
+    }
 }
 
 fn open_and_record_wfd_device(
@@ -340,6 +463,7 @@ fn handle_incoming_connection_request(
     dev_info: &DeviceInformation,
     legacy_enabled: bool,
     peers_clone: &Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    pair_status: &PairStatus,
 ) {
     let pairing = dev_info.Pairing().ok();
     let is_paired = pairing
@@ -357,7 +481,10 @@ fn handle_incoming_connection_request(
 
     if is_paired {
         match open_and_record_wfd_device(dev_id, peers_clone) {
-            Ok(()) => return,
+            Ok(()) => {
+                pair_status.record(format!("{dev_name}: AlreadyPaired"));
+                return;
+            }
             Err(err) => {
                 warn!(
                     error = %err,
@@ -373,11 +500,11 @@ fn handle_incoming_connection_request(
                 let refreshed = DeviceInformation::CreateFromIdAsync(dev_id)
                     .and_then(|op| op.join())
                     .unwrap_or_else(|_| dev_info.clone());
-                let _ = pair_p2p_device_custom(&refreshed);
+                let _ = pair_p2p_device_custom(&refreshed, pair_status);
             }
         }
     } else if !legacy_enabled {
-        let _ = pair_p2p_device_custom(dev_info);
+        let _ = pair_p2p_device_custom(dev_info, pair_status);
     }
 
     if let Err(err) = open_and_record_wfd_device(dev_id, peers_clone) {
@@ -388,6 +515,7 @@ fn handle_incoming_connection_request(
 fn create_connection_listener(
     accepted_peers: &Arc<Mutex<Vec<WiFiDirectDevice>>>,
     legacy_enabled: bool,
+    pair_status: &PairStatus,
 ) -> (Option<WiFiDirectConnectionListener>, Option<i64>) {
     let listener = match WiFiDirectConnectionListener::new() {
         Ok(l) => l,
@@ -397,6 +525,7 @@ fn create_connection_listener(
         }
     };
     let peers_ref = Arc::clone(accepted_peers);
+    let pair_status_ref = pair_status.clone();
     match listener.ConnectionRequested(&TypedEventHandler::new(
         move |_sender: windows_core::Ref<'_, WiFiDirectConnectionListener>,
               args: windows_core::Ref<'_, WiFiDirectConnectionRequestedEventArgs>| {
@@ -410,6 +539,7 @@ fn create_connection_listener(
                     .map_or_else(|_| "<unknown>".to_owned(), |s| s.to_string_lossy());
                 let peers_clone = Arc::clone(&peers_ref);
                 let dev_info_owned = dev_info.clone();
+                let pair_status_clone = pair_status_ref.clone();
                 std::thread::spawn(move || {
                     handle_incoming_connection_request(
                         &dev_id,
@@ -417,6 +547,7 @@ fn create_connection_listener(
                         &dev_info_owned,
                         legacy_enabled,
                         &peers_clone,
+                        &pair_status_clone,
                     );
                 });
             }
@@ -444,7 +575,9 @@ impl WinRtWifiDirectAp {
     ) -> Result<Self, TransferError> {
         let legacy_enabled = mode.is_legacy_enabled();
         let accepted_peers: Arc<Mutex<Vec<WiFiDirectDevice>>> = Arc::new(Mutex::new(Vec::new()));
-        let (listener, conn_token) = create_connection_listener(&accepted_peers, legacy_enabled);
+        let pair_status = PairStatus::default();
+        let (listener, conn_token) =
+            create_connection_listener(&accepted_peers, legacy_enabled, &pair_status);
 
         let publisher = WiFiDirectAdvertisementPublisher::new()
             .map_err(|e| TransferError::WifiDirect(format!("创建 Wi-Fi Direct 广播器失败: {e}")))?;
@@ -496,6 +629,7 @@ impl WinRtWifiDirectAp {
             mode,
             active_ssid: init_ssid,
             active_psk: init_psk,
+            pair_status,
         };
         ap.wait_until_started(ssid, passphrase, &adv, &legacy, &notify)
             .await?;
@@ -619,6 +753,12 @@ impl WinRtWifiDirectAp {
             .ok()
             .map(|s| s.to_string_lossy());
         (status, ssid)
+    }
+
+    /// Cloneable handle to pairing outcomes observed by this session.
+    #[must_use]
+    pub fn pair_status(&self) -> PairStatus {
+        self.pair_status.clone()
     }
 }
 
@@ -1464,6 +1604,8 @@ fn pwstr_to_string(ptr: *const u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
     #[test]
@@ -1820,5 +1962,86 @@ mod tests {
             pairing_answer(Some(DevicePairingKinds::ProvidePasswordCredential)),
             PairingAnswer::Reject
         );
+    }
+
+    #[test]
+    fn guided_pairing_collects_pin_and_prints_generated_pin() {
+        let prompts = RefCell::new(Vec::new());
+        let provider = |prompt: &PairingPrompt| {
+            prompts.borrow_mut().push(prompt.clone());
+            Some("12345678".to_owned())
+        };
+
+        assert_eq!(
+            guided_pairing_answer(Some(DevicePairingKinds::ProvidePin), None, &provider),
+            GuidedPairingAnswer::AcceptWithPin("12345678".to_owned())
+        );
+        assert!(prompts.borrow()[0].message.contains("WPS PIN"));
+        assert!(prompts.borrow()[0].needs_pin);
+
+        // If the phone already put a PIN in the event, reuse it without prompting.
+        assert_eq!(
+            guided_pairing_answer(
+                Some(DevicePairingKinds::ProvidePin),
+                Some("87654321"),
+                &provider,
+            ),
+            GuidedPairingAnswer::AcceptWithPin("87654321".to_owned())
+        );
+        assert_eq!(prompts.borrow().len(), 1);
+
+        assert_eq!(
+            guided_pairing_answer(
+                Some(DevicePairingKinds::DisplayPin),
+                Some("87654321"),
+                &provider,
+            ),
+            GuidedPairingAnswer::Accept
+        );
+        assert!(prompts.borrow()[1].message.contains("87654321"));
+        assert!(!prompts.borrow()[1].needs_pin);
+
+        assert_eq!(
+            guided_pairing_answer(Some(DevicePairingKinds::ConfirmOnly), None, &provider),
+            GuidedPairingAnswer::Accept
+        );
+        assert_eq!(
+            guided_pairing_answer(Some(DevicePairingKinds::ConfirmPinMatch), None, &provider),
+            GuidedPairingAnswer::Accept
+        );
+        assert_eq!(
+            guided_pairing_answer(
+                Some(DevicePairingKinds::ProvidePasswordCredential),
+                None,
+                &provider
+            ),
+            GuidedPairingAnswer::Reject
+        );
+    }
+
+    #[test]
+    fn guided_pairing_rejects_when_no_pin_was_entered() {
+        let provider = |_prompt: &PairingPrompt| None;
+        assert_eq!(
+            guided_pairing_answer(Some(DevicePairingKinds::ProvidePin), None, &provider),
+            GuidedPairingAnswer::Reject
+        );
+        // DisplayPin is an acknowledgement, not a PIN collection step.
+        assert_eq!(
+            guided_pairing_answer(
+                Some(DevicePairingKinds::DisplayPin),
+                Some("1234"),
+                &provider
+            ),
+            GuidedPairingAnswer::Accept
+        );
+    }
+
+    #[test]
+    fn pair_status_drains_events() {
+        let status = PairStatus::default();
+        status.record("Xiaomi 15 Pro: Paired (Paired)");
+        assert_eq!(status.drain(), vec!["Xiaomi 15 Pro: Paired (Paired)"]);
+        assert_eq!(status.drain(), Vec::<String>::new());
     }
 }

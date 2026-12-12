@@ -18,7 +18,7 @@ cargo build --workspace
 
 最终产出 3 个核心产物（位于 `target\debug\` 或 `--release` 下的 `target\release\`）：
 - `ZenShare.exe`：唯一常驻桌面主程序（GPUI Kit 界面 + Win32 托盘图标 + BLE/Wi-Fi Direct 引擎；关窗后自动切入 `Headless` 模式释放 DirectX GPU 资源）
-- `zenshare-cli.exe`：轻量命令行诊断与直发工具（`diag` / `scan` / `send` / `context-menu`）
+- `zenshare-cli.exe`：轻量命令行诊断、直发与一次性 Wi-Fi Direct 配对工具（`diag` / `scan` / `send` / `pair` / `context-menu`）
 - `zenshare_shell_ext.dll`：Windows 11 现代一级右键菜单 COM 扩展（`IExplorerCommand`，零 Tokio 直写 Named Pipe 唤醒）
 
 ### 无硬件 `--mock` 演示模式
@@ -83,7 +83,9 @@ zenshare-cli.exe context-menu uninstall
 > **v2 发送的 Windows 平台限制（2026-12-05 小米 10S 实测）**
 > 手机端 MiShare v2 会按 `DIRECT-{pc_id}` 做 P2P group join；Windows WinRT 生成的 P2P GO SSID 是 `DIRECT-<随机前缀><计算机名><随机后缀>`，无法固定为派生值。Legacy SoftAP 不是 P2P group，手工注入 WFA P2P IE 会被 Windows 直接 Abort。因此 PC→手机 v2 发送当前不可用，请保持 `ZENSHARE_MISHARE_V2=0` 使用 v1 `ap_mishare_xxxx` 通道；v2 仅保留给接收侧/后续原生 P2P 方案验证。
 >
-> **v1 热点二维码**：向小米手机发送并进入等待接收阶段后，活动传输卡片会显示当前 `ap_mishare_xxxx` 的 Wi-Fi 入网二维码（`WIFI:T:WPA;S:...;P:...;;`）；手机扫码加入该热点，再回到小米互传通知点「接收」，传输仍走原生 MiShare HTTPS，不创建网页服务。v1 是普通 SoftAP，手机主 Wi-Fi 会切到该热点；官方客户端的“不切热点”依赖 Wi-Fi Direct P2P 并发，Windows WinRT 无法复刻。
+> **v1 热点二维码**：向小米手机发送并进入等待接收阶段后，活动传输卡片会显示当前 `ap_mishare_xxxx` 的 Wi-Fi 入网二维码（`WIFI:T:WPA;S:...;P:...;;`）；手机扫码加入该热点，再回到小米互传通知点「接收」，传输仍走原生 MiShare HTTPS，不创建网页服务。v1 是普通 SoftAP，手机主 Wi-Fi 会切到该热点。标准 MTA 的 `P2pMacAutoGo` 通道可以在手机已有 Wi-Fi Direct 持久组时静默 `REINVOKE`，不切主网；未配对的手机首次仍会回退到这个热点。
+>
+> **一次性配对助手**：对从未与电脑建立 Wi-Fi Direct 持久组的手机（例如 Xiaomi 15 Pro），可先运行 `zenshare-cli.exe pair --secs 180`，按终端提示在手机「WLAN 直连」里连接本机；若手机显示 PIN，在终端输入（或提前用 `--pin 12345678` 给出），若终端打印 PIN，则输入到手机。配对成功后手机侧持久组落盘，后续发送默认走不切主网的 P2P-MAC 通道。经典 Windows 程序没有 UWP 系统配对弹窗，PIN 交互由 ZenShare 终端完成，详见 `docs/WINDOWS_TROUBLESHOOTING.md` §12。
 >
 > 稳定性细节：二维码使用 WinRT 回读的实际 SoftAP SSID/密码（派生值被驱动改写时会告警）；HTTPS 服务绑定成功后才发出热点事件；二维码在「等待接收」和「等待手机入网」两个阶段都保持显示；v1 接受等待 120 秒、入网等待 90 秒；连续发送时若上一轮 Wi-Fi Direct 虚拟网卡尚未释放，会先等待其下线，并在发布器被中止时重试一次；软 AP 无 IPv4 时会额外等待 DHCP 就绪。
 

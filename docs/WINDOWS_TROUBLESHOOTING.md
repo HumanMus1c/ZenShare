@@ -365,9 +365,45 @@ Xiaomi 15 Pro：
 
 Windows 作为 GO 时，这台手机的 WPS 握手在 PBC 与 PIN 两种模式下都失败；10S 只是靠 `REINVOKE` 复用了历史持久组才幸免。因此**唯一根治路径是成功完成一次配对以生成持久组**，可选做法：
 
-1. **配对助手模式**（推荐）：起 GO 且不注册 CustomPairing，交给 Windows 系统配对，由系统显示 PIN，用户在手机上输入。需要新增命令与较完整验证。
+1. **配对助手模式**（已采纳，见 §12）：起 GO 并由 ZenShare 自绘控制台 PIN 交互，完成一次性 WPS 配对。注意：遗留草稿曾假设 `PairAsync()` 会弹出系统 PIN 窗口，该假设对经典桌面/控制台程序不成立，已废弃。
 2. **PC 作为 CLIENT 连手机的 GO**：需重构发送侧角色，工程量大。
 3. 保持现状：每次回退 V1 热点（当前行为）。
+
+## 12. 配对助手：命令行完成一次性 Wi-Fi Direct 配对
+
+### 现象与目标
+
+未配对手机（如 Xiaomi 15 Pro）每次发送都会回退 V1 热点并切主网（§9/§11）；有持久组的 Mi 10S 则静默 `REINVOKE` 不切网。要优化“无需切热点建通道”，必须先补上一次成功配对，让手机侧持久组从 0 变成 1。
+
+### 根因（含一次被纠正的设计假设）
+
+- 初版配对助手把连接请求交给 `DeviceInformationPairing.PairAsync()`，假设 Windows 会弹出系统 PIN 输入框。**该假设错误**：微软文档只描述 `PairAsync` “Attempts to pair the device”，并未提供桌面 PIN UI；经典 Win32/控制台程序不属于 UWP consent UI 的支持范围，需要应用自己提供配对界面。
+- 另一个时序坑：手机侧 WPS 窗口很短（`FAST/PBC` 约 5 秒、`FRESH/DISPLAY` 约 10 秒，§11）。`DisplayPin`（Windows 生成 PIN、用户输入到手机）时不能让控制台等待输入，否则会拖死配对回调。
+
+### 修复
+
+- 新增 `zenshare-cli pair [--secs N] [--pin PIN] [--pin-timeout N]`：
+  - 以 `P2pMacAutoGo` 起 Autonomous GO，打印本机 Wi-Fi Direct 名称与稳定 P2P 设备 MAC，指导手机在「WLAN 直连」里连接，或直接由 ZenShare 发送触发手机连接。
+  - 连接请求进来时注册 `CustomPairing`，按 kind 分流：`ConfirmOnly` 直接 Accept；`DisplayPin` / `ConfirmPinMatch` 只把 PIN 打印到终端并 Accept（`needs_pin=false`，不阻塞）；`ProvidePin` 在事件已带 PIN 时原样回传，否则从**预读的 stdin** 取 4–8 位数字后 `AcceptWithPin`。
+  - `--pin` 可提前给出手机屏幕上的 PIN，避免 5–10 秒窗口内来不及输入；`--pin-timeout` 默认 8 秒。
+- 配对结果通过 `PairStatus.drain()` 回传 CLI：出现 `Paired` / `AlreadyPaired` 立即提示“持久组已建立”并退出；失败事件保留在日志里供排障。
+- 正常发送**不安装** PIN provider，仍走原有无人值守 `pairing_answer`，避免影响 Mi 10S 等已配对设备的静默 REINVOKE。
+
+### 用法
+
+```powershell
+zenshare-cli.exe pair --secs 180
+# 手机先显示 PIN 时，可提前给出：
+zenshare-cli.exe pair --pin 12345678 --secs 180
+```
+
+手机侧操作：设置 → WLAN → WLAN 直连 → 找到 `COMPUTERNAME` 对应设备并连接；若手机弹 PIN，在 ZenShare 终端输入；若终端打印 PIN，则在手机上输入。配对成功后可直接发送文件验证不再切热点。
+
+### 验证状态
+
+- 静态门禁：`cargo fmt --all -- --check`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --workspace`。
+- 单元测试：引导式配对 PIN 收集/打印分流、空 PIN 拒绝、PIN 格式归一化、`PairStatus` 事件排空。
+- **真机待验证**：Xiaomi 15 Pro 配对后 `scripts/verify_p2p_persistent.sh snapshot` 应从 `<none>|0` 变为 `DIRECT-*|1`；随后发送应不再出现 `ap_mishare_*` 回退。若仍失败，需记录 `CustomPairing result status` 与手机 `mConnectionEvents` 的 WPS 模式。
 
 ## 修复清单索引
 
@@ -378,5 +414,7 @@ Windows 作为 GO 时，这台手机的 WPS 握手在 PBC 与 PIN 两种模式�
 | `211997f` | 恢复完整 WPS config methods（回归修复） | §6 |
 | `1bef4a0` | 修正 P2P Device MAC 选取 + 回退启动重试 | §7 |
 | （本次） | 配对 kinds 移除 ProvidePin，转向 PBC | §8 |
+| `ef2037a` | ProvidePin 改为 AcceptWithPin（空 PIN 仍失败） | §11 |
+| （本次） | `zenshare-cli pair` 自绘 PIN 配对助手 | §12 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |
