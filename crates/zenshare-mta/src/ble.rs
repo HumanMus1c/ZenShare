@@ -63,15 +63,16 @@ pub const fn build_brand_service_data(random_prefix: [u8; 6]) -> [u8; 6] {
     random_prefix
 }
 
-/// Length of the `0xFFFF` scan-response payload we advertise.
+/// Length of the `0xFFFF` scan-response payload, as defined by the protocol (27).
 ///
-/// The protocol describes 27 bytes, but a single BLE advertising packet is capped at
-/// 31 bytes and we also need `Flags` (3) plus the 16-bit service-data header (4):
-/// `3 + 4 + 27 = 34 > 31`, so WinRT answers `StartedWithoutAllAdvertisementData` and
-/// silently drops the whole section — which is exactly why the phone listed this PC as
-/// an unnamed device. 24 bytes is the largest payload that still fits
-/// (`3 + 4 + 24 = 31`).
-pub const SCAN_RESPONSE_LEN: usize = 24;
+/// 2026-12-13: shrinking it to 24 (the largest that would fit if the section used a
+/// 16-bit UUID header) was tried and **did not help** — `0xFFFF` still reported
+/// `StartedWithoutAllAdvertisementData`. Reason: `GattServiceProvider.SetServiceData`
+/// always emits a *128-bit* UUID header (18 bytes), so `Flags 3 + 3331 18 + 01FF 24 +
+/// FFFF 42` cannot fit in the 31-byte packet no matter how small the name block is.
+/// Kept at 27 so the wire format stays protocol-accurate; the missing device name is a
+/// Windows BLE API limitation, not a payload-size bug.
+pub const SCAN_RESPONSE_LEN: usize = 27;
 
 /// Offset of the UTF-8 name inside the scan-response payload (sender id occupies 8..10).
 const SCAN_RESPONSE_NAME_START: usize = 10;
