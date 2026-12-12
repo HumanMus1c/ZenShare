@@ -612,6 +612,34 @@ ssh HOST 'adb -s SERIAL shell am start -n com.android.settings/.Settings\$WifiP2
 
 **在方向 1 或 4 验证通过前，不要继续在 `ProvidePin` / `DisplayPin` 上投入时间。**
 
+### 13.10 突破（2026-12-13 00:32）：手机主动邀请 + P2pMacAutoGo，无需 PIN 即落盘持久组
+
+**持久组已建立**，这是 Xiaomi 15 Pro 的第一次：
+
+```text
+23:32:46.896  [WIFI] Handling Wi-Fi Direct P2P connection request device_name=Xiaomi 15 Pro Phantom
+23:32:46.898  [WIFI] CustomPairing starting kinds=DevicePairingKinds(15)
+23:32:46.959  [WIFI] CustomPairing result status=19        # 配对仍报失败（60ms）
+23:32:51.052  [WIFI] Accepted Wi-Fi Direct P2P peer connection   # 但组建立成功！
+
+手机侧：DIRECT-WIHUMANMUSICmsGI | numPersistentGroup=1   主网 CMCC-6ECJ-5G(5200MHz) 未切换
+```
+
+两个前提缺一不可，此前每一次失败都至少踩中其中一个：
+
+1. **必须在真正的「WLAN 直连」页操作**——`Settings$WifiP2pSettingsActivity`（标题「WLAN 直连」，打开即自动搜索），**不是** `Settings$DualWifiP2pSettingsActivity`（标题「SLAVE WLAN 直连」，小米的副 WLAN/双路页，永远搜不到主对端）。
+2. **组主必须用 `P2pMacAutoGo`**（`ZENSHARE_WFD_MODE=p2p-mac`），不能用 `LegacyCustom`。实测证据：`LegacyCustom` 的 `ap_zenshare_pair` **确实在空口上**（普通 WLAN 扫描可见，`2412MHz`、`-24dBm`、`[ESS][WPS]`），但它的 beacon **不含 P2P IE**，安卓 P2P 扫描直接忽略；`P2pMacAutoGo` 才是真正的 P2P device advertisement，手机列表立刻出现 `HUMANMUSIC / 可用`。
+
+操作顺序（关键）：
+
+1. 电脑：`ZENSHARE_WFD_MODE=p2p-mac zenshare-cli.exe pair --secs 420`
+2. 手机：进真正的「WLAN 直连」，等列表出现 `HUMANMUSIC`，点它
+3. 手机状态依次变为「可用 → 已邀请 → 已连接」
+4. 电脑侧 `CustomPairing` 会报 `status=19`，**这是正常的、不影响结果**——因为 `SetPreferredPairingProcedure(Invitation)` 走的是 Invitation 流程，不依赖 WPS PIN。随后 `Accepted Wi-Fi Direct P2P peer connection` 才是真正的成功标志。
+5. 持久组落盘后，`pair` 可以退出；`numPersistentGroup` 保持 1，主网不被切换。
+
+**推论：此前所有 PIN 相关努力（§12–§13.7）都是在错误的前置条件下做无用功。** 真正缺的从不是 PIN，而是「手机侧主动邀请 + 正确的 P2P beacon」，PIN 压根不参与。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -630,5 +658,6 @@ ssh HOST 'adb -s SERIAL shell am start -n com.android.settings/.Settings\$WifiP2
 | （本次） | 手动配对不可行（手机发现不了 Windows），改试 DisplayPin | §13.6 |
 | （本次） | DisplayPin 被拒(16)，改为串行化配对会话 | §13.7 |
 | （本次） | 判定该机型不走标准 WPS PIN，配对路径穷尽 | §13.8 |
+| （本次） | **突破**：手机主动邀请 + P2pMacAutoGo，持久组落盘 | §13.10 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |

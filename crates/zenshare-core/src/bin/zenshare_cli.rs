@@ -884,17 +884,21 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
     install_pairing_pin_provider(pin.as_deref(), pin_timeout_secs)?;
 
     println!("启动 Wi-Fi Direct 组主（配对助手模式，最长 {secs} 秒）…");
-    // LegacyCustom (not P2pMacAutoGo): an autonomous GO with an empty SSID advertises
-    // no joinable group, so the phone's "WLAN 直连" list stays empty and manual
-    // pairing is impossible. LegacyCustom publishes a real group SSID + PSK that the
-    // phone can join, which is what creates the persistent group.
-    let ap = match WinRtWifiDirectAp::start_with_mode(
-        PAIR_GROUP_SSID,
-        PAIR_GROUP_PSK,
-        WfdStartMode::LegacyCustom,
-    )
-    .await
-    {
+    // Mode is selectable because the two advertise differently:
+    // - LegacyCustom publishes a real group SSID + PSK, but its beacon carries no
+    //   P2P IE, so the phone's *P2P* scanner ignores it (measurably visible only to a
+    //   normal WLAN scan, 2.4G ch1 @ -24 dBm on 2026-12-13 00:30).
+    // - P2pMacAutoGo advertises as a true P2P device with no joinable SSID.
+    // `ZENSHARE_WFD_MODE=p2p-mac|legacy-custom` picks; default keeps the joinable
+    // group so the phone at least has something it can connect to.
+    let mode = zenshare_transport::windows_wfd::wfd_start_mode_override_from_env()
+        .unwrap_or(WfdStartMode::LegacyCustom);
+    let (ssid, psk) = match mode {
+        WfdStartMode::LegacyCustom => (PAIR_GROUP_SSID, PAIR_GROUP_PSK),
+        WfdStartMode::P2pMacAutoGo => ("", ""),
+    };
+    println!("组主模式：{mode:?}");
+    let ap = match WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await {
         Ok(ap) => ap,
         Err(err) => {
             // A just-torn-down group leaves the virtual adapter busy for a few
@@ -902,13 +906,9 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
             // send path performs.
             println!("首次启动失败（{err}），等 4 秒重试一次…");
             tokio::time::sleep(Duration::from_secs(4)).await;
-            WinRtWifiDirectAp::start_with_mode(
-                PAIR_GROUP_SSID,
-                PAIR_GROUP_PSK,
-                WfdStartMode::LegacyCustom,
-            )
-            .await
-            .context("启动 Wi-Fi Direct 组主失败（重试后仍失败）")?
+            WinRtWifiDirectAp::start_with_mode(ssid, psk, mode)
+                .await
+                .context("启动 Wi-Fi Direct 组主失败（重试后仍失败）")?
         }
     };
 
