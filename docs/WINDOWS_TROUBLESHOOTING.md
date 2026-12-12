@@ -467,6 +467,23 @@ WiFiDirectDevice::FromIdAsync failed
 
 用法：先在电脑上启动脚本，再发送文件；脚本打印 `PIN 已注入` 后，配对回调应在 5 秒内拿到 PIN。
 
+### 13.3 19:59 发送：V1 提前启动的真因是 GATT 瞬态失败，不是 PIN
+
+这次日志里根本没有 `CustomPairing`，V1 却在发送后 1.5 秒启动：
+
+- `11:59:38.694` 预热的 WFD 虚拟网卡在 Start 前已经 Up（上一轮 P2P 组未完全释放）
+- `11:59:40.714` `CHAR_STATUS` 读取返回 `GattCommunicationStatus(3)`（Unreachable）
+- `11:59:43.751` `[SEND] Xiaomi concurrent MTA P2P did not connect; falling back to 0x038F MiShare V1`
+- `11:59:45.250` V1 `ap_mishare_5b0b` 启动
+
+所以不是“配对未失败就开热点”，而是 **MTA 在配对开始前就因旧组残留的 BLE/GATT 瞬态错误被判死**，回退逻辑立刻切到 V1。手机随后弹出的“加入热点邀请”是 V1 启动后的结果。
+
+修复：
+
+- 新增 `should_retry_mta_after_transient_ble()`：仅当错误是 `TransferError::Ble`、尚未接受 TCP、且未取消时触发。
+- `run_xiaomi_mta_with_transient_retry()`：遇到上述错误先等 4 秒让旧 P2P 组释放，再用**不使用旧预热 bundle** 的方式重试 MTA 一次；重试仍失败才走 V1。
+- 回归测试 `transient_ble_failure_retries_before_v1_fallback`。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -479,5 +496,6 @@ WiFiDirectDevice::FromIdAsync failed
 | `ef2037a` | ProvidePin 改为 AcceptWithPin（空 PIN 仍失败） | §11 |
 | （本次） | `zenshare-cli pair` 自绘 PIN 配对助手 | §12 |
 | （本次） | 发送时控制台 PIN 提示 + 30s 回退窗口 | §13 |
+| （本次） | 瞬态 BLE 失败先重试 MTA，避免提前切 V1 | §13.3 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |

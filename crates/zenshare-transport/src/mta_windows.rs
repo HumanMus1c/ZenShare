@@ -727,6 +727,17 @@ fn should_run_xiaomi_p2p_warmup(
         && !skip_env
 }
 
+/// A BLE failure before TCP accept is often a stale P2P group still tearing
+/// down (observed as `CHAR_STATUS GattCommunicationStatus(3)` on 2026-12-12).
+/// Retry MTA once after a short grace instead of immediately switching to V1.
+fn should_retry_mta_after_transient_ble(
+    err: &TransferError,
+    tcp_accepted_before_err: bool,
+    cancelled: bool,
+) -> bool {
+    !tcp_accepted_before_err && !cancelled && matches!(err, TransferError::Ble(_))
+}
+
 fn should_fallback_to_xiaomi_mishare(err: &TransferError, tcp_accepted_before_err: bool) -> bool {
     if tcp_accepted_before_err {
         return false;
@@ -889,6 +900,53 @@ pub(crate) async fn run_send_files(
     }
 }
 
+async fn run_xiaomi_mta_with_transient_retry(
+    local_device_name: String,
+    mta_peer: LivePeer,
+    paths: Vec<PathBuf>,
+    cancel: TransferCancelToken,
+    events_tx: mpsc::UnboundedSender<TransferEvent>,
+    connect_timeout: Duration,
+    prewarmed: Option<PrewarmBundle>,
+) -> Result<TransferOutcomeInfo, (TransferError, bool)> {
+    let peer_name = mta_peer.name.clone();
+    let mut attempt = run_send_generic_mta_with_options(
+        local_device_name.clone(),
+        mta_peer.clone(),
+        paths.clone(),
+        cancel.clone(),
+        events_tx.clone(),
+        connect_timeout,
+        prewarmed,
+    )
+    .await;
+
+    if let Err((err, tcp_accepted)) = &attempt
+        && should_retry_mta_after_transient_ble(err, *tcp_accepted, cancel.is_cancelled())
+    {
+        warn!(
+            peer = %peer_name,
+            error = %err,
+            "[WIFI] Transient BLE/GATT failure before pairing; waiting for stale P2P group teardown and retrying MTA once"
+        );
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        if cancel.is_cancelled() {
+            return Err((TransferError::Cancelled, false));
+        }
+        attempt = run_send_generic_mta_with_options(
+            local_device_name,
+            mta_peer,
+            paths,
+            cancel,
+            events_tx,
+            connect_timeout,
+            None,
+        )
+        .await;
+    }
+    attempt
+}
+
 async fn run_send_xiaomi_auto(
     ble_bus: Arc<BleRadioBus>,
     local_device_name: String,
@@ -915,7 +973,7 @@ async fn run_send_xiaomi_auto(
         } else {
             WS_CONNECT_TIMEOUT
         };
-        match run_send_generic_mta_with_options(
+        match run_xiaomi_mta_with_transient_retry(
             local_device_name.clone(),
             mta_peer,
             paths.clone(),
@@ -1968,6 +2026,35 @@ mod tests {
         ));
         assert!(!should_fallback_to_xiaomi_mishare(
             &TransferError::InvalidFiles("missing".to_owned()),
+            false
+        ));
+    }
+
+    #[test]
+    fn transient_ble_failure_retries_before_v1_fallback() {
+        assert!(should_retry_mta_after_transient_ble(
+            &TransferError::Ble("CHAR_STATUS GattCommunicationStatus(3)".to_owned()),
+            false,
+            false
+        ));
+        assert!(!should_retry_mta_after_transient_ble(
+            &TransferError::Ble("CHAR_STATUS GattCommunicationStatus(3)".to_owned()),
+            true,
+            false
+        ));
+        assert!(!should_retry_mta_after_transient_ble(
+            &TransferError::Ble("CHAR_STATUS GattCommunicationStatus(3)".to_owned()),
+            false,
+            true
+        ));
+        assert!(!should_retry_mta_after_transient_ble(
+            &TransferError::WifiDirect("aborted".to_owned()),
+            false,
+            false
+        ));
+        assert!(!should_retry_mta_after_transient_ble(
+            &TransferError::Timeout("ws timeout".to_owned()),
+            false,
             false
         ));
     }
