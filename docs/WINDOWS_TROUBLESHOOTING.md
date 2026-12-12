@@ -1,6 +1,6 @@
 # ZenShare Windows 排障记录
 
-本文按时间顺序记录 ZenShare Windows 客户端真机排障的**现象、根因、验证证据与修复**，供后续回归与二次开发参考。所有结论均来自 HUMANMUSIC 真机（`192.168.10.2`，Intel AX200）日志与 adb / WinRT 实测，而非推测。
+本文按时间顺序记录 ZenShare Windows 客户端真机排障的**现象、根因、验证证据与修复**，供后续回归与二次开发参考。所有结论均来自 HUMANMUSIC 真机（当前 `192.168.10.3`，2026-12-12 前为 `192.168.10.2`；Intel AX200）日志与 adb / WinRT 实测，而非推测。
 
 日志约定：HUMANMUSIC 上 ZenShare 日志位于 `C:\Users\SilverT1ger\.local\state\zenshare\zenshare.log`；本地分析副本保存在 `dist/remote-logs-*/`。
 

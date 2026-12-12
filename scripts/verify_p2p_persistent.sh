@@ -14,11 +14,11 @@
 #   ./verify_p2p_persistent.sh watch [secs]  监控主网 SSID 变化（默认 90s）
 #   ./verify_p2p_persistent.sh all           等待 -> 快照 -> 监控
 #
-# 依赖：本机能 ssh 到 HUMANMUSIC(192.168.10.2)，远端 adb 在 PATH 中。
+# 依赖：本机能 ssh 到 HUMANMUSIC(192.168.10.3)，远端 adb 在 PATH 中。
 # ---------------------------------------------------------------
 set -uo pipefail
 
-HOST="Hum00n@192.168.10.2"
+HOST="Hum00n@192.168.10.3"
 KEY="$HOME/.ssh/autoclaim_remote_ed25519"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -i "$KEY")
 OUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/dist/p2p-checks"
