@@ -523,6 +523,20 @@ WiFiDirectDevice::FromIdAsync failed
 
 结论：这台 15 Pro 的 MiShare 走的是**手机侧显示 PIN + 手机侧等待确认**的 ceremony，与 WinRT 报的 `ProvidePin`（Windows 负责提供 PIN）方向相反，两端互等，PIN 验证不可能完成。自动配对这条路在该机型上无法走通，改为**手机端手动配对一次**建立持久组（Mi 10S 的 `DIRECT-WIHUMANMUSICmsGI` 即由此而来）。
 
+### 13.6 23:40 改试 DisplayPin：让 Windows 生成 PIN
+
+§13.5 已证明 `ProvidePin`（Windows 向用户索要手机上的 PIN）在这台 15 Pro 上永远走不通。剩下的唯一未验证组合是反向 ceremony：**Windows 生成 PIN 并显示，用户在手机上输入**。
+
+实现要点：
+
+- `pair_p2p_device_with_kinds(kinds, methods)` 把「ceremony」与「WPS 配置方法偏好」参数化；`pair_p2p_device_custom` 与 `pair_p2p_device_display_pin` 都只是它的预设。
+- `pair_p2p_device_display_pin` 只传 `DevicePairingKinds(DisplayPin)` 且配置方法只留 `DisplayPin`——若仍把 `ProvidePin` 放进 accepted kinds，WinRT 会再次选 `ProvidePin`，等于白试。
+- 未配对连接请求优先走 DisplayPin；只有它在 **5 秒内**直接失败（ceremony 不被支持）才回退旧的 `ProvidePin` 流程。长时间僵持不回退，否则会叠两个弹窗并撞穿发送超时。
+- `handle_custom_pairing_requested` 里 `DisplayPin` 且 `pin` 非空时调用 `set_pairing_pin_display` 钩子，由 `pairing_console` 弹出「ZenShare 配对 PIN」窗口显示该数字；随后 `Accept()` 立即返回，让手机可以开始输入。
+- 回归测试 `display_pin_ceremony_is_isolated_from_provide_pin`。
+
+**同时确认的硬限制**：手机「WLAN 直连」的 `discoverPeers` 看不到 Windows 的 autonomous GO（已实测 `API_P2P_DISCOVER_PEERS toggleState=true` 但列表为空），所以手动配对在本机不可行；手机 MiShare 能连到 Windows 是因为它用 0x038F BLE 通道拿到 P2P MAC 后直连，不走 discover。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -538,5 +552,6 @@ WiFiDirectDevice::FromIdAsync failed
 | （本次） | 瞬态 BLE 失败先重试 MTA，避免提前切 V1 | §13.3 |
 | （本次） | PIN 对话框 20s→150s，WSS 40s→165s，不再打断输入 | §13.4 |
 | （本次） | 判定 ProvidePin 方向与 15 Pro 相反，改走手动配对 | §13.5 |
+| （本次） | 手动配对不可行（手机发现不了 Windows），改试 DisplayPin | §13.6 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |
