@@ -13,6 +13,7 @@ use gpui_kit::{
 use zenshare_core::config::{Appearance, LogLevel};
 
 use crate::theme::Theme;
+use crate::views::pairing_guide::P2pPairingState;
 use crate::views::root::ZenShareRoot;
 
 pub fn render(
@@ -33,6 +34,7 @@ pub fn render(
         .child(general_group(root, cx))
         .child(receive_group(root, cx))
         .child(context_menu_group(root, cx))
+        .child(p2p_pairing_group(root, cx))
         .child(network_firewall_group(root, cx))
         .child(diagnostics_group(root, cx))
         .child(protocol_group(root, cx))
@@ -251,6 +253,53 @@ fn context_menu_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> im
             status_badge(cm.win11_sparse_registered, root.win11_menu_busy, cx),
             win11_desc,
             win11_action_btn,
+            cx,
+        ))
+}
+
+fn p2p_pairing_group(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
+    let pairing_active = root.p2p_pairing.is_active();
+    let pairing_succeeded = matches!(root.p2p_pairing, P2pPairingState::Succeeded { .. });
+    let transfer_busy = root
+        .active_transfer
+        .as_ref()
+        .is_some_and(|t| !t.phase.is_terminal());
+
+    let btn = if pairing_active {
+        Button::new("btn-settings-p2p-pairing")
+            .outline()
+            .small()
+            .label("停止引导")
+    } else {
+        Button::new("btn-settings-p2p-pairing")
+            .primary()
+            .small()
+            .disabled(transfer_busy)
+            .label("开始配对引导")
+    }
+    .on_click(cx.listener(move |this, _, _, cx| {
+        if pairing_active {
+            this.stop_p2p_pairing(cx);
+        } else {
+            this.start_p2p_pairing(cx);
+        }
+    }));
+
+    GroupBox::new()
+        .id("group-p2p-pairing")
+        .outline()
+        .title("免切网直连配对")
+        .child(status_control_row(
+            "一次性 Wi-Fi Direct 持久组配对",
+            status_badge_labeled(
+                pairing_succeeded,
+                pairing_active,
+                "已完成",
+                root.p2p_pairing.badge_label(),
+                cx,
+            ),
+            "在手机「设置 → WLAN → WLAN 直连」点选本机一次（无需输入 PIN），建好持久组后发送不再切热点",
+            btn,
             cx,
         ))
 }

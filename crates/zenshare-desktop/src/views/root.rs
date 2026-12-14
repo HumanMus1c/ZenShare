@@ -30,6 +30,7 @@ use zenshare_mta::{OemBrand, PeerPresence, ReceiveHealth, ScanHealth, TransferPh
 
 use crate::i18n::phase_label_for_direction;
 use crate::theme::Theme;
+use crate::views::pairing_guide::{self, P2pPairingState, PairingStopGuard};
 use crate::views::{console_view, devices_view, history_view, settings_view};
 use crate::wifi_qr::HotspotQr;
 
@@ -62,6 +63,8 @@ pub struct ZenShareRoot {
     pub local_selected_bytes: u64,
     pub hotspot_qr: Option<HotspotQr>,
     pub active_transfer: Option<ActiveTransfer>,
+    pub p2p_pairing: P2pPairingState,
+    p2p_pairing_stop: PairingStopGuard,
     pub history: Vec<TransferRecord>,
     pub config: Config,
     pub context_menu: ContextMenuStatus,
@@ -132,6 +135,8 @@ impl ZenShareRoot {
             local_selected_bytes: 0,
             hotspot_qr: None,
             active_transfer: initial.active_transfer,
+            p2p_pairing: P2pPairingState::Idle,
+            p2p_pairing_stop: PairingStopGuard::default(),
             history: initial.history,
             config: initial.config,
             context_menu: context_menu::query_status(),
@@ -341,6 +346,9 @@ impl ZenShareRoot {
     }
 
     pub fn send_to_peer(&mut self, peer_key: String, cx: &mut Context<Self>) {
+        if self.p2p_pairing.is_active() {
+            self.stop_p2p_pairing(cx);
+        }
         let existing_files = if let Some(intent) = &self.pending_intent
             && !intent.files.is_empty()
         {
@@ -511,6 +519,84 @@ impl ZenShareRoot {
         let next = !matches!(self.status.receive, ReceiveHealth::Listening);
         info!(next, "[UI] Toggled receiving");
         self.update_config(|cfg| cfg.receive_enabled = next, false, cx);
+    }
+
+    pub fn start_p2p_pairing(&mut self, cx: &mut Context<Self>) {
+        let transfer_busy = self
+            .active_transfer
+            .as_ref()
+            .is_some_and(|t| !t.phase.is_terminal());
+        if transfer_busy {
+            self.toast = Some("请等待当前传输完成后再开始配对引导".to_owned());
+            cx.notify();
+            return;
+        }
+        if self.p2p_pairing.is_active() {
+            return;
+        }
+
+        self.p2p_pairing = P2pPairingState::Starting;
+        self.toast = None;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        self.p2p_pairing_stop.arm(stop_tx);
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<P2pPairingState>();
+        let demo = self.demo;
+
+        drop(self.rt.spawn(async move {
+            if demo {
+                pairing_guide::run_mock_pairing_session(ev_tx, stop_rx).await;
+                return;
+            }
+            #[cfg(target_os = "windows")]
+            pairing_guide::run_windows_pairing_session(ev_tx, stop_rx).await;
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = stop_rx;
+                let _ = ev_tx.send(P2pPairingState::Failed {
+                    message: "免切网配对引导仅支持 Windows".to_owned(),
+                });
+            }
+        }));
+
+        cx.spawn(async move |this, app| {
+            while let Some(next_state) = ev_rx.recv().await {
+                let terminal = matches!(
+                    next_state,
+                    P2pPairingState::Succeeded { .. } | P2pPairingState::Failed { .. }
+                );
+                if this
+                    .update(app, |view, cx| {
+                        view.p2p_pairing = next_state;
+                        if terminal {
+                            view.p2p_pairing_stop.clear();
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn stop_p2p_pairing(&mut self, cx: &mut Context<Self>) {
+        self.p2p_pairing_stop.stop();
+        self.p2p_pairing = P2pPairingState::Idle;
+        cx.notify();
+    }
+
+    pub fn simulate_mock_p2p_paired(&mut self, cx: &mut Context<Self>) {
+        if !self.demo || !self.p2p_pairing.is_active() {
+            return;
+        }
+        self.p2p_pairing_stop.stop();
+        self.p2p_pairing = P2pPairingState::Succeeded {
+            peer_name: "Xiaomi 15 Pro (Mock)".to_owned(),
+        };
+        cx.notify();
     }
 
     pub fn respond_incoming(&mut self, offer_id: u64, accept: bool, cx: &mut Context<Self>) {
@@ -1050,6 +1136,10 @@ impl Render for ZenShareRoot {
                         .child(Tab::new().label("控制台")),
                 ),
             );
+
+        if self.p2p_pairing.is_visible() {
+            root = root.child(pairing_guide::render_card(self, cx));
+        }
 
         if let Some(prompt) = &self.incoming_prompt {
             root = root.child(Self::render_incoming_prompt_card(prompt, cx));

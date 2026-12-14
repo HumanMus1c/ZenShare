@@ -47,7 +47,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(render_receiver_strip(root, cx));
+        .child(render_receiver_strip(root, transfer_busy, cx));
 
     if let Some(warning) = radio_warning(root) {
         content = content.child(warning_banner(warning, None, cx));
@@ -114,7 +114,11 @@ pub fn render(
     content
 }
 
-fn render_receiver_strip(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) -> impl IntoElement {
+fn render_receiver_strip(
+    root: &ZenShareRoot,
+    transfer_busy: bool,
+    cx: &mut Context<ZenShareRoot>,
+) -> impl IntoElement {
     let listening = matches!(root.status.receive, ReceiveHealth::Listening);
     let (dot_color, title, sub) = match &root.status.receive {
         ReceiveHealth::Listening => (
@@ -182,6 +186,15 @@ fn render_receiver_strip(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) ->
                 ),
         );
 
+    row.child(render_receiver_actions(root, listening, transfer_busy, cx))
+}
+
+fn render_receiver_actions(
+    root: &ZenShareRoot,
+    listening: bool,
+    transfer_busy: bool,
+    cx: &mut Context<ZenShareRoot>,
+) -> impl IntoElement {
     let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
     if root.status.is_mock() && listening {
         actions = actions.child(
@@ -194,20 +207,39 @@ fn render_receiver_strip(root: &ZenShareRoot, cx: &mut Context<ZenShareRoot>) ->
                 })),
         );
     }
-    actions = actions.child(
-        Button::new("btn-toggle-receive")
-            .outline()
-            .small()
-            .label(if listening {
-                "暂停接收"
-            } else {
-                "开启接收"
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_receiving(cx);
-            })),
-    );
-    row.child(actions)
+    let pairing_active = root.p2p_pairing.is_active();
+    actions
+        .child(
+            Button::new("btn-p2p-pairing-guide")
+                .outline()
+                .small()
+                .disabled(transfer_busy && !pairing_active)
+                .label(if pairing_active {
+                    "停止配对"
+                } else {
+                    "免切网配对"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if pairing_active {
+                        this.stop_p2p_pairing(cx);
+                    } else {
+                        this.start_p2p_pairing(cx);
+                    }
+                })),
+        )
+        .child(
+            Button::new("btn-toggle-receive")
+                .outline()
+                .small()
+                .label(if listening {
+                    "暂停接收"
+                } else {
+                    "开启接收"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_receiving(cx);
+                })),
+        )
 }
 
 fn warning_banner(message: String, action: Option<AnyElement>, cx: &App) -> impl IntoElement {

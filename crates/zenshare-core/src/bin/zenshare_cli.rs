@@ -104,23 +104,23 @@ enum Commands {
         )]
         simulate_mock: bool,
     },
-    /// Start a Wi-Fi Direct group owner and finish one-time WPS pairing in this console
+    /// Start a Wi-Fi Direct group owner for one-time Invitation pairing (no PIN by default)
     Pair {
         #[arg(
             long,
             default_value_t = 120,
-            help = "Seconds to keep the group owner online for the phone to pair"
+            help = "Seconds to keep the group owner online for the phone to connect"
         )]
         secs: u64,
         #[arg(
             long,
-            help = "Pre-fill the WPS PIN shown on the phone (otherwise read from stdin)"
+            help = "Optional WPS PIN for legacy peers that still request ProvidePin"
         )]
         pin: Option<String>,
         #[arg(
             long,
             default_value_t = 8,
-            help = "Seconds to wait for a PIN typed in the console"
+            help = "Seconds to wait for a fallback PIN typed in the console"
         )]
         pin_timeout_secs: u64,
     },
@@ -877,9 +877,7 @@ const PAIR_GROUP_PSK: &str = "zenshare2026";
 /// unattended sends REINVOKE without switching the phone's main Wi-Fi.
 #[cfg(target_os = "windows")]
 async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> Result<()> {
-    use zenshare_transport::windows_wfd::{
-        WfdStartMode, WinRtWifiDirectAp, query_wifi_direct_adapter,
-    };
+    use zenshare_transport::windows_wfd::{WfdStartMode, start_pairing_group_owner};
 
     install_pairing_pin_provider(pin.as_deref(), pin_timeout_secs)?;
 
@@ -893,34 +891,18 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
     // `ZENSHARE_WFD_MODE=legacy-custom` falls back for peers that need a joinable AP.
     let mode = zenshare_transport::windows_wfd::wfd_start_mode_override_from_env()
         .unwrap_or(WfdStartMode::P2pMacAutoGo);
-    let (ssid, psk) = match mode {
-        WfdStartMode::LegacyCustom => (PAIR_GROUP_SSID, PAIR_GROUP_PSK),
-        WfdStartMode::P2pMacAutoGo => ("", ""),
-    };
     println!("组主模式：{mode:?}");
-    let ap = match WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await {
-        Ok(ap) => ap,
-        Err(err) => {
-            // A just-torn-down group leaves the virtual adapter busy for a few
-            // seconds; WinRT then aborts the new advertisement. Same retry the
-            // send path performs.
-            println!("首次启动失败（{err}），等 4 秒重试一次…");
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            WinRtWifiDirectAp::start_with_mode(ssid, psk, mode)
-                .await
-                .context("启动 Wi-Fi Direct 组主失败（重试后仍失败）")?
-        }
-    };
+    let (ap, host) = start_pairing_group_owner(mode, PAIR_GROUP_SSID, PAIR_GROUP_PSK)
+        .await
+        .context("启动 Wi-Fi Direct 组主失败")?;
 
-    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".to_owned());
-    let adapter = query_wifi_direct_adapter();
-    let (group_ssid, group_psk) = ap.active_credentials();
+    let hostname = &host.device_name;
     println!();
     println!("本机 Wi-Fi Direct 名称：{hostname}");
-    if let Some(mac) = adapter.p2p_device_mac {
+    if let Some(mac) = &host.p2p_device_mac {
         println!("本机 P2P 设备 MAC：{mac}");
     }
-    if mode == WfdStartMode::LegacyCustom {
+    if let (Some(group_ssid), Some(group_psk)) = (&host.legacy_ssid, &host.legacy_psk) {
         println!("直连组名（SSID）：{group_ssid}");
         println!("直连组密码：{group_psk}");
         println!();
@@ -938,7 +920,7 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
         println!("注意：必须用「{hostname}」名字点连接，不要走「加入热点」邀请。");
     }
     println!();
-    println!("本终端会打印配对事件；出现「Paired」即持久组已建立。");
+    println!("本终端会打印配对事件；出现「PeerConnected」或「Paired」即持久组已建立。");
     println!();
 
     let pair_status = ap.pair_status();
@@ -947,8 +929,8 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
     while Instant::now() < deadline {
         let mut paired = false;
         for event in pair_status.drain() {
-            println!("[配对] {event}");
-            paired |= event.contains("Paired");
+            println!("[配对] {}", event.summary());
+            paired |= event.is_success();
         }
         let (publisher_status, _) = ap.status_snapshot();
         if publisher_status != last_publisher_status {
@@ -966,7 +948,9 @@ async fn handle_pair(secs: u64, pin: Option<String>, pin_timeout_secs: u64) -> R
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    bail!("配对助手超时：未收到 Paired 结果。可加长 --secs 后重试，并检查手机侧 WPS 弹窗。")
+    bail!(
+        "配对助手超时：未收到手机连接或 Paired 结果。可加长 --secs 后重试，并检查手机「WLAN 直连」列表。"
+    )
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -768,6 +768,17 @@ provider="0xFFFF"   -> Aborted(3) / StartedWithoutAllData(4)
 
 **代码处置**：所有诊断实验代码（`ZENSHARE_BLE_LOCAL_NAME` 开关、raw publisher、DataSection 构造、相关单测）已回滚删除，恢复 §13.11 之前的干净生产版本；`cargo check` 通过。本文档保留完整实验记录供后续参考。
 
+### 13.13 收敛 165 秒 PIN 死等与桌面端免切网配对引导
+
+**遗留根因**：
+1. §13.10 已证实小米/HyperOS 持久组建立依靠手机在「WLAN 直连」主动邀请连接（Invitation 流程），不需要 WPS PIN；但主程序仍残留 `pairing_console.rs` 的 `150s` PowerShell `InputBox` 注册以及 `165s` 的 `XIAOMI_MTA_FALLBACK_WS_TIMEOUT`，导致未配对设备首次发送时会弹无用输入框并空等近三分钟才回退 V1 热点。
+2. `PairStatus` 此前只记录 `CustomPairing` 结果文本；在 Invitation 流程中 `CustomPairing` 可能返回 `Failed(19)`，真正代表持久组已就绪的信号是 `WiFiDirectDevice::FromIdAsync` 成功（`Accepted Wi-Fi Direct P2P peer connection`），导致配对引导无法自动判定成功。
+
+**修复与改进**：
+- 删除 `crates/zenshare-transport/src/pairing_console.rs` 及 `ZenShare.exe` 启动时的 `install_pairing_dialog_provider(150s)` 调用；`mta_windows.rs` 的 `XIAOMI_MTA_FALLBACK_WS_TIMEOUT` 收敛回 `18s`（单测守卫上限 `<= 20s`），已配对设备数秒内 REINVOKE，未配对设备约 18 秒即切入 V1 热点。
+- `windows_wfd.rs` 将 `PairStatus` 升级为结构化 `PairEvent`（`PeerConnected` / `Paired` / `Note`），在 `open_and_record_wfd_device` 成功时立即写入 `PeerConnected`；新增共享辅助 `start_pairing_group_owner`（先调用 `cancel_xiaomi_prewarm(None)` 避免与发送预热抢 WFD 广播，再按 `P2pMacAutoGo` 启动并在 `Aborted` 瞬态下重试一次），供 `zenshare-cli pair` 与桌面端共用。
+- `zenshare-desktop` 新增 `views/pairing_guide.rs`：设备页与设置页均可一键开启「免切网配对」引导卡片（120 秒窗口、`PairingStopGuard` 在关窗/发起发送时自动停播、`--mock` 下支持「模拟手机已连接」演示）；同步更新 `zh-CN.toml` / `en.toml` 中的热点提示文案。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -788,5 +799,7 @@ provider="0xFFFF"   -> Aborted(3) / StartedWithoutAllData(4)
 | （本次） | 判定该机型不走标准 WPS PIN，配对路径穷尽 | §13.8 |
 | （本次） | **突破**：手机主动邀请 + P2pMacAutoGo，持久组落盘 | §13.10 |
 | （本次） | 「未识别设备」确认为 Windows BLE API 限制，已回滚 | §13.11 |
+| `935798d` | HyperConnect 白盒分析与 GAP LocalName 实验结案 | §13.12 |
+| （本次） | 移除 165s PIN 死等（收敛至 18s）+ 桌面端免切网配对引导 | §13.13 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |

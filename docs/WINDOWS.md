@@ -85,7 +85,7 @@ zenshare-cli.exe context-menu uninstall
 >
 > **v1 热点二维码**：向小米手机发送并进入等待接收阶段后，活动传输卡片会显示当前 `ap_mishare_xxxx` 的 Wi-Fi 入网二维码（`WIFI:T:WPA;S:...;P:...;;`）；手机扫码加入该热点，再回到小米互传通知点「接收」，传输仍走原生 MiShare HTTPS，不创建网页服务。v1 是普通 SoftAP，手机主 Wi-Fi 会切到该热点。标准 MTA 的 `P2pMacAutoGo` 通道可以在手机已有 Wi-Fi Direct 持久组时静默 `REINVOKE`，不切主网；未配对的手机首次仍会回退到这个热点。
 >
-> **一次性配对助手**：对从未与电脑建立 Wi-Fi Direct 持久组的手机（例如 Xiaomi 15 Pro），可先运行 `zenshare-cli.exe pair --secs 180`，按终端提示在手机「WLAN 直连」里连接本机；若手机显示 PIN，在终端输入（或提前用 `--pin 12345678` 给出），若终端打印 PIN，则输入到手机。配对成功后手机侧持久组落盘，后续发送默认走不切主网的 P2P-MAC 通道。经典 Windows 程序没有 UWP 系统配对弹窗，PIN 交互由 ZenShare 终端完成，详见 `docs/WINDOWS_TROUBLESHOOTING.md` §12。
+> **一次性免切网配对**：对从未与电脑建立 Wi-Fi Direct 持久组的手机（例如 Xiaomi 15 Pro），可在桌面端设备页点击**「免切网配对」**（或设置页「开始配对引导」），或运行命令行 `zenshare-cli.exe pair --secs 120`。默认使用 `P2pMacAutoGo` 广播本机名称，只需在手机「设置 → WLAN → WLAN 直连」点选本机一次即可完成 Invitation 建组，**全程无需输入 PIN**；建好持久组后，后续发送将自动走不切主网的直连通道。若仅需针对旧款需要 WPS PIN 的设备兼容输入，命令行仍保留可选 `--pin` 参数，详见 `docs/WINDOWS_TROUBLESHOOTING.md` §13.10–§13.13。
 >
 > 稳定性细节：二维码使用 WinRT 回读的实际 SoftAP SSID/密码（派生值被驱动改写时会告警）；HTTPS 服务绑定成功后才发出热点事件；二维码在「等待接收」和「等待手机入网」两个阶段都保持显示；v1 接受等待 120 秒、入网等待 90 秒；连续发送时若上一轮 Wi-Fi Direct 虚拟网卡尚未释放，会先等待其下线，并在发布器被中止时重试一次；软 AP 无 IPv4 时会额外等待 DHCP 就绪。
 

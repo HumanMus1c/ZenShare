@@ -245,33 +245,6 @@ fn pairing_pin_provider() -> Option<&'static PairingPinProvider> {
 /// fails with `Failed(19)` almost instantly and tears down the live session.
 static PAIRING_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// Hook used to surface a Windows-generated PIN that the user must type on the phone.
-///
-/// `DisplayPin` / `ConfirmPinMatch` mean *we* own the PIN and the peer types it.
-/// Logging it is not enough: a tray app has no console, so the PIN must be shown
-/// in a real window or the user has nothing to type.
-type PairingPinDisplay = Arc<dyn Fn(&str) + Send + Sync>;
-
-static PAIRING_PIN_DISPLAY: OnceLock<Mutex<Option<PairingPinDisplay>>> = OnceLock::new();
-
-/// Install the hook that renders a Windows-generated PIN for the user.
-pub fn set_pairing_pin_display(display: PairingPinDisplay) {
-    let slot = PAIRING_PIN_DISPLAY.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(display);
-    }
-}
-
-fn display_pin_to_user(pin: &str) {
-    let Some(slot) = PAIRING_PIN_DISPLAY.get() else {
-        return;
-    };
-    let hook = slot.lock().ok().and_then(|guard| guard.as_ref().cloned());
-    if let Some(hook) = hook {
-        hook(pin);
-    }
-}
-
 /// Answer chosen by the guided pairing helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GuidedPairingAnswer {
@@ -335,17 +308,6 @@ fn handle_custom_pairing_requested(args: &DevicePairingRequestedEventArgs) {
     let kind = args.PairingKind().ok();
     let pin = args.Pin().ok().map(|s| s.to_string_lossy());
     info!(?kind, ?pin, "[WIFI] CustomPairing PairingRequested");
-
-    // Windows owns the PIN in DisplayPin / ConfirmPinMatch: the peer types it.
-    // Surface it in a window, otherwise the user is waiting for a PIN that only
-    // exists in a log file nobody can see.
-    if let (Some(k), Some(p)) = (kind.as_ref(), pin.as_deref())
-        && !p.is_empty()
-        && (k.contains(DevicePairingKinds::DisplayPin)
-            || k.contains(DevicePairingKinds::ConfirmPinMatch))
-    {
-        display_pin_to_user(p);
-    }
 
     // Guided helper: ask the console for a PIN instead of assuming Windows will
     // show a dialog. Classic desktop/console apps do not get the UWP consent UI.
@@ -458,18 +420,23 @@ fn pair_p2p_device_with_kinds(
                 status,
                 Some(DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired)
             );
-            pair_status.record(format!(
-                "{peer_name}: {} ({status:?})",
-                if ok { "Paired" } else { "pairing failed" }
-            ));
-            if !ok {
+            if ok {
+                pair_status.record(PairEvent::Paired {
+                    device_name: peer_name,
+                });
+            } else {
+                pair_status.record(PairEvent::Note(format!(
+                    "{peer_name}: pairing status {status:?}"
+                )));
                 warn!(?status, "[WIFI] CustomPairing did not reach Paired status");
             }
             ok
         }
         Err(err) => {
             warn!(error = %err, ?kinds, "[WIFI] CustomPairing PairWithProtectionLevelAndSettingsAsync failed");
-            pair_status.record(format!("{peer_name}: pairing failed ({err})"));
+            pair_status.record(PairEvent::Note(format!(
+                "{peer_name}: pairing failed ({err})"
+            )));
             false
         }
     };
@@ -507,36 +474,147 @@ fn pair_p2p_device_display_pin(dev_info: &DeviceInformation, pair_status: &PairS
     )
 }
 
-/// Pairing events observed by a guided pairing session.
-#[derive(Debug, Clone, Default)]
-pub struct PairStatus {
-    events: Arc<Mutex<Vec<String>>>,
+/// Structured pairing event emitted during a guided Wi-Fi Direct pairing session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairEvent {
+    /// Authoritative success signal (§13.10): `WiFiDirectDevice::FromIdAsync` accepted the peer.
+    PeerConnected { device_name: String },
+    /// `CustomPairing` completed with `Paired` or `AlreadyPaired`.
+    Paired { device_name: String },
+    /// Informational diagnostic (e.g. `CustomPairing` returned `Failed(19)` during Invitation flow).
+    Note(String),
 }
 
-impl PairStatus {
-    fn record(&self, event: impl Into<String>) {
-        if let Ok(mut guard) = self.events.lock() {
-            guard.push(event.into());
+impl PairEvent {
+    /// Whether this event indicates that a persistent Wi-Fi Direct group was established or reused.
+    #[must_use]
+    pub const fn is_success(&self) -> bool {
+        matches!(self, Self::PeerConnected { .. } | Self::Paired { .. })
+    }
+
+    /// Name of the peer device associated with a successful pairing event, if any.
+    #[must_use]
+    pub fn peer_name(&self) -> Option<&str> {
+        match self {
+            Self::PeerConnected { device_name } | Self::Paired { device_name } => Some(device_name),
+            Self::Note(_) => None,
         }
     }
 
-    /// Take all events since the last call. Events containing `Paired` mark success.
+    /// Human-readable one-line summary for CLI logs and diagnostics.
     #[must_use]
-    pub fn drain(&self) -> Vec<String> {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::PeerConnected { device_name } => {
+                format!("{device_name}: PeerConnected (Wi-Fi Direct 持久组已就绪)")
+            }
+            Self::Paired { device_name } => format!("{device_name}: Paired"),
+            Self::Note(msg) => msg.clone(),
+        }
+    }
+}
+
+/// Pairing events observed by a guided pairing session.
+#[derive(Debug, Clone, Default)]
+pub struct PairStatus {
+    events: Arc<Mutex<Vec<PairEvent>>>,
+}
+
+impl PairStatus {
+    fn record(&self, event: PairEvent) {
+        if let Ok(mut guard) = self.events.lock() {
+            guard.push(event);
+        }
+    }
+
+    /// Take all events since the last call.
+    #[must_use]
+    pub fn drain(&self) -> Vec<PairEvent> {
         self.events
             .lock()
             .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard))
     }
 }
 
+/// Host identity and active group details returned by [`start_pairing_group_owner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingHostInfo {
+    pub device_name: String,
+    pub p2p_device_mac: Option<String>,
+    pub mode: WfdStartMode,
+    pub legacy_ssid: Option<String>,
+    pub legacy_psk: Option<String>,
+}
+
+/// Start a temporary Wi-Fi Direct Autonomous Group Owner for one-time pairing, shared by
+/// both `zenshare-cli pair` and the desktop pairing guide.
+///
+/// Cancels any active background Xiaomi pre-warm session first so the WFD publisher never
+/// collides with an in-flight transfer pre-warm, and retries once after a 4s teardown
+/// grace period if a previous group is still releasing.
+pub async fn start_pairing_group_owner(
+    mode: WfdStartMode,
+    legacy_ssid: &str,
+    legacy_psk: &str,
+) -> Result<(WinRtWifiDirectAp, PairingHostInfo), TransferError> {
+    crate::mta_windows::cancel_xiaomi_prewarm(None).await;
+
+    let (ssid, psk) = match mode {
+        WfdStartMode::LegacyCustom => (legacy_ssid, legacy_psk),
+        WfdStartMode::P2pMacAutoGo => ("", ""),
+    };
+
+    let ap = match WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await {
+        Ok(ap) => ap,
+        Err(TransferError::WifiDirect(err)) => {
+            warn!(
+                error = %err,
+                "[WIFI] Pairing group owner start failed; waiting for adapter teardown and retrying once"
+            );
+            let _ = wait_for_wfd_adapters_down(Duration::from_secs(4)).await;
+            WinRtWifiDirectAp::start_with_mode(ssid, psk, mode).await?
+        }
+        Err(err) => return Err(err),
+    };
+
+    let device_name = std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "本机".to_owned());
+    let adapter = tokio::task::spawn_blocking(query_wifi_direct_adapter)
+        .await
+        .unwrap_or_default();
+    let (active_ssid, active_psk) = ap.active_credentials();
+    let (legacy_ssid, legacy_psk) = if mode == WfdStartMode::LegacyCustom {
+        (Some(active_ssid.to_owned()), Some(active_psk.to_owned()))
+    } else {
+        (None, None)
+    };
+
+    Ok((
+        ap,
+        PairingHostInfo {
+            device_name,
+            p2p_device_mac: adapter.p2p_device_mac,
+            mode,
+            legacy_ssid,
+            legacy_psk,
+        },
+    ))
+}
+
 fn open_and_record_wfd_device(
     dev_id: &HSTRING,
+    dev_name: &str,
     peers_clone: &Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    pair_status: &PairStatus,
 ) -> Result<(), windows_core::Error> {
     let wfd_dev = WiFiDirectDevice::FromIdAsync(dev_id).and_then(|op| op.join())?;
     let conn_status = wfd_dev.ConnectionStatus().ok();
     let adapter_snapshot = query_wifi_direct_adapter();
     info!(
+        device_name = %dev_name,
         ?conn_status,
         p2p_mac = ?adapter_snapshot.p2p_mac,
         ipv4s = ?adapter_snapshot.ipv4_addrs,
@@ -545,6 +623,9 @@ fn open_and_record_wfd_device(
     if let Ok(mut guard) = peers_clone.lock() {
         guard.push(wfd_dev);
     }
+    pair_status.record(PairEvent::PeerConnected {
+        device_name: dev_name.to_owned(),
+    });
     Ok(())
 }
 
@@ -571,11 +652,8 @@ fn handle_incoming_connection_request(
     );
 
     if is_paired {
-        match open_and_record_wfd_device(dev_id, peers_clone) {
-            Ok(()) => {
-                pair_status.record(format!("{dev_name}: AlreadyPaired"));
-                return;
-            }
+        match open_and_record_wfd_device(dev_id, dev_name, peers_clone, pair_status) {
+            Ok(()) => return,
             Err(err) => {
                 warn!(
                     error = %err,
@@ -615,7 +693,7 @@ fn handle_incoming_connection_request(
         }
     }
 
-    if let Err(err) = open_and_record_wfd_device(dev_id, peers_clone) {
+    if let Err(err) = open_and_record_wfd_device(dev_id, dev_name, peers_clone, pair_status) {
         warn!(error = %err, "[WIFI] WiFiDirectDevice::FromIdAsync failed");
     }
 }
@@ -2159,8 +2237,32 @@ mod tests {
     #[test]
     fn pair_status_drains_events() {
         let status = PairStatus::default();
-        status.record("Xiaomi 15 Pro: Paired (Paired)");
-        assert_eq!(status.drain(), vec!["Xiaomi 15 Pro: Paired (Paired)"]);
-        assert_eq!(status.drain(), Vec::<String>::new());
+        status.record(PairEvent::Paired {
+            device_name: "Xiaomi 15 Pro".to_owned(),
+        });
+        assert_eq!(
+            status.drain(),
+            vec![PairEvent::Paired {
+                device_name: "Xiaomi 15 Pro".to_owned(),
+            }]
+        );
+        assert_eq!(status.drain(), Vec::<PairEvent>::new());
+    }
+
+    #[test]
+    fn pair_status_treats_peer_connected_after_failed_custom_pairing_as_success() {
+        let status = PairStatus::default();
+        status.record(PairEvent::Note(
+            "Xiaomi 15 Pro: pairing failed (Some(Failed))".to_owned(),
+        ));
+        status.record(PairEvent::PeerConnected {
+            device_name: "Xiaomi 15 Pro".to_owned(),
+        });
+        let events = status.drain();
+        assert_eq!(events.len(), 2);
+        assert!(!events[0].is_success());
+        assert_eq!(events[0].peer_name(), None);
+        assert!(events[1].is_success());
+        assert_eq!(events[1].peer_name(), Some("Xiaomi 15 Pro"));
     }
 }

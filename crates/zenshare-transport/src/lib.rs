@@ -20,8 +20,6 @@ pub mod mta_windows;
 #[cfg(target_os = "windows")]
 pub mod oppo_oshare_windows;
 #[cfg(target_os = "windows")]
-pub mod pairing_console;
-#[cfg(target_os = "windows")]
 pub mod windows_ble;
 #[cfg(target_os = "windows")]
 pub mod windows_ble_peripheral;

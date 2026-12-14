@@ -137,7 +137,7 @@ pub(crate) async fn diagnose_ws_timeout(
     }
     if wfd_ap.should_omit_ssid_psk() {
         return TransferError::Timeout(format!(
-            "{msg}（等待超时前未检测到对端接入 P2P MAC {local_mac}，首次配对请在手机端打开「WLAN 直连」页面保持可发现；若手机弹出 8 位 WPS PIN 码，请通过配对流程完成验证）"
+            "{msg}（等待超时前未检测到对端接入 P2P MAC {local_mac}；若为首次传输，请点击 ZenShare「免切网配对」按引导在手机「设置 → WLAN → WLAN 直连」点选本机一次，无需输入 PIN）"
         ));
     }
     TransferError::Timeout(format!(
@@ -294,14 +294,15 @@ const XIAOMI_WARMUP_WAIT: Duration = Duration::from_millis(9900);
 const XIAOMI_WARMUP_POLL_TIMEOUT: Duration = Duration::from_millis(4500);
 const XIAOMI_WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const STAGE2_GATT_GRACE: Duration = Duration::from_millis(60);
-/// Hard ceiling for the whole Xiaomi P2P attempt before the V1 hotspot fallback.
+/// Hard ceiling for the Xiaomi concurrent P2P attempt before falling back to
+/// the `0x038F` V1 hotspot.
 ///
-/// Must stay **larger than the PIN dialog budget** (`pairing_console`, currently
-/// 150s) so the fallback is always driven by the dialog closing (timeout or
-/// cancel) rather than by this WSS deadline. When this was 40s the dialog was
-/// still on screen with the user mid-typing, yet the send already failed and the
-/// V1 `ap_mishare_*` invitation popped up on top of the pairing prompt.
-const XIAOMI_MTA_FALLBACK_WS_TIMEOUT: Duration = Duration::from_secs(165);
+/// Unattended sends no longer stall on a 150s WPS PIN dialog: §13.10 proved
+/// Xiaomi/HyperOS phones never complete WinRT `ProvidePin` WPS PIN, while
+/// already-paired phones REINVOKE within seconds. Unpaired devices should fall
+/// back promptly (~18s) to the V1 hotspot instead of hanging for nearly three
+/// minutes.
+const XIAOMI_MTA_FALLBACK_WS_TIMEOUT: Duration = Duration::from_secs(18);
 const MTA_BLE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 static XIAOMI_P2P_WARM_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
@@ -2140,5 +2141,10 @@ mod tests {
         assert_eq!(publisher_retry(&abort), PublisherRetry::AfterGrace);
         let timeout = TransferError::Timeout("connect timed out".to_owned());
         assert_eq!(publisher_retry(&timeout), PublisherRetry::No);
+    }
+
+    #[test]
+    fn xiaomi_mta_fallback_timeout_does_not_stall_on_unpaired_peers() {
+        assert!(XIAOMI_MTA_FALLBACK_WS_TIMEOUT <= Duration::from_secs(20));
     }
 }
