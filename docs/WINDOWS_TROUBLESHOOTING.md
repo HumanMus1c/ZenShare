@@ -730,6 +730,44 @@ provider="0xFFFF"   -> Aborted(3) / StartedWithoutAllData(4)
 1. 逆向手机侧取名字的途径——确认它是否也会读 GATT characteristic（`00009955` 服务），若有，可在服务里增加一个可读的设备名字段；
 2. 抓一台「能正常显示名字」的设备（另一台 Windows PC 或安卓端）的 BLE 广播，看它的 `0xFFFF` 数据到底多长、用 16 位还是 128 位 UUID 头，据此再评估。
 
+### 13.12 诊断实验：手工构造 0xFFFF service data 绕过 18 字节 UUID 头（待真机验证）
+
+**背景与两次失败**：
+1. 首个尝试（GAP Local Name）：保留 GATT/`00003331` 广播，另起 raw publisher 只发 LocalName → 失败。日志实证：`00003331 GATT status=3 (Aborted)` + `LocalName 广播 0x80070057 (parameter incorrect)`。根因：**Windows 单 BLE 广播集，GattServiceProvider 广播与 raw publisher 不能共存**；手机看到的「未识别」是缓存，测试无效。
+2. 脚本层：`诊断-GAP设备名测试.bat`（中文名 + LF + UTF-8）双击闪退；改为 `diag-gap-name-v2.bat`（CRLF + 纯 ASCII）后正常。
+
+**新方案（当前实现）**：查 Windows API 发现 `BluetoothLEAdvertisementDataSection::Create(datatype, data)` 允许手工指定任意 AD type（含 `0x16` Service Data）。这直击 §13.11 死结——`GattServiceProvider.SetServiceData` 强制 18 字节 128-bit UUID 头导致 `0xFFFF` 名字块超限被丢弃；而 `DataSections` 手工构造可用 **2 字节 16-bit UUID 头**，25 字节名字 payload + Flags(3) + type(1) + UUID(2) = 31 字节，恰好塞满。
+
+**实现（诊断开关 `ZENSHARE_BLE_LOCAL_NAME=1`，默认关闭）**：
+- `start_ble_receiver` 检测到开关后**提前返回**：只启动一个 raw publisher（`windows_ble.rs::start_raw_mta_adv`），**不启任何 GATT/00003331 provider**（单广播集限制）。此模式仅供看名字，文件传输不可用。
+- raw publisher 同时携带：① `0x16` DataSection（UUID16 `0xFFFF` + 25B 名字块：`reserved[8] + sender_id[2] + UTF-8 name + flags`，复用 §13.11 wire 格式）；② 标准 GAP LocalName（`0x09`）双保险。
+- 纯函数 `build_raw_mta_name_value` + 2 个单测（31 字节预算、UTF-8 边界截断）；`parse_local_name_adv_flag` 单测。默认关闭时行为与 §13.11 完全一致。
+
+**如何验证**（HUMANMUSIC，`192.168.10.3`）：
+1. 退出托盘 ZenShare；运行 `diag-gap-name-v2.bat`（`ZENSHARE_BLE_LOCAL_NAME=1` + `ZENSHARE_LOG=trace`，前台 `zenshare-cli -vv receive`，日志固定写到 `data\zenshare.log`）。
+2. 手机打开「小米互传 / 发现设备」，观察这台电脑显示：真名 `HUMANMUSIC` / 仍「未识别的设备」/ 不出现。
+3. 拉日志确认 `[BLE-ADV] Started raw MTA advertisement (0xFFFF DataSection + GAP LocalName)` 出现且无 `aborted`。
+
+**第三次实测（raw-MTA 方案）结果**：`publisher.Start()` 返回 `0x80070057 (E_INVALIDARG)`——`SetLocalName` / `Create(0x16)` / `Append` 都成功，唯独启动时系统拒绝整个 advertisement。证实**微软在广播层把手工 `0x16` section 当保留类型拦截**，此路不通（与 §13.11 换 API 重测仍失败一致）。
+
+**最终方案（`ZENSHARE_BLE_LOCAL_NAME=localonly`，当前待验证）**：去掉所有 DataSection，只发一个标准 GAP LocalName 的单 publisher（系统允许），不启 GATT。这是唯一能干净回答"手机互传是否读 GAP Local Name"的实验——前两次分别被 GATT 冲突 / `0x16` 拦截拖垮，从未真正测到纯 LocalName。
+- `start_raw_mta_adv` 内 `local_only_mode_enabled()` 为真时跳过 DataSection 构造；`parse_local_only_mode` 纯函数 + 单测。全量测试 70 passed、clippy 通过。
+
+**判读（最终）**：
+- 显示真名 `HUMANMUSIC` → 手机读 GAP Local Name，可做正式低成本修复（直接把电脑名设为 LocalName）。
+- 仍「未识别」→ 手机互传只认 MTA `0xFFFF` service data，不读标准 GAP Local Name；结合前两次失败，§13.11「Windows 侧无解」结论**三重坐实**，结案。
+- 不出现 → 纯 LocalName 广播未被手机当作可互传设备（无 MTA 发现数据），同样支持结案。
+
+**第四次实测与最终结案（2026-12-13 09:09Z）**：进程冲突排除后（确认无 ZenShare.exe 占用 BLE 广播集），纯 LocalName 仍在 `Start()` 返回 `0x80070057`，且手机完全看不到设备（诊断模式未起任何 MTA 发现广播，raw publisher 又失败）。
+
+**最终结论（三重实测坐实）**：
+- `GattServiceProvider` 广播可成功（生产接收路径真机验证过），但强制 18 字节 128-bit UUID 头 → `0xFFFF` 名字块超 31 字节被系统丢弃 → 手机显示「未识别的设备」。
+- 绕开手段全部被 Windows 堵死：① GattServiceProvider 与 raw publisher 不能共存（单广播集，status=3 + 0x80070057）；② raw publisher 手工 `0x16` section 被保留类型拦截（0x80070057）；③ 连最纯的标准 LocalName 单 publisher 也无法 `Start()`（0x80070057）。
+- 结合 `CLEAN_ROOM_MISHARE_ANALYSIS.md` §7 与 §5.4：HyperConnect 靠 mDNS + 同账号体系在**自己的 App 内**显示电脑名，既不走系统互传的 BLE 广播，也需装 App + 登录账号——与 ZenShare 「免装 App、兼容系统原生互传」的硬约束冲突，不可复刻。
+- **「未识别的设备」是 Windows BLE API 的固有限制，传输功能不受影响（§13.10 三台设备全部成功），作为已知限制接受，不再投入。**
+
+**代码处置**：所有诊断实验代码（`ZENSHARE_BLE_LOCAL_NAME` 开关、raw publisher、DataSection 构造、相关单测）已回滚删除，恢复 §13.11 之前的干净生产版本；`cargo check` 通过。本文档保留完整实验记录供后续参考。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
