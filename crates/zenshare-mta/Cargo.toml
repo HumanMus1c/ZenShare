@@ -9,12 +9,17 @@ description = "Sans-IO Mutual Transfer Alliance (MTA) protocol engine: BLE parsi
 [dependencies]
 aes = { workspace = true }
 base64 = { workspace = true }
+cbc = { workspace = true }
 crc32fast = { workspace = true }
 ctr = { workspace = true }
+hkdf = { workspace = true }
+hmac = { workspace = true }
 p256 = { workspace = true }
+prost = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 zip = { workspace = true }

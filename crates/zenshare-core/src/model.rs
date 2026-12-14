@@ -60,6 +60,7 @@ pub struct IncomingTransferPrompt {
     pub file_count: usize,
     pub total_bytes: u64,
     pub text_preview: Option<String>,
+    pub pin_code: Option<String>,
 }
 
 /// v1 MiShare SoftAP credentials exposed while waiting for the phone to accept.
@@ -84,6 +85,7 @@ pub struct ActiveTransfer {
     pub primary_file_name: String,
     pub save_dir: Option<PathBuf>,
     pub hotspot: Option<MishareHotspot>,
+    pub pin_code: Option<String>,
 }
 
 /// Application runtime health and configuration summary.

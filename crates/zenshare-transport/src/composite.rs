@@ -70,6 +70,7 @@ const fn protocol_label(kind: ProtocolKind) -> &'static str {
     match kind {
         ProtocolKind::Mta => "mta",
         ProtocolKind::LanDirect => "lan",
+        ProtocolKind::NearbyShare => "nearby",
         ProtocolKind::HuaweiShare => "huawei",
         ProtocolKind::XiaomiMiShare => "mishare",
         ProtocolKind::OppoOShare => "oshare",
@@ -97,6 +98,7 @@ fn spawn_receiver_forwarder(
                         file_count: offer.file_count,
                         total_bytes: offer.total_bytes,
                         text_content: offer.text_content,
+                        pin_code: offer.pin_code,
                         cancel: offer.cancel,
                         decision_tx: offer.decision_tx,
                     })

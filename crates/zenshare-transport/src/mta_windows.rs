@@ -1710,7 +1710,7 @@ fn spawn_rx_progress_forwarder(
                         total_bytes: 0,
                     });
                 }
-                TransferEvent::Hotspot { .. } => {}
+                TransferEvent::Hotspot { .. } | TransferEvent::PinCode(_) => {}
                 TransferEvent::Progress {
                     bytes_sent,
                     total_bytes,
@@ -1823,6 +1823,7 @@ async fn run_windows_incoming_session(
                     file_count: offer.file_count,
                     total_bytes: offer.total_bytes,
                     text_content: offer.text_content,
+                    pin_code: None,
                     cancel: cancel_offer,
                     decision_tx,
                 }))

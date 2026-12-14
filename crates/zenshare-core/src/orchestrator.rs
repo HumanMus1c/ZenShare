@@ -86,6 +86,9 @@ fn spawn_progress_tracker(
                 TransferEvent::Hotspot { ssid, psk } => {
                     live_transfer.hotspot = Some(MishareHotspot { ssid, psk });
                 }
+                TransferEvent::PinCode(pin) => {
+                    live_transfer.pin_code = Some(pin);
+                }
                 TransferEvent::Progress {
                     bytes_sent,
                     total_bytes,
@@ -151,7 +154,7 @@ struct InnerState {
 
 const fn protocol_priority(protocol: ProtocolKind) -> u8 {
     match protocol {
-        ProtocolKind::LanDirect => 4,
+        ProtocolKind::LanDirect | ProtocolKind::NearbyShare => 4,
         ProtocolKind::OppoOShare | ProtocolKind::XiaomiMiShare => 3,
         ProtocolKind::Mta | ProtocolKind::HuaweiShare => 1,
     }
@@ -809,6 +812,7 @@ impl Orchestrator {
             primary_file_name: primary_file_name.clone(),
             save_dir: None,
             hotspot: None,
+            pin_code: None,
         };
         self.observable.set_active_transfer(Some(initial.clone()));
 
@@ -892,6 +896,7 @@ impl Orchestrator {
             primary_file_name: meta.primary_file_name.clone(),
             save_dir: None,
             hotspot: None,
+            pin_code: None,
         });
 
         let outcome = classify_tx_outcome(&result, &meta, &mut final_transfer);
@@ -1144,6 +1149,7 @@ impl Orchestrator {
             file_count: offer.file_count,
             total_bytes: offer.total_bytes,
             text_preview: offer.text_content.clone(),
+            pin_code: offer.pin_code.clone(),
         };
         let meta = sessions.entry(offer.id).or_insert_with(|| {
             IncomingSessionMeta::new(
@@ -1281,6 +1287,7 @@ impl Orchestrator {
                     .map_or_else(|| "文件".to_owned(), |f| f.name.clone()),
                 save_dir: Some(save_dir.to_path_buf()),
                 hotspot: None,
+                pin_code: None,
             },
             |m| m.active,
         );
@@ -1374,6 +1381,7 @@ impl IncomingSessionMeta {
                 primary_file_name: file_name.to_owned(),
                 save_dir: Some(save_dir),
                 hotspot: None,
+                pin_code: None,
             },
             speed_window_start: Instant::now(),
             speed_window_bytes: 0,
@@ -1525,6 +1533,7 @@ mod tests {
             primary_file_name: "a.txt".to_owned(),
             save_dir: None,
             hotspot: None,
+            pin_code: None,
         };
         let task = spawn_progress_tracker(rx, Arc::clone(&obs), active);
         let _ = tx.send(TransferEvent::Hotspot {

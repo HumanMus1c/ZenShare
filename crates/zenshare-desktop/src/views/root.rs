@@ -1434,7 +1434,16 @@ impl ZenShareRoot {
                                     .text_xs()
                                     .text_color(Theme::text_muted(cx))
                                     .child(desc),
-                            ),
+                            )
+                            .when_some(prompt.pin_code.as_ref(), |el, pin| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Theme::primary(cx))
+                                        .child(format!("配对验证码：{pin}")),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -1585,6 +1594,18 @@ impl ZenShareRoot {
                     )
                 },
             )
+            .when_some(active.pin_code.as_ref(), |el, pin| {
+                el.when(active.phase == TransferPhase::WaitingPeerAccept, |el| {
+                    el.child(
+                        div()
+                            .mt(px(2.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Theme::primary(cx))
+                            .child(format!("配对验证码：{pin}")),
+                    )
+                })
+            })
             .when(hotspot_qr_phase(&active.phase), |el| {
                 el.when_some(hotspot_qr, |el, qr| {
                     el.child(hotspot_qr_panel(qr, firewall_allowed, cx))

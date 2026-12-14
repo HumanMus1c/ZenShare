@@ -459,6 +459,7 @@ fn print_discovered_peer(peer: &zenshare_transport::LivePeer) {
     let proto_tag = match peer.protocol {
         ProtocolKind::XiaomiMiShare => "MiShare",
         ProtocolKind::OppoOShare => "OShare",
+        ProtocolKind::NearbyShare => "Nearby",
         ProtocolKind::HuaweiShare => "Huawei",
         ProtocolKind::LanDirect => "LAN",
         ProtocolKind::Mta => "MTA",
@@ -511,6 +512,7 @@ async fn handle_scan(source: DeviceSource, raw: bool, secs: u64) -> Result<()> {
                                 let label = match p.protocol {
                                     ProtocolKind::XiaomiMiShare => "MiShare",
                                     ProtocolKind::OppoOShare => "OShare",
+                                    ProtocolKind::NearbyShare => "Nearby",
                                     ProtocolKind::HuaweiShare => "Huawei",
                                     ProtocolKind::LanDirect => "LAN",
                                     ProtocolKind::Mta => "MTA",

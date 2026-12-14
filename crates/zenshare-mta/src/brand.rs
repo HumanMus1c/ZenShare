@@ -17,6 +17,7 @@ pub enum OemBrand {
     Asus,
     Lenovo,
     Huawei,
+    Google,
     /// Non-Android sender such as a Windows/macOS PC (`0xFF` in the MTA advertisement).
     Pc,
     #[default]
@@ -65,6 +66,7 @@ impl OemBrand {
             Self::Asus => "ASUS",
             Self::Lenovo => "Lenovo",
             Self::Huawei => "Huawei",
+            Self::Google => "Google",
             Self::Pc => "PC",
             Self::GenericMta => "MTA",
             Self::Unknown(_) => "Android",
@@ -87,6 +89,7 @@ impl OemBrand {
             Self::Asus => "AS",
             Self::Lenovo => "LN",
             Self::Huawei => "HW",
+            Self::Google => "GG",
             Self::Pc => "PC",
             Self::GenericMta | Self::Unknown(_) => "MT",
         }

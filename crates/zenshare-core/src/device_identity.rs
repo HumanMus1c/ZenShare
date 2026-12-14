@@ -12,6 +12,7 @@ pub enum BrandFamily {
     Honor,
     Huawei,
     Samsung,
+    Google,
     Meizu,
     Nubia,
     Asus,
@@ -30,6 +31,7 @@ impl BrandFamily {
             OemBrand::Honor => Self::Honor,
             OemBrand::Huawei => Self::Huawei,
             OemBrand::Samsung => Self::Samsung,
+            OemBrand::Google => Self::Google,
             OemBrand::Meizu => Self::Meizu,
             OemBrand::Nubia => Self::Nubia,
             OemBrand::Asus => Self::Asus,
@@ -63,6 +65,8 @@ impl BrandFamily {
             Self::Huawei
         } else if lower.contains("samsung") || lower.contains("galaxy") {
             Self::Samsung
+        } else if lower.contains("pixel") || lower.contains("google") {
+            Self::Google
         } else if lower.contains("meizu") {
             Self::Meizu
         } else if lower.contains("nubia") || lower.contains("zte") {

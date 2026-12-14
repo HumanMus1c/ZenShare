@@ -6,6 +6,7 @@ pub mod brand;
 pub mod constants;
 pub mod crypto;
 pub mod models;
+pub mod nearby_share;
 pub mod oppo_oshare;
 pub mod receiver;
 pub mod sender;

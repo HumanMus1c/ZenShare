@@ -37,6 +37,7 @@ pub enum ProtocolKind {
     #[default]
     Mta,
     LanDirect,
+    NearbyShare,
     HuaweiShare,
     XiaomiMiShare,
     OppoOShare,

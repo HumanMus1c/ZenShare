@@ -5,8 +5,8 @@ ZenShare Windows 客户端采用精简 5-Crate 单主进程架构（`zenshare-mt
 ## 兼容协议与设备矩阵
 
 - **主引擎（原生 MTA）**：WinRT BLE Active Scan 发现（`00003331` + `0x01XX` + `0xFFFF`）+ BLE GATT ECDH P-256 / AES-256-CTR 鉴权（`00009955`）+ Wi-Fi Direct Autonomous GO (`DIRECT-XXXXXXXX`) + TLS/WSS/HTTPS 流式 ZIP 传输。
-- **支持品牌**：小米 / Redmi、OPPO / 一加 / realme、vivo / iQOO、荣耀、魅族、联想、中兴 / 努比亚、三星、华硕 / ROG，以及安装 ZenShare/CatShare 的类原生/海外 Android 设备。
-- **扩展插槽**：`zenshare-transport` 已通过 `ProtocolAdapter` 预留同局域网 mDNS 直连（`LanDirectStubAdapter`）与华为分享（`HuaweiShareStubAdapter`）接入点。
+- **支持品牌**：小米 / Redmi、OPPO / 一加 / realme、vivo / iQOO、荣耀、Google Pixel / 类原生 Android（Quick Share LAN）、魅族、联想、中兴 / 努比亚、三星、华硕 / ROG，以及安装 ZenShare/CatShare 的设备。
+- **同局域网直连引擎**：`LanDirectAdapter`（LocalSend Protocol v2，UDP `224.0.0.167:53317` + HTTPS）与 `NearbyShareAdapter`（Google Nearby Share / Quick Share，mDNS `_FC9F5ED42C8A._tcp.local.` + UKEY2 ECDH-P256 + AES-256-CBC / HMAC-SHA256）。
 
 ## 构建与本地运行
 

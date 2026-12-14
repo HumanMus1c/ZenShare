@@ -1,6 +1,6 @@
 //! Transport adapters: Windows WinRT MTA (BLE + Wi-Fi Direct + TLS/WSS/HTTPS),
-//! same-LAN LocalSend Protocol v2 (`LanDirectAdapter`), composite multiplexer,
-//! `--mock` scripted adapter, and extension stubs.
+//! same-LAN LocalSend Protocol v2 (`LanDirectAdapter`), Google Nearby Share / Quick Share
+//! (`NearbyShareAdapter`), composite multiplexer, `--mock` scripted adapter, and stubs.
 
 pub mod adapter;
 pub mod ble_bus;
@@ -11,6 +11,7 @@ pub mod http_sender;
 pub mod lan_direct;
 pub mod lan_protocol;
 pub mod mock;
+pub mod nearby_share;
 pub mod tls;
 pub mod xiaomi_mishare_server;
 pub mod xiaomi_mishare_tls;
@@ -40,6 +41,7 @@ pub use adapter::{
 pub use ble_bus::{BleAdvFrame, BleRadioBus, BleScanSubscription};
 pub use composite::CompositeAdapter;
 pub use lan_direct::LanDirectAdapter;
+pub use nearby_share::NearbyShareAdapter;
 #[cfg(target_os = "windows")]
 pub use oppo_oshare_windows::OppoOShareAdapter;
 #[cfg(target_os = "windows")]
@@ -47,8 +49,8 @@ pub use xiaomi_mishare_send::XiaomiMiShareAdapter;
 
 /// Build the default Windows multi-protocol adapter registry:
 /// MTA baseline (`MtaWindowsAdapter`), OEM proprietary enhancements (`XiaomiMiShareAdapter`,
-/// `OppoOShareAdapter`), same-LAN fallback (`LanDirectAdapter`), and reserved slots
-/// (`HuaweiShareStubAdapter`), all sharing a single [`BleRadioBus`].
+/// `OppoOShareAdapter`), same-LAN protocols (`LanDirectAdapter`, `NearbyShareAdapter`),
+/// all sharing a single [`BleRadioBus`].
 #[cfg(target_os = "windows")]
 #[must_use]
 pub fn build_default_windows_adapter() -> Arc<dyn ProtocolAdapter> {
@@ -70,6 +72,6 @@ pub fn build_default_windows_adapter_with_lan_identity(
         Arc::new(XiaomiMiShareAdapter::with_ble_bus(Arc::clone(&ble_bus))),
         Arc::new(OppoOShareAdapter::with_ble_bus(ble_bus)),
         Arc::new(LanDirectAdapter::with_identity_path(lan_identity_path)),
-        Arc::new(extensions::HuaweiShareStubAdapter),
+        Arc::new(NearbyShareAdapter::new()),
     ]))
 }

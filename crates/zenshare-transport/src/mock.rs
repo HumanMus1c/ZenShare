@@ -264,6 +264,7 @@ async fn await_mock_decision(
             file_count: offer.file_count,
             total_bytes: offer.total_bytes,
             text_content: None,
+            pin_code: None,
             cancel: cancel.clone(),
             decision_tx,
         }))

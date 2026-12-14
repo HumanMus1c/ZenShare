@@ -18,6 +18,7 @@ pub const fn brand_accent_rgb(brand: OemBrand) -> u32 {
         OemBrand::Vivo => 0x0041_5FFF,
         OemBrand::Honor => 0x0000_7DFF,
         OemBrand::Samsung => 0x0014_28A0,
+        OemBrand::Google => 0x0042_85F4,
         OemBrand::Meizu => 0x0000_8CFF,
         OemBrand::Nubia | OemBrand::Huawei => 0x00CF_0A2C,
         OemBrand::Asus => 0x0000_539B,

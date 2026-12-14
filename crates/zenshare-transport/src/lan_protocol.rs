@@ -98,6 +98,8 @@ pub fn infer_brand_from_lan_info(model: Option<&str>, alias: &str) -> OemBrand {
         OemBrand::Asus
     } else if combined.contains("lenovo") || combined.contains("thinkpad") {
         OemBrand::Lenovo
+    } else if combined.contains("pixel") || combined.contains("google") {
+        OemBrand::Google
     } else {
         OemBrand::GenericMta
     }

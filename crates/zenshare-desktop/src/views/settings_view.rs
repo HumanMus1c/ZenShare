@@ -482,12 +482,12 @@ fn protocol_group(root: &ZenShareRoot, cx: &App) -> impl IntoElement {
         ))
         .child(info_row(
             "同局域网兼容协议",
-            "LocalSend v2 (UDP 224.0.0.167:53317 多播发现 + HTTPS 流式传输，后台静默兼容)",
+            "Google Nearby Share / Quick Share (mDNS _FC9F5ED42C8A._tcp + UKEY2 P-256 + AES-256-CBC)；LocalSend v2 (UDP 224.0.0.167:53317 + HTTPS)",
             cx,
         ))
         .child(info_row(
             "兼容品牌",
-            "小米 / Redmi / OPPO / 一加 / realme / vivo / iQOO / 荣耀 / 魅族 / 联想 / 三星",
+            "小米 / Redmi / OPPO / 一加 / realme / vivo / iQOO / 荣耀 / Google Pixel / 魅族 / 联想 / 三星",
             cx,
         ))
         .child(info_row("软件版本", &root.status.app_version, cx))

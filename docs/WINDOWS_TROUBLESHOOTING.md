@@ -779,6 +779,24 @@ provider="0xFFFF"   -> Aborted(3) / StartedWithoutAllData(4)
 - `windows_wfd.rs` 将 `PairStatus` 升级为结构化 `PairEvent`（`PeerConnected` / `Paired` / `Note`），在 `open_and_record_wfd_device` 成功时立即写入 `PeerConnected`；新增共享辅助 `start_pairing_group_owner`（先调用 `cancel_xiaomi_prewarm(None)` 避免与发送预热抢 WFD 广播，再按 `P2pMacAutoGo` 启动并在 `Aborted` 瞬态下重试一次），供 `zenshare-cli pair` 与桌面端共用。
 - `zenshare-desktop` 新增 `views/pairing_guide.rs`：设备页与设置页均可一键开启「免切网配对」引导卡片（120 秒窗口、`PairingStopGuard` 在关窗/发起发送时自动停播、`--mock` 下支持「模拟手机已连接」演示）；同步更新 `zh-CN.toml` / `en.toml` 中的热点提示文案。
 
+### 13.14 收敛 P1 传输收尾微缺陷与 P2-A Google Nearby Share / Quick Share LAN 协议
+
+**实测现象与需求**：
+1. 2026-12-14 `HUMANMUSIC`（`192.168.10.3` ↔ `Mi 10S`）成功完成免切网 P2P 发送 `181,858,264 B`（`12.62s`、`status=19`、`7ms` 完成），但日志显示：`[HTTP-SENDER] task finished` 在关闭连接后延迟了 `5.35s`，且 Raw BLE Scanner 每条 `0x038F` 广播都以 `DEBUG` 输出刷屏。
+2. 扩展跨品牌免装 App 兼容范围：将原预留的 `HuaweiShareStubAdapter` 槽位替换为 **Google Nearby Share / Quick Share**（Wi-Fi LAN 阶段），兼容 Pixel / 海外原生 Android 及 Windows/Android Quick Share。
+
+**修复与实现（P1 + P2-A）**：
+- **P1 收尾修复**：
+  - `crates/zenshare-transport/src/http_sender.rs`：为每条 TLS/HTTP 工作协程注入 `watch::Sender<bool>` 关闭信号，在 `shutdown()` 与 `Drop` 时主动中断长驻 keep-alive 连接，消除 `5.35s` 收尾等待并新增单测 `dropping_sender_server_closes_event_channel_promptly`。
+  - `crates/zenshare-transport/src/xiaomi_mishare_send.rs`：`0x038F` raw 扫描调试日志从 `debug!` 降级为 `trace!`。
+- **P2-A Google Nearby Share / Quick Share（Wi-Fi LAN）**：
+  - `zenshare-mta/src/nearby_share.rs`：纯 Sans-IO 协议层实现（`prost` 手写 wire struct，零 `protoc`）：mDNS 服务名与 TXT `n=` EndpointInfo 编解码、NIST P-256 坐标有符号二补码编解码、UKEY2 (P-256 + SHA-512) 密钥交换与 4 位配对验证码生成、HKDF-SHA256 + AES-256-CBC + HMAC-SHA256 `SecureMessage` 加解密及 `OfflineFrame` / `sharing.nearby.Frame` 分包封装；新增 `ProtocolKind::NearbyShare` 与 `OemBrand::Google`。
+  - `zenshare-transport/src/nearby_share.rs`：基于 `mdns-sd` 实现 `_FC9F5ED42C8A._tcp.local.` mDNS 广播与发现（忽略本机 fullname 与本机 IPv4），并实现异步 TCP 收发状态机（`ConnectionRequest` / UKEY2 / `PairedKeyEncryption` / `PairedKeyResult` / `Introduction` / `KeepAlive` 保活与 512 KiB 流式分片传输，替换 `HuaweiShareStubAdapter` 注册为默认适配器）。
+  - `zenshare-core` & `zenshare-desktop`：透传 `IncomingTransferPrompt.pin_code`、`ActiveTransfer.pin_code` 与 `BrandFamily::Google`，在接收弹窗、发送等待卡片与托盘气泡展示 4 位验证码，设备卡片展示 `Nearby` 徽标。
+
+**验证**：
+- `zenshare-mta` UKEY2 协商、4 位 PIN 与加解密单测通过；`zenshare-transport` 环回多文件（含 >512 KiB 大块与 0 字节空文件）及拒收单测验证双方 PIN 一致且无文件越界残留；全 workspace `fmt` / `test` / `clippy -D warnings` / `build` 通过。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -801,5 +819,6 @@ provider="0xFFFF"   -> Aborted(3) / StartedWithoutAllData(4)
 | （本次） | 「未识别设备」确认为 Windows BLE API 限制，已回滚 | §13.11 |
 | `935798d` | HyperConnect 白盒分析与 GAP LocalName 实验结案 | §13.12 |
 | （本次） | 移除 165s PIN 死等（收敛至 18s）+ 桌面端免切网配对引导 | §13.13 |
+| `7827903` / 本次 | P1 HTTP 连接 Drop 停机与 `0x038F` 降噪 + P2-A Google Nearby Share / Quick Share LAN | §13.14 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |

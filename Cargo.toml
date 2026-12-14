@@ -34,10 +34,16 @@ rust-i18n = "4"
 clap = { version = "4", features = ["derive"] }
 p256 = { version = "0.13", default-features = false, features = ["std", "arithmetic", "ecdh", "pkcs8"] }
 aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
 ctr = "0.9"
 crc32fast = "1"
 base64 = "0.22"
+hkdf = "0.12"
+hmac = "0.12"
+mdns-sd = "0.13"
+prost = "0.13"
 rand = "0.8"
+sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 ring = "0.17"

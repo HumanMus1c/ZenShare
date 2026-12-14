@@ -164,20 +164,26 @@ fn build_incoming_hook(app_tx: mpsc::UnboundedSender<AppEvent>) -> IncomingOffer
         #[cfg(target_os = "windows")]
         {
             let title = format!("收到来自 {} 的文件", prompt.sender_name);
+            let pin_suffix = prompt
+                .pin_code
+                .as_deref()
+                .map_or_else(String::new, |pin| format!(" · 验证码 {pin}"));
             let body = if let Some(text) = &prompt.text_preview {
-                text.clone()
+                format!("{text}{pin_suffix}")
             } else if prompt.file_count > 1 {
                 format!(
-                    "{} 等 {} 个文件 ({}) · 请在 ZenShare 窗口确认接收",
+                    "{} 等 {} 个文件 ({}){} · 请在 ZenShare 窗口确认接收",
                     prompt.file_name,
                     prompt.file_count,
-                    format_bytes(prompt.total_bytes)
+                    format_bytes(prompt.total_bytes),
+                    pin_suffix
                 )
             } else {
                 format!(
-                    "{} ({}) · 请在 ZenShare 窗口确认接收",
+                    "{} ({}){} · 请在 ZenShare 窗口确认接收",
                     prompt.file_name,
-                    format_bytes(prompt.total_bytes)
+                    format_bytes(prompt.total_bytes),
+                    pin_suffix
                 )
             };
             tray_windows::show_balloon(&title, &body);

@@ -368,6 +368,16 @@ fn peer_meta_line(peer: &PeerRecord) -> String {
                 format!("{brand_label} · 局域网直连 · 离线")
             }
         }
+        ProtocolKind::NearbyShare => {
+            if is_online {
+                format!(
+                    "{brand_label} · Google Quick Share (LAN) · {}",
+                    peer.lan_address.as_deref().unwrap_or("mDNS")
+                )
+            } else {
+                format!("{brand_label} · Google Quick Share · 离线")
+            }
+        }
         ProtocolKind::XiaomiMiShare => {
             let rssi_text = peer
                 .rssi
@@ -408,6 +418,7 @@ fn render_peer_card(
 ) -> impl IntoElement {
     let is_online = peer.presence == PeerPresence::Online;
     let is_lan = peer.protocol == ProtocolKind::LanDirect;
+    let is_nearby = peer.protocol == ProtocolKind::NearbyShare;
     let brand_color: Hsla = rgb(brand_accent_rgb(peer.brand)).into();
     let badge_text = peer.brand.badge_code();
     let meta = peer_meta_line(peer);
@@ -479,7 +490,7 @@ fn render_peer_card(
                                             .flex_shrink_0(),
                                     )
                                 })
-                                .when(is_lan, |el| {
+                                .when(is_lan || is_nearby, |el| {
                                     el.child(
                                         div()
                                             .px(px(5.0))
@@ -491,7 +502,7 @@ fn render_peer_card(
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Theme::text_muted(cx))
-                                            .child("LAN"),
+                                            .child(if is_nearby { "Nearby" } else { "LAN" }),
                                     )
                                 }),
                         )
@@ -515,6 +526,7 @@ fn render_peer_actions(
 ) -> impl IntoElement + use<> {
     let is_online = peer.presence == PeerPresence::Online;
     let is_lan = peer.protocol == ProtocolKind::LanDirect;
+    let is_nearby = peer.protocol == ProtocolKind::NearbyShare;
     let peer_key_pin = peer.key.clone();
     let peer_alias_pin = peer.alias.clone();
     let currently_pinned = peer.pinned;
@@ -528,7 +540,7 @@ fn render_peer_actions(
             | zenshare_mta::OemBrand::OnePlus
             | zenshare_mta::OemBrand::Realme
     );
-    let primary_ready = is_lan || is_mishare || is_oplus_concurrent;
+    let primary_ready = is_lan || is_nearby || is_mishare || is_oplus_concurrent;
     let send_label = if !primary_ready {
         "兼容直发"
     } else if pending.is_some() {

@@ -74,6 +74,8 @@ pub enum TransferEvent {
         ssid: String,
         psk: String,
     },
+    /// Out-of-band 4-digit verification PIN negotiated via UKEY2 (Nearby Share / Quick Share).
+    PinCode(String),
 }
 
 /// Terminal metadata from a completed transfer (used to update device memory).
@@ -146,6 +148,7 @@ pub struct IncomingTransferOffer {
     pub file_count: usize,
     pub total_bytes: u64,
     pub text_content: Option<String>,
+    pub pin_code: Option<String>,
     pub cancel: TransferCancelToken,
     pub decision_tx: oneshot::Sender<bool>,
 }

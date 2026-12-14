@@ -832,6 +832,7 @@ async fn request_offer_decision(runtime: &ReceiverRuntime, offer: &OfferSummary)
             file_count: offer.file_count,
             total_bytes: offer.total_bytes,
             text_content: offer.text_content.clone(),
+            pin_code: None,
             cancel: offer.cancel.clone(),
             decision_tx,
         }))

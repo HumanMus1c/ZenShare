@@ -248,7 +248,7 @@ impl RememberedDevice {
 
 const fn protocol_rank(protocol: ProtocolKind) -> u8 {
     match protocol {
-        ProtocolKind::LanDirect => 4,
+        ProtocolKind::LanDirect | ProtocolKind::NearbyShare => 4,
         ProtocolKind::XiaomiMiShare | ProtocolKind::OppoOShare => 3,
         ProtocolKind::Mta | ProtocolKind::HuaweiShare => 1,
     }
