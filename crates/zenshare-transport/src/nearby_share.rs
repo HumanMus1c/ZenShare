@@ -15,14 +15,15 @@ use rand::Rng as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, warn};
 use zenshare_mta::archive::{ExtractedFile, collect_zip_inputs};
 use zenshare_mta::nearby_share::{
-    D2dSessionCipher, FILE_CHUNK_BYTES, MAX_FRAME_LEN, NEARBY_MDNS_SERVICE_TYPE, NearbyDeviceType,
-    build_ukey2_client_init, decode_endpoint_info, decode_mdns_endpoint_id, decode_mdns_txt_n,
-    encode_endpoint_info, encode_mdns_service_name, encode_mdns_txt_n,
-    finish_ukey2_client_handshake, finish_ukey2_server_handshake, generate_ukey2_keypair,
-    handle_ukey2_client_init, infer_mime_and_file_type, proto, wrap_sharing_frame_chunks,
+    D2dSessionCipher, FILE_CHUNK_BYTES, MAX_FRAME_LEN, NEARBY_BLE_ADV_UUID16,
+    NEARBY_FAST_INIT_UUID16, NEARBY_MDNS_SERVICE_TYPE, NearbyDeviceType, build_ukey2_client_init,
+    decode_endpoint_info, decode_mdns_endpoint_id, decode_mdns_txt_n, encode_endpoint_info,
+    encode_mdns_service_name, encode_mdns_txt_n, finish_ukey2_client_handshake,
+    finish_ukey2_server_handshake, generate_ukey2_keypair, handle_ukey2_client_init,
+    infer_mime_and_file_type, proto, wrap_sharing_frame_chunks,
 };
 use zenshare_mta::{ProtocolKind, TransferPhase};
 
@@ -31,13 +32,17 @@ use crate::adapter::{
     ReceiverConfig, ReceiverEvent, ReceiverHandle, TransferCancelToken, TransferError,
     TransferEvent, TransferOutcomeInfo,
 };
+use crate::ble_bus::{BleAdvFrame, BleRadioBus, BleScanSubscription};
 use crate::lan_protocol::{
     allocate_unique_dest_path, infer_brand_from_lan_info, sanitize_lan_relative_path,
 };
 
 const OFFER_DECISION_TIMEOUT: Duration = Duration::from_secs(90);
 const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(60);
-const DISCOVERY_TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const DISCOVERY_TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PEER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const PEER_REVERIFY_INTERVAL: Duration = Duration::from_secs(45);
+const BLE_REANNOUNCE_MIN_INTERVAL: Duration = Duration::from_secs(15);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 static NEXT_RX_SESSION_ID: AtomicU64 = AtomicU64::new(40_000);
@@ -46,6 +51,7 @@ static NEXT_RX_SESSION_ID: AtomicU64 = AtomicU64::new(40_000);
 pub struct NearbyShareAdapter {
     endpoint_id: [u8; 4],
     active_fullname: Arc<StdMutex<Option<String>>>,
+    ble_bus: Option<Arc<BleRadioBus>>,
 }
 
 impl Default for NearbyShareAdapter {
@@ -55,12 +61,23 @@ impl Default for NearbyShareAdapter {
 }
 
 impl NearbyShareAdapter {
-    /// Create a Nearby Share adapter with a fresh random 4-character endpoint ID.
+    /// Create a Nearby Share adapter without BLE wake integration (used by loopback tests).
     #[must_use]
     pub fn new() -> Self {
         Self {
             endpoint_id: random_endpoint_id(),
             active_fullname: Arc::new(StdMutex::new(None)),
+            ble_bus: None,
+        }
+    }
+
+    /// Create a Nearby Share adapter sharing the host [`BleRadioBus`] for `0xFE2C` / `0xFEF3` wake.
+    #[must_use]
+    pub fn with_ble_bus(ble_bus: Arc<BleRadioBus>) -> Self {
+        Self {
+            endpoint_id: random_endpoint_id(),
+            active_fullname: Arc::new(StdMutex::new(None)),
+            ble_bus: Some(ble_bus),
         }
     }
 }
@@ -85,6 +102,38 @@ fn list_host_lan_ipv4s() -> Vec<Ipv4Addr> {
     {
         Vec::new()
     }
+}
+
+fn list_all_host_ipv4s() -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                ips.push(v4.ip);
+            }
+        }
+    }
+    for ip in list_host_lan_ipv4s() {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+fn select_remote_ipv4(advertised: &[Ipv4Addr], local_ips: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    if advertised.is_empty()
+        || advertised
+            .iter()
+            .any(|ip| ip.is_loopback() || local_ips.contains(ip))
+    {
+        return None;
+    }
+    advertised
+        .iter()
+        .copied()
+        .find(|ip| !ip.is_unspecified() && !ip.is_link_local())
+        .or_else(|| advertised.iter().copied().find(|ip| !ip.is_unspecified()))
 }
 
 fn sanitize_mdns_hostname(name: &str) -> String {
@@ -208,6 +257,7 @@ impl ProtocolAdapter for NearbyShareAdapter {
     ) -> BoxFuture<'_, Result<ReceiverHandle, String>> {
         let endpoint_id = self.endpoint_id;
         let active_fullname = Arc::clone(&self.active_fullname);
+        let ble_bus = self.ble_bus.clone();
         Box::pin(async move {
             let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
             let (bound_addr, tcp_handle) =
@@ -220,7 +270,7 @@ impl ProtocolAdapter for NearbyShareAdapter {
             let daemon = ServiceDaemon::new()
                 .map_err(|e| format!("Nearby Share mDNS advertiser init failed: {e}"))?;
             daemon
-                .register(service_info)
+                .register(service_info.clone())
                 .map_err(|e| format!("Nearby Share mDNS register failed: {e}"))?;
 
             if let Ok(mut guard) = active_fullname.lock() {
@@ -228,22 +278,24 @@ impl ProtocolAdapter for NearbyShareAdapter {
             }
             info!(%fullname, port = bound_addr.port(), "[NEARBY] mDNS service advertised");
 
-            let (stop_tx, stop_rx) = oneshot::channel();
-            tokio::spawn(async move {
-                let mut inner_handle = tcp_handle;
-                let _ = stop_rx.await;
-                inner_handle.stop();
-                if let Ok(mut guard) = active_fullname.lock()
-                    && guard.as_deref() == Some(fullname.as_str())
-                {
-                    *guard = None;
+            let ble_sub = ble_bus.and_then(|bus| match bus.subscribe() {
+                Ok(sub) => Some(sub),
+                Err(err) => {
+                    warn!(%err, "[NEARBY-BLE] failed to subscribe for Quick Share wake scans");
+                    None
                 }
-                if let Ok(unreg) = daemon.unregister(&fullname) {
-                    let _ = unreg.recv_async().await;
-                }
-                let _ = daemon.shutdown();
-                info!("[NEARBY] mDNS service stopped");
             });
+
+            let (stop_tx, stop_rx) = oneshot::channel();
+            tokio::spawn(run_nearby_receiver_lifecycle(
+                daemon,
+                service_info,
+                fullname,
+                active_fullname,
+                tcp_handle,
+                ble_sub,
+                stop_rx,
+            ));
 
             Ok(ReceiverHandle::new(stop_tx))
         })
@@ -273,6 +325,117 @@ impl ProtocolAdapter for NearbyShareAdapter {
     }
 }
 
+fn frame_mentions_nearby_ble(frame: &BleAdvFrame) -> Option<u16> {
+    for (uuid16, _) in frame.parsed_service_data_16() {
+        if matches!(uuid16, NEARBY_FAST_INIT_UUID16 | NEARBY_BLE_ADV_UUID16) {
+            return Some(uuid16);
+        }
+    }
+    for uuid in &frame.service_uuids {
+        let raw = uuid.as_u128();
+        if (raw & 0x0000_0000_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF)
+            == 0x0000_0000_0000_1000_8000_0080_5F9B_34FB
+        {
+            let short = u16::try_from((raw >> 96) & 0xFFFF).ok()?;
+            if matches!(short, NEARBY_FAST_INIT_UUID16 | NEARBY_BLE_ADV_UUID16) {
+                return Some(short);
+            }
+        }
+    }
+    None
+}
+
+async fn run_nearby_receiver_lifecycle(
+    daemon: ServiceDaemon,
+    service_info: ServiceInfo,
+    fullname: String,
+    active_fullname: Arc<StdMutex<Option<String>>>,
+    mut tcp_handle: ReceiverHandle,
+    mut ble_sub: Option<BleScanSubscription>,
+    mut stop_rx: oneshot::Receiver<()>,
+) {
+    let mut last_reannounce = Instant::now()
+        .checked_sub(BLE_REANNOUNCE_MIN_INTERVAL)
+        .unwrap_or_else(Instant::now);
+
+    loop {
+        if let Some(sub) = ble_sub.as_mut() {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                frame_opt = sub.recv() => {
+                    let Some(frame) = frame_opt else {
+                        ble_sub = None;
+                        continue;
+                    };
+                    if let Some(uuid16) = frame_mentions_nearby_ble(&frame)
+                        && last_reannounce.elapsed() >= BLE_REANNOUNCE_MIN_INTERVAL
+                    {
+                        last_reannounce = Instant::now();
+                        debug!(
+                            uuid = format_args!("0x{uuid16:04X}"),
+                            rssi = frame.rssi,
+                            %fullname,
+                            "[NEARBY-BLE] Detected nearby Quick Share BLE; refreshing mDNS advertisement"
+                        );
+                        if let Err(err) = daemon.register(service_info.clone()) {
+                            warn!(%err, "[NEARBY] mDNS re-register failed");
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = (&mut stop_rx).await;
+            break;
+        }
+    }
+
+    tcp_handle.stop();
+    if let Ok(mut guard) = active_fullname.lock()
+        && guard.as_deref() == Some(fullname.as_str())
+    {
+        *guard = None;
+    }
+    if let Ok(unreg) = daemon.unregister(&fullname) {
+        let _ = unreg.recv_async().await;
+    }
+    let _ = daemon.shutdown();
+    info!("[NEARBY] mDNS service stopped");
+}
+
+struct CachedNearbyPeer {
+    peer: LivePeer,
+    addr: SocketAddr,
+    last_verified: Instant,
+}
+
+fn tick_cached_peers(
+    active_peers: &mut HashMap<String, CachedNearbyPeer>,
+    peer_tx: &mpsc::UnboundedSender<LivePeer>,
+    dead_tx: &mpsc::UnboundedSender<String>,
+) {
+    let now = Instant::now();
+    for (fullname, entry) in active_peers.iter_mut() {
+        entry.peer.seen_at = now;
+        let _ = peer_tx.send(entry.peer.clone());
+        if entry.last_verified.elapsed() >= PEER_REVERIFY_INTERVAL {
+            entry.last_verified = now;
+            let addr = entry.addr;
+            let name_key = fullname.clone();
+            let dead_tx = dead_tx.clone();
+            tokio::spawn(async move {
+                let reachable = matches!(
+                    tokio::time::timeout(DISCOVERY_TCP_PROBE_TIMEOUT, TcpStream::connect(addr))
+                        .await,
+                    Ok(Ok(_))
+                );
+                if !reachable {
+                    let _ = dead_tx.send(name_key);
+                }
+            });
+        }
+    }
+}
+
 async fn run_mdns_discovery_loop(
     daemon: ServiceDaemon,
     browse_rx: mdns_sd::Receiver<ServiceEvent>,
@@ -284,6 +447,28 @@ async fn run_mdns_discovery_loop(
         service_type = NEARBY_MDNS_SERVICE_TYPE,
         "[NEARBY] mDNS discovery started"
     );
+
+    #[cfg(target_os = "windows")]
+    let _fast_init_guard = match crate::windows_ble_peripheral::start_nearby_fast_init_advertiser()
+        .await
+    {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            warn!(
+                %err,
+                "[NEARBY-BLE] 0xFE2C Fast Initiation beacon unavailable; continuing mDNS-only scan"
+            );
+            None
+        }
+    };
+
+    let (resolved_tx, mut resolved_rx) =
+        mpsc::unbounded_channel::<(String, LivePeer, SocketAddr)>();
+    let (dead_tx, mut dead_rx) = mpsc::unbounded_channel::<String>();
+    let mut active_peers: HashMap<String, CachedNearbyPeer> = HashMap::new();
+    let mut heartbeat = tokio::time::interval(PEER_HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             _ = &mut stop_rx => break,
@@ -291,9 +476,39 @@ async fn run_mdns_discovery_loop(
                 let Ok(event) = ev else {
                     break;
                 };
-                if let ServiceEvent::ServiceResolved(info) = event {
-                    handle_mdns_resolved(&info, &active_fullname, &peer_tx);
+                match event {
+                    ServiceEvent::ServiceFound(_, fullname) => {
+                        debug!(%fullname, "[NEARBY] mDNS service found");
+                    }
+                    ServiceEvent::ServiceResolved(info) => {
+                        handle_mdns_resolved(&info, &active_fullname, &resolved_tx);
+                    }
+                    ServiceEvent::ServiceRemoved(_, fullname)
+                        if active_peers.remove(&fullname).is_some() =>
+                    {
+                        debug!(%fullname, "[NEARBY] mDNS service removed");
+                    }
+                    _ => {}
                 }
+            }
+            Some((fullname, peer, addr)) = resolved_rx.recv() => {
+                let _ = peer_tx.send(peer.clone());
+                active_peers.insert(
+                    fullname,
+                    CachedNearbyPeer {
+                        peer,
+                        addr,
+                        last_verified: Instant::now(),
+                    },
+                );
+            }
+            Some(dead_fullname) = dead_rx.recv() => {
+                if active_peers.remove(&dead_fullname).is_some() {
+                    info!(fullname = %dead_fullname, "[NEARBY] Dropped unreachable Quick Share peer");
+                }
+            }
+            _ = heartbeat.tick() => {
+                tick_cached_peers(&mut active_peers, &peer_tx, &dead_tx);
             }
         }
     }
@@ -305,36 +520,35 @@ async fn run_mdns_discovery_loop(
 fn handle_mdns_resolved(
     info: &ServiceInfo,
     active_fullname: &Arc<StdMutex<Option<String>>>,
-    peer_tx: &mpsc::UnboundedSender<LivePeer>,
+    resolved_tx: &mpsc::UnboundedSender<(String, LivePeer, SocketAddr)>,
 ) {
     let fullname = info.get_fullname().to_owned();
     if let Ok(guard) = active_fullname.lock()
         && guard.as_deref() == Some(fullname.as_str())
     {
+        debug!(%fullname, "[NEARBY] ignoring own advertised fullname");
         return;
     }
 
-    let Some(n_txt) = info.get_property_val_str("n") else {
-        trace!(%fullname, "[NEARBY] ignoring mDNS service without TXT n=");
-        return;
-    };
-    let Ok((_device_type, device_name)) = decode_mdns_txt_n(n_txt) else {
-        trace!(%fullname, "[NEARBY] failed to decode TXT n=");
+    let advertised: Vec<Ipv4Addr> = info.get_addresses_v4().into_iter().copied().collect();
+    let local_ips = list_all_host_ipv4s();
+    let Some(remote_ip) = select_remote_ipv4(&advertised, &local_ips) else {
+        debug!(%fullname, ?advertised, "[NEARBY] ignoring self or empty IPv4 list");
         return;
     };
 
-    let host_ips = list_host_lan_ipv4s();
-    let Some(remote_ip) = info
-        .get_addresses_v4()
-        .into_iter()
-        .copied()
-        .find(|ip| !ip.is_loopback() && !ip.is_unspecified() && !host_ips.contains(ip))
-    else {
+    let Some(n_txt) = info.get_property_val_str("n") else {
+        debug!(%fullname, %remote_ip, "[NEARBY] ignoring mDNS service without TXT n=");
+        return;
+    };
+    let Ok((_device_type, device_name)) = decode_mdns_txt_n(n_txt) else {
+        debug!(%fullname, %remote_ip, "[NEARBY] failed to decode TXT n=");
         return;
     };
 
     let port = info.get_port();
     if port == 0 {
+        debug!(%fullname, %remote_ip, "[NEARBY] ignoring mDNS service with port=0");
         return;
     }
 
@@ -347,7 +561,7 @@ fn handle_mdns_resolved(
         device_name
     };
     let lan_address = format!("{remote_ip}:{port}");
-    let peer_tx = peer_tx.clone();
+    let resolved_tx = resolved_tx.clone();
 
     tokio::spawn(async move {
         let addr = SocketAddr::new(IpAddr::V4(remote_ip), port);
@@ -355,8 +569,9 @@ fn handle_mdns_resolved(
             tokio::time::timeout(DISCOVERY_TCP_PROBE_TIMEOUT, TcpStream::connect(addr)).await,
             Ok(Ok(_))
         ) {
+            info!(%key, name = %display_name, %lan_address, "[NEARBY] Discovered Quick Share peer");
             let brand = infer_brand_from_lan_info(None, &display_name);
-            let _ = peer_tx.send(LivePeer {
+            let peer = LivePeer {
                 key,
                 name: display_name,
                 brand,
@@ -368,7 +583,10 @@ fn handle_mdns_resolved(
                 supports_5ghz: true,
                 rssi: None,
                 seen_at: Instant::now(),
-            });
+            };
+            let _ = resolved_tx.send((fullname, peer, addr));
+        } else {
+            debug!(%fullname, %lan_address, "[NEARBY] mDNS resolved but TCP probe timed out/refused");
         }
     });
 }
@@ -1749,5 +1967,40 @@ mod tests {
     fn endpoint_id_is_valid_ascii() {
         let id = random_endpoint_id();
         assert!(std::str::from_utf8(&id).is_ok());
+    }
+
+    #[test]
+    fn select_remote_ipv4_rejects_any_service_sharing_a_local_ip() {
+        let local = vec![
+            Ipv4Addr::new(192, 168, 10, 3),
+            Ipv4Addr::new(172, 20, 176, 1),
+        ];
+        assert_eq!(
+            super::select_remote_ipv4(
+                &[
+                    Ipv4Addr::new(192, 168, 10, 3),
+                    Ipv4Addr::new(169, 254, 1, 2)
+                ],
+                &local,
+            ),
+            None
+        );
+        assert_eq!(
+            super::select_remote_ipv4(&[Ipv4Addr::LOCALHOST], &local),
+            None
+        );
+    }
+
+    #[test]
+    fn select_remote_ipv4_prefers_routable_lan_over_link_local() {
+        let local = vec![Ipv4Addr::new(192, 168, 10, 3)];
+        let remote = super::select_remote_ipv4(
+            &[
+                Ipv4Addr::new(169, 254, 20, 10),
+                Ipv4Addr::new(192, 168, 10, 55),
+            ],
+            &local,
+        );
+        assert_eq!(remote, Some(Ipv4Addr::new(192, 168, 10, 55)));
     }
 }

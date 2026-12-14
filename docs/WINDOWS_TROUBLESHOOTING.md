@@ -797,6 +797,26 @@ provider="0xFFFF"   -> Aborted(3) / StartedWithoutAllData(4)
 **验证**：
 - `zenshare-mta` UKEY2 协商、4 位 PIN 与加解密单测通过；`zenshare-transport` 环回多文件（含 >512 KiB 大块与 0 字节空文件）及拒收单测验证双方 PIN 一致且无文件越界残留；全 workspace `fmt` / `test` / `clippy -D warnings` / `build` 通过。
 
+### 13.15 修复 Nearby Share 同网段设备闪烁消失、多网卡自环过滤与 P2-B BLE `0xFE2C` 唤醒
+
+**真机实测现象（`HUMANMUSIC` `192.168.10.3` ↔ `DESKTOP-38QH2UA` & Android 手机）**：
+1. 发现列表出现局域网内已开启 Quick Share 的 PC（`DESKTOP-38QH2UA`，`nearby:46423839`），但十几秒后自动消失、偶发闪现后彻底不再出现。
+2. 始终未发现同局域网内开启 Quick Share 的 Android 手机；`zenshare-cli scan --raw --secs 4` 可见本机环境中有 `0xFEF3`（Nearby BLE）广播，但未见手机主动广播 `_FC9F5ED42C8A._tcp.local.` mDNS。
+3. 偶发将本机多网卡/虚拟交换机（`vEthernet 172.20.176.1`、Wi-Fi Direct 虚拟网卡）或同机另一地址误判为外部节点。
+
+**根因**：
+1. **缺少 mDNS 心跳重发**：`orchestrator.rs` 每 `15s`（`PEER_STALE_TIMEOUT`）清理未续命设备；而 `mdns-sd` 仅在首次解析或 TTL 刷新时触发一次 `ServiceResolved`，`NearbyShareAdapter` 未周期性刷新 `seen_at` 并重新推送 `LivePeer`，导致 `15s` 后被误判离线清除。
+2. **多网卡自检不完整**：此前仅通过 `list_lan_ipv4s()` 过滤单个非自身 IPv4；当多宿主主机携带多个接口 IP（含 `172.20.x.x` / `169.254.x.x`）广告 mDNS 时，只要广告集合中有一个非 `list_lan_ipv4s()` 返回的 IP 就会穿透。改为全量枚举 `if_addrs::get_if_addrs()`，只要同一条 mDNS 服务包含任意回环或本机 IPv4，整条记录视为本机自发。
+3. **Android Quick Share 需 BLE `0xFE2C` Fast Initiation 唤醒**：Android 默认仅在检测到附近发射 BLE `0xFE2C`（Fast Initiation）或处于接收界面短暂周期才开启 `_FC9F5ED42C8A._tcp.local.` mDNS 广播。
+
+**修复与 P2-B 实现**：
+- `crates/zenshare-mta/src/nearby_share.rs`：新增 `NEARBY_FAST_INIT_UUID16 (0xFE2C)`、`NEARBY_BLE_ADV_UUID16 (0xFEF3)` 与 `NEARBY_FAST_INIT_NOTIFY_V1` 常量。
+- `crates/zenshare-transport/src/windows_ble_peripheral.rs`：新增 `start_nearby_fast_init_advertiser()`（通过 WinRT `GattServiceProvider` 发射 `0xFE2C` Wake Beacon，作用域随 discovery 生命周期自动停止）。
+- `crates/zenshare-transport/src/nearby_share.rs` & `lib.rs`：
+  - 新增 `if-addrs` 全网卡 IPv4 校验 helper `select_remote_ipv4` 及对应单测；增加发现/跳过/探活 `debug!/info!` 详细日志；
+  - 在 `run_mdns_discovery_loop` 中缓存已验证 `active_peers`，每 `5s` 向 `orchestrator` 发送续命心跳，每 `45s` 轻量 TCP 复验可用性，同时启动 best-effort BLE `0xFE2C` 唤醒广播；
+  - 将共享 `BleRadioBus` 注入 `NearbyShareAdapter`，在接收端监听到周边 `0xFE2C` / `0xFEF3` 广播时节流（15s）触发 `daemon.register(...)` 重发 mDNS 公告。
+
 ## 修复清单索引
 
 | Commit | 主题 | 对应章节 |
@@ -820,5 +840,6 @@ provider="0xFFFF"   -> Aborted(3) / StartedWithoutAllData(4)
 | `935798d` | HyperConnect 白盒分析与 GAP LocalName 实验结案 | §13.12 |
 | （本次） | 移除 165s PIN 死等（收敛至 18s）+ 桌面端免切网配对引导 | §13.13 |
 | `7827903` / 本次 | P1 HTTP 连接 Drop 停机与 `0x038F` 降噪 + P2-A Google Nearby Share / Quick Share LAN | §13.14 |
+| 本次 | Nearby Share mDNS 心跳续命、全网卡自环过滤与 P2-B BLE `0xFE2C` Fast Initiation | §13.15 |
 | （12-08 系列） | MTA 接收 status 帧 / 127 | §2 |
 | （12-05 系列） | v2 平台限制结论 | §3 |

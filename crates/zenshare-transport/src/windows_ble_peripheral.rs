@@ -24,6 +24,7 @@ use zenshare_mta::constants::{
 };
 use zenshare_mta::crypto::BleSecurity;
 use zenshare_mta::models::{DeviceInfo, P2pInfo};
+use zenshare_mta::nearby_share::{NEARBY_FAST_INIT_NOTIFY_V1, NEARBY_FAST_INIT_UUID16};
 
 use crate::windows_ble::{read_ibuffer, uuid_to_guid, write_ibuffer};
 
@@ -417,4 +418,33 @@ pub async fn start_ble_receiver(
     })
     .await
     .map_err(|e| format!("BLE receiver startup task panic: {e}"))?
+}
+
+/// Active WinRT BLE `0xFE2C` Fast Initiation wake beacon for Nearby Share / Quick Share.
+pub struct NearbyFastInitGuard {
+    _provider: AdvertisedProvider,
+}
+
+/// Broadcast a Google Nearby Share Fast Initiation (`0xFE2C`) wake beacon so nearby Android
+/// phones open their Quick Share mDNS service.
+pub async fn start_nearby_fast_init_advertiser() -> Result<NearbyFastInitGuard, String> {
+    let (capable, detail) = probe_bluetooth_peripheral().await;
+    if !capable {
+        return Err(detail.unwrap_or_else(|| "当前蓝牙适配器不支持 BLE Peripheral 模式".to_owned()));
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let provider = start_service_data_provider(
+            "0xFE2C",
+            bluetooth_base_uuid128(NEARBY_FAST_INIT_UUID16),
+            &NEARBY_FAST_INIT_NOTIFY_V1,
+            true,
+        )?;
+        info!("[NEARBY-BLE] Started 0xFE2C Fast Initiation wake beacon");
+        Ok(NearbyFastInitGuard {
+            _provider: provider,
+        })
+    })
+    .await
+    .map_err(|e| format!("Nearby Share 0xFE2C advertiser task panic: {e}"))?
 }

@@ -70,8 +70,8 @@ pub fn build_default_windows_adapter_with_lan_identity(
             &ble_bus,
         ))),
         Arc::new(XiaomiMiShareAdapter::with_ble_bus(Arc::clone(&ble_bus))),
-        Arc::new(OppoOShareAdapter::with_ble_bus(ble_bus)),
+        Arc::new(OppoOShareAdapter::with_ble_bus(Arc::clone(&ble_bus))),
         Arc::new(LanDirectAdapter::with_identity_path(lan_identity_path)),
-        Arc::new(NearbyShareAdapter::new()),
+        Arc::new(NearbyShareAdapter::with_ble_bus(ble_bus)),
     ]))
 }

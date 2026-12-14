@@ -21,6 +21,12 @@ use thiserror::Error;
 
 /// DNS-SD service type advertised and browsed by Google Nearby Share / Quick Share over Wi-Fi LAN.
 pub const NEARBY_MDNS_SERVICE_TYPE: &str = "_FC9F5ED42C8A._tcp.local.";
+/// Google Fast Initiation BLE 16-bit Service UUID used to wake nearby Quick Share receivers.
+pub const NEARBY_FAST_INIT_UUID16: u16 = 0xFE2C;
+/// Secondary Nearby Connections / Quick Share BLE advertisement 16-bit Service UUID (`0xFEF3`).
+pub const NEARBY_BLE_ADV_UUID16: u16 = 0xFEF3;
+/// Minimal Fast Initiation V1 Notify payload: Model ID (`0xFC128E`) + Notify header (`0x00`) + TX power (`0x42`).
+pub const NEARBY_FAST_INIT_NOTIFY_V1: [u8; 5] = [0xFC, 0x12, 0x8E, 0x00, 0x42];
 /// Maximum serialized length of a single length-prefixed Nearby Connections frame (5 MiB).
 pub const MAX_FRAME_LEN: usize = 5 * 1024 * 1024;
 /// File payload chunk size matching official Quick Share (`512 KiB`).
