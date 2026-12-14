@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 use zenshare_mta::ble::format_ble_mac;
 use zenshare_mta::xiaomi_mishare::{
     MISHARE_COMPANY_ID, MISHARE_HTTPS_PORT, XiaomiMiShareEvent, XiaomiMiShareResponse,
@@ -90,7 +90,7 @@ fn decode_xiaomi_mishare_ability(
         if *company_id != MISHARE_COMPANY_ID {
             continue;
         }
-        debug!(
+        trace!(
             ble_mac = %format_ble_mac(frame.ble_address),
             payload = %hex_encode(bytes),
             verdict = diagnose_manufacturer_payload(bytes),

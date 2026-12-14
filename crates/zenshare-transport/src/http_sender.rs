@@ -123,7 +123,16 @@ struct ServerShared {
     ws_connected: Notify,
     download_started: Notify,
     download_finished: Notify,
+    conn_shutdown_tx: tokio::sync::watch::Sender<bool>,
     outcome_tx: tokio::sync::Mutex<Option<oneshot::Sender<WsOutcome>>>,
+}
+
+async fn await_conn_shutdown(mut rx: tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 /// Running ephemeral HTTPS/WSS server bound to `0.0.0.0:<port>`.
@@ -167,6 +176,7 @@ impl MtaSenderServer {
             "[WS] MTA HTTPS/WSS sender server bound"
         );
 
+        let (conn_shutdown_tx, _) = tokio::sync::watch::channel(false);
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let shared = Arc::new(ServerShared {
             device_name,
@@ -181,6 +191,7 @@ impl MtaSenderServer {
             ws_connected: Notify::new(),
             download_started: Notify::new(),
             download_finished: Notify::new(),
+            conn_shutdown_tx,
             outcome_tx: tokio::sync::Mutex::new(Some(outcome_tx)),
         });
 
@@ -198,15 +209,19 @@ impl MtaSenderServer {
                         info!(%remote, "[WS] MTA TCP connection accepted");
                         let acceptor = acceptor.clone();
                         let shared_conn = Arc::clone(&shared_loop);
+                        let shutdown_rx_conn = shared_loop.conn_shutdown_tx.subscribe();
                         tokio::spawn(async move {
-                            let tls_stream = match acceptor.accept(stream).await {
-                                Ok(s) => {
-                                    info!(%remote, "[WS] MTA TLS handshake succeeded");
-                                    s
-                                }
-                                Err(err) => {
-                                    warn!(%remote, error = %err, "[WS] MTA TLS handshake failed");
-                                    return;
+                            let tls_stream = tokio::select! {
+                                () = await_conn_shutdown(shutdown_rx_conn.clone()) => return,
+                                res = acceptor.accept(stream) => match res {
+                                    Ok(s) => {
+                                        info!(%remote, "[WS] MTA TLS handshake succeeded");
+                                        s
+                                    }
+                                    Err(err) => {
+                                        warn!(%remote, error = %err, "[WS] MTA TLS handshake failed");
+                                        return;
+                                    }
                                 }
                             };
                             let io = TokioIo::new(tls_stream);
@@ -215,12 +230,15 @@ impl MtaSenderServer {
                                     handle_http_request(req, &Arc::clone(&shared_conn), remote),
                                 ))
                             });
-                            if let Err(err) = http1::Builder::new()
-                                .serve_connection(io, svc)
-                                .with_upgrades()
-                                .await
-                            {
-                                debug!(%remote, error = %err, "MTA HTTP/1.1 connection ended");
+                            tokio::select! {
+                                () = await_conn_shutdown(shutdown_rx_conn) => {}
+                                res = http1::Builder::new()
+                                    .serve_connection(io, svc)
+                                    .with_upgrades() => {
+                                    if let Err(err) = res {
+                                        debug!(%remote, error = %err, "MTA HTTP/1.1 connection ended");
+                                    }
+                                }
                             }
                         });
                     }
@@ -334,6 +352,7 @@ impl MtaSenderServer {
     }
 
     pub fn shutdown(mut self) {
+        let _ = self.shared.conn_shutdown_tx.send(true);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -343,6 +362,7 @@ impl MtaSenderServer {
 
 impl Drop for MtaSenderServer {
     fn drop(&mut self) {
+        let _ = self.shared.conn_shutdown_tx.send(true);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -728,5 +748,54 @@ mod tests {
         }
         assert!(phases.contains(&TransferPhase::WaitingPeerAccept));
         assert!(phases.contains(&TransferPhase::Transferring));
+    }
+
+    #[tokio::test]
+    async fn dropping_sender_server_closes_event_channel_promptly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("keepalive.txt");
+        std::fs::write(&file_path, b"keepalive").expect("write");
+
+        let (zip_files, specs) = collect_zip_inputs(&[file_path]).expect("collect");
+        let cancel = TransferCancelToken::new();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+        let (server, _outcome_rx) = MtaSenderServer::bind(
+            "WinTestPC".to_owned(),
+            "c3d4".to_owned(),
+            zip_files,
+            specs,
+            &[],
+            cancel,
+            ev_tx,
+        )
+        .await
+        .expect("bind");
+        let port = server.port();
+
+        let connector = insecure_tls_connector();
+        let tcp = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tcp connect");
+        let server_name = rustls::pki_types::ServerName::try_from("127.0.0.1").expect("sn");
+        let mut held_tls = connector.connect(server_name, tcp).await.expect("tls");
+        let req = format!(
+            "GET /unknown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut held_tls, req.as_bytes())
+            .await
+            .expect("write");
+        let mut buf = [0u8; 256];
+        let _ = tokio::io::AsyncReadExt::read(&mut held_tls, &mut buf)
+            .await
+            .expect("read");
+
+        drop(server);
+
+        let closed = tokio::time::timeout(Duration::from_millis(500), ev_rx.recv())
+            .await
+            .expect("event channel should close promptly after server drop");
+        assert!(closed.is_none());
+        drop(held_tls);
     }
 }
