@@ -16,7 +16,7 @@ default-members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-license = "GPL-3.0-or-later"
+license = "MIT"
 
 [workspace.dependencies]
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process", "signal"] }
